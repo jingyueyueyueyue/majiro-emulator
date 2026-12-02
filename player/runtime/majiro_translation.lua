@@ -133,7 +133,7 @@ function M.new(options)
     local function position(source,offset)
       if source.positions then return source.positions[offset]end
       if not positions[source]then
-        local map={};for i,row in ipairs(source.code)do map[row[1]]=i end;positions[source]=map
+        local map={};for i=1,#source.code do map[source.code[i][1]]=i end;positions[source]=map
       end
       return positions[source][offset]
     end

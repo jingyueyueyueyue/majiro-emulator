@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import argparse
 from pathlib import Path
 import re
 import subprocess
@@ -201,8 +202,9 @@ public class TouchKeysTest {
   GameActivity game=launch();
   check(find(game.content,"方向键上")==null,"touch panel starts optional");
   enable(game);expect();
-  String[] labels={"方向键上","回车键，确认","空格键","按住 Ctrl 快进，松开停止","方向键左","方向键下","方向键右","Shift 键，按住生效"};
-  int[] keys={19,66,62,113,21,20,22,59};
+  String[] labels={"方向键上","回车键，确认","空格键","按住 Ctrl 快进，松开停止","方向键左","方向键下","方向键右","Shift 键，按住生效",
+    "PSP L，按住可组合方向键","PSP R，按住可组合方向键","PSP 三角","PSP 方块","PSP 圆圈","PSP 叉","PSP START","PSP SELECT"};
+  int[] keys={19,66,62,113,21,20,22,59,45,51,47,29,54,52,61,67};
   for(int i=0;i<labels.length;i++){
    View control=key(game,labels[i]);
    touch(control,0,1);check(control.isPressed(),"pressed visual follows down");expect("down:"+keys[i]);
@@ -211,6 +213,13 @@ public class TouchKeysTest {
    touch(control,0,2);touch(control,3,2);expect("down:"+keys[i],"up:"+keys[i]);
    check(!control.isPressed(),"cancel clears pressed visual");
   }
+  View pspL=key(game,labels[8]),pspDown=key(game,labels[5]);
+  touch(pspL,0,11);touch(pspDown,0,12);expect("down:45","down:20");
+  touch(pspL,2,11);touch(pspDown,2,12);expect();
+  touch(pspL,1,11);expect("up:45");touch(pspDown,1,12);expect("up:20");
+  touch(pspL,0,11);touch(pspDown,0,12);expect("down:45","down:20");
+  game.onWindowFocusChanged(false);released(45,20);
+  game.onWindowFocusChanged(true);touch(pspL,2,11);touch(pspDown,1,12);touch(pspL,1,11);expect();
   View ctrl=key(game,labels[3]),space=key(game,labels[2]),shift=key(game,labels[7]),left=key(game,labels[4]);
   touch(ctrl,0,1);touch(ctrl,2,1);touch(ctrl,2,1);expect("down:113");
   touch(space,0,2);touch(space,1,2);expect("down:62","up:62");
@@ -275,6 +284,11 @@ public class TouchKeysTest {
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--java", type=Path, help="JDK home; default uses the project toolchain report")
+    parser.add_argument("--sdk", type=Path, help="Android SDK root")
+    parser.add_argument("--sdl-jar", type=Path, help="Existing SDL3 Java classes jar")
+    args = parser.parse_args()
     stubs = stubs_from(ROOT / "scripts/analysis/test_android_exit_lifecycle.py")
     stubs.pop("org/majiro/player/ExitLifecycleTest.java")
     stubs.pop("org/majiro/player/GameSettingsOverlay.java")
@@ -305,7 +319,8 @@ def main() -> None:
     production = [ROOT / "player/android/src/org/majiro/player" / name for name in (
         "GameActivity.java", "GameSettingsOverlay.java", "GameTouchKeys.java", "GameWindowCommands.java")]
     files.extend(production)
-    tools = read_json(ROOT / "reports/android_toolchain.json")
+    tools = ({"java": str(args.java), "sdk": str(args.sdk)} if args.java and args.sdk else
+             read_json(ROOT / "reports/android_toolchain.json"))
     java, sdk = Path(tools["java"]) / "bin", Path(tools["sdk"])
     classes = folder / "classes"
     results = {}
@@ -330,7 +345,7 @@ def main() -> None:
         java / "javac.exe", "-encoding", "UTF-8", "-source", "8", "-target", "8",
         "-bootclasspath", os.pathsep.join(map(str, (sdk / "platforms/android-36/android.jar",
             sdk / "build-tools/36.0.0/core-lambda-stubs.jar"))),
-        "-classpath", ROOT / "references/player/SDL3/classes.jar",
+        "-classpath", args.sdl_jar or ROOT / "references/player/SDL3/classes.jar",
         "-d", folder / "sdk_classes", *production,
         ROOT / "player/android/src/org/majiro/player/Ui.java", *sdk_stubs, appearance,
     ])
@@ -339,7 +354,9 @@ def main() -> None:
         "jvm_checks": int(re.search(r"checks: (\d+)", results["jvm"])[1]),
         "android_sdk_api_compile": "passed", "new_jni_protocol": False,
         "scope": "Real GameActivity and GameSettingsOverlay UI handlers with deterministic multi-pointer events; targeted Android/SDL API compilation.",
-        "touch_keys": ["Up", "Enter", "Space", "Ctrl", "Left", "Down", "Right", "Shift"],
+        "touch_keys": ["Up", "Enter", "Space", "Ctrl", "Left", "Down", "Right", "Shift",
+                       "PSP L", "PSP R", "Triangle", "Square", "Circle", "Cross", "Start", "Select"],
+        "psp_combination": "L+Down: true independent down/hold/up; focus loss releases both",
         "release_cases": ["up", "cancel", "slide outside", "missing pointer", "primary pointer up",
                           "hide", "focus loss", "pause", "drawer", "exit confirmation", "destroy"],
         "source_sha256": {path.relative_to(ROOT).as_posix(): sha256(path) for path in

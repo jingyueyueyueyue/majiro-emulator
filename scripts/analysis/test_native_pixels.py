@@ -11,7 +11,7 @@ from port_common import ROOT, archive_dir, sha256, write_json,player_pixels_libr
 
 def run():
     evidence = archive_dir("native_pixels")
-    api = Pixels()
+    api = Pixels(initialize_font=False)
     cases = []
     assert api("create 1 4 1 1") == "OK"
     assert api("pixel 1 0 0") == "OK 0 0 0 0"

@@ -4,7 +4,8 @@ function M.new(options)
   local state={files={},next_file=1,events={},settings={},calls={},names=options.names,
     stats_enabled=options.stats_enabled~=false,
     pages={},next_page=1,invalidate_depth=0,invalidate=true,present_requested=0,present_completed=0,
-    graphics_journal={},graphics_journal_limit=20000,preference_bindings={}}
+    graphics_journal={},graphics_journal_limit=20000,preference_bindings={},
+    pixel_checkpoint=options.pixel_checkpoint==true}
   -- Majiro caches a virtual timer per tick. time_accera scales that
   -- timer for ending credits; audio transport continues on wall time.
   local wall_now=options.now
@@ -32,7 +33,11 @@ function M.new(options)
         local deadline=wait.until_ms
         if wait.kind=='time'then deadline=wall_deadline(deadline)end
         delay=deadline and math.max(1,math.min(250,deadline-wall_now()))or 100
-      elseif wait.kind=='present'or wait.kind=='yield'or wait.kind=='context'then
+      elseif wait.kind=='yield'then
+        -- The VM has already yielded to its other source threads. Let the
+        -- host poll events and resume within its bounded scheduler slice.
+        delay=0
+      elseif wait.kind=='present'or wait.kind=='context'then
         delay=1
       else delay=100
       end
@@ -52,7 +57,7 @@ function M.new(options)
         if id==vm.thread_id then pending=vm.waiting end
         if not pending or thread.terminate_requested or thread.pending_input or
             pending.kind=='present'or pending.kind=='yield'or pending.kind=='context'then
-          return 1
+          delay=math.min(delay,pending and pending.kind=='yield'and 0 or 1)
         end
       end
     end
@@ -64,10 +69,10 @@ function M.new(options)
     text=true,glyphs=true,paste=true,modify=true,thumbnail=true,release=true,drawmode=true,
     reverse=true,revmulcopy=true,mulcopy=true,overlayfill=true,mosaic=true,
     thumbrect=true,fuchidori=true,tablecopy=true,smoothframe=true,
-    page_state=true,page_pixels=true}
+    page_state=true,page_pixels=true,blitmod=true,glyph9=true,fadetablecopy=true}
   if raw_graphics then options.graphics=function(request)
     local reply=raw_graphics(request)
-    if not state.restoring and type(reply)=='string'and reply:sub(1,2)=='OK'and
+    if not state.pixel_checkpoint and not state.restoring and type(reply)=='string'and reply:sub(1,2)=='OK'and
        pixel_mutations[request:match('^(%w+)')]then
       state.graphics_journal[#state.graphics_journal+1]=request
       local journal_limit=state.graphics_journal_limit or 20000
@@ -80,6 +85,7 @@ function M.new(options)
     return reply
   end end
   local providers={}
+  local result_types={}
   local resolved_providers={}
   local resolved_names={}
   local sprites,strings
@@ -89,7 +95,9 @@ function M.new(options)
       state.pages[state.screen_snapshot]=nil;state.screen_snapshot=nil
     end
   end
-  local function define(name,fn) providers[name]=fn end
+  local function define(name,fn,result_type)
+    providers[name],result_types[name]=fn,result_type
+  end
   define('$time_accera',function(vm,args)
     assert(#args==1 and type(args[1])=='number'and args[1]==args[1])
     local timer=state.time_control
@@ -853,6 +861,12 @@ function M.new(options)
   options.modules('runtime/majiro_platform.lua').install(define,state,options,screen)
   local text=options.modules('runtime/majiro_text.lua').install(state,options,emit,providers)
   local saves=options.modules('runtime/majiro_save.lua').install(define,state,options,providers,graphics)
+  options.modules('runtime/majiro_psp_storage.lua').install(define,state,options,saves)
+  options.modules('runtime/majiro_psp_dialog.lua').install(define,state,options)
+  options.modules('runtime/majiro_psp_movie.lua').install(define,state,options)
+  options.modules('runtime/majiro_psp_display.lua').install(define,state,options)
+  options.modules('runtime/majiro_psp_vtimer.lua').install(define,state,options)
+  options.modules('runtime/majiro_psp_acceleration.lua').install(define,state,options)
   local dialogs=options.modules('runtime/majiro_dialogs.lua').install(define,state,options,saves)
   local external=options.modules('runtime/majiro_external.lua').install(define,state,options)
   define('$call',function(vm,args,wants)
@@ -1294,7 +1308,7 @@ function M.new(options)
       if vm.status=='blocked' then error(value,0) end
       vm:fail('syscall '..name..': '..tostring(value))
     end
-    return value,deferred==true or nil,(name:sub(-1)=='%'or name=='$rand!')and 1 or nil
+    return value,deferred==true or nil,result_types[hash] or ((name:sub(-1)=='%'or name=='$rand!')and 1 or nil)
   end
   options.native_rebuild_step=function(vm)return poll(vm,{buttons=0,held_buttons=0})end
   return {invoke=invoke,state=state,providers=providers,sprites=sprites,emit=emit,

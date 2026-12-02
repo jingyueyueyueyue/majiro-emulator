@@ -19,6 +19,7 @@ using Uint32=uint32_t;
 constexpr Uint32 SDL_EVENT_RENDER_DEVICE_RESET=0x2001,SDL_EVENT_RENDER_TARGETS_RESET=0x2000;
 constexpr Uint32 SDL_EVENT_DID_ENTER_FOREGROUND=0x106,SDL_EVENT_QUIT=0x100;
 constexpr int SDL_PIXELFORMAT_RGBA32=1,SDL_TEXTUREACCESS_STREAMING=1,SDL_SCALEMODE_LINEAR=1;
+constexpr int SDL_TEXTUREACCESS_STATIC=2,SDL_SCALEMODE_NEAREST=2,SDL_BLENDMODE_NONE=0,SDL_BLENDMODE_BLEND=1;
 struct SDL_Renderer{};
 struct SDL_FRect{float x,y,w,h;};
 struct SDL_Rect{int x,y,w,h;};
@@ -27,6 +28,7 @@ namespace fake{
 enum Failure{NONE,CREATE,SCALE,UPDATE,COLOR,CLEAR,DRAW,PRESENT};
 inline Failure failure=NONE;
 inline int allocations=0,destroyed=0,updates=0,draws=0,presents=0;
+inline uint64_t clock_ns=0;
 inline std::string error;
 inline std::vector<uint8_t> drawn;
 inline bool fail(Failure point){if(failure!=point)return false;failure=NONE;error="injected failure";return true;}
@@ -36,6 +38,7 @@ inline SDL_Texture* SDL_CreateTexture(SDL_Renderer*,int,int,int w,int h){
  if(fake::fail(fake::CREATE))return nullptr;++fake::allocations;return new SDL_Texture{w,h,{}};}
 inline void SDL_DestroyTexture(SDL_Texture* t){if(t){++fake::destroyed;delete t;}}
 inline bool SDL_SetTextureScaleMode(SDL_Texture*,int){return !fake::fail(fake::SCALE);}
+inline bool SDL_SetTextureBlendMode(SDL_Texture*,int){return true;}
 inline bool SDL_UpdateTexture(SDL_Texture* t,const SDL_Rect* rect,const void* pixels,int pitch){
  if(fake::fail(fake::UPDATE))return false;
  if(pitch!=t->w*4){fake::error="bad pitch";return false;}
@@ -51,7 +54,8 @@ inline bool SDL_RenderClear(SDL_Renderer*){return !fake::fail(fake::CLEAR);}
 inline bool SDL_RenderTexture(SDL_Renderer*,SDL_Texture* t,const void*,const SDL_FRect*){
  if(fake::fail(fake::DRAW))return false;if(!t){fake::error="null texture";return false;}
  fake::drawn=t->pixels;++fake::draws;return true;}
-inline bool SDL_RenderPresent(SDL_Renderer*){if(fake::fail(fake::PRESENT))return false;++fake::presents;return true;}
+inline uint64_t SDL_GetTicksNS(){return fake::clock_ns;}
+inline bool SDL_RenderPresent(SDL_Renderer*){fake::clock_ns+=173000;if(fake::fail(fake::PRESENT))return false;++fake::presents;return true;}
 """
 
 TEST = r"""
@@ -60,6 +64,7 @@ TEST = r"""
 #include <functional>
 using namespace majiro::android_host;
 int checks=0;
+std::vector<uint64_t> present_samples;
 void require(bool ok,const char* name){if(!ok)throw std::runtime_error(name);++checks;}
 bool contains(const std::string& value,const std::string& expected){return value.find(expected)!=std::string::npos;}
 int main(){
@@ -69,13 +74,16 @@ int main(){
   std::vector<uint8_t> video{90,80,70,255,60,50,40,255};
   FrameView sf{2,1,&scene},vf{2,1,&video};
   Presentation p;
+  p.cpu_present_timing=[](uint64_t us){present_samples.push_back(us);};
   auto draw=[&](bool movie=false,bool screen=true){return p.draw(&renderer,sf,vf,screen,movie,rect);};
   require(draw(),"initial frame draws");
   require(p.screen.uploads==1&&fake::drawn==scene,"initial CPU bytes reach texture");
   auto presented=p.presented;
   require(draw()&&p.screen.uploads==1&&p.presented==presented,"unchanged VM frame avoids upload and present");
+  require(present_samples==std::vector<uint64_t>{173},"only actual SDL present is sampled, in microseconds");
   p.redraw();
   require(draw()&&p.screen.uploads==1&&p.presented==presented+1,"layout changes redraw with the existing texture");
+  require(present_samples==std::vector<uint64_t>{173,173},"layout redraw records another SDL present");
   auto create=p.screen.creations;
   require(!p.event(SDL_EVENT_QUIT)&&p.screen.get(),"unrelated event preserves texture");
   for(auto type:{SDL_EVENT_RENDER_DEVICE_RESET,SDL_EVENT_RENDER_TARGETS_RESET,SDL_EVENT_DID_ENTER_FOREGROUND}){

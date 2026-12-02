@@ -55,6 +55,7 @@ public final class GameBridge {
         new java.util.concurrent.atomic.AtomicInteger();
     private static File gameFiles;
     private static SaveMigration saveMigration;
+    private static PspSavedataStore pspSavedata;
     private static String legacySaveIdentity;
     private static volatile String mediaError;
     private static final java.util.concurrent.atomic.AtomicInteger mediaErrorSequence=
@@ -211,6 +212,12 @@ public final class GameBridge {
         if (!gameFiles.isDirectory() && !gameFiles.mkdirs()) throw new IllegalStateException("save directory");
         File companion=new File(context.getFilesDir(),savePrefix+identity+(textMode.equals("local")?"/original":""));
         saveMigration=new SaveMigration(gameFiles,companion);
+        HashMap<String,String> saveTitles=new HashMap<>();
+        for(GameLibrary.Entry entry:new GameLibrary(context).all()){
+            String key=entry.id.length()>=24?entry.id.substring(0,24):entry.id;
+            saveTitles.put(locations.getString(key,key),entry.title);
+        }
+        pspSavedata=new PspSavedataStore(new File(context.getFilesDir(),savePrefix),gameFiles,saveTitles);
         DiagnosticLog.write("game","source="+tree+" root="+rootId+" storage="+identity+" requested="+requestedTextMode+" text="+textMode);
         DiagnosticLog.write("runtime","startup phase=java_open elapsed_ms="+
             (android.os.SystemClock.elapsedRealtime()-openBegan));
@@ -774,6 +781,15 @@ public final class GameBridge {
         return new File(gameFiles, name);
     }
 
+    private static void syncSaveDirectory() throws Exception {
+        if (gameFiles == null || !gameFiles.isDirectory())
+            throw new IllegalStateException("save directory is unavailable");
+        java.io.FileDescriptor descriptor = Os.open(gameFiles.getAbsolutePath(),
+            OsConstants.O_RDONLY, 0);
+        try { Os.fsync(descriptor); }
+        finally { Os.close(descriptor); }
+    }
+
     private static String hex(byte[] bytes) {
         StringBuilder result = new StringBuilder();
         for (byte value : bytes) result.append(String.format(Locale.ROOT, "%02x", value & 255));
@@ -807,6 +823,9 @@ public final class GameBridge {
                     modalDialogs.fail(request, "Activity unavailable for native dialog"); return;
                 }
                 try {
+                    if((request.flags>>>16)==6){
+                        activeDialogRequest=request;activeDialog=PspSavedataDialog.show(activity,request,modalDialogs);return;
+                    }
                     if ((request.flags >>> 16) == 5) {
                         activeDialogRequest=request;
                         activeDialog=NativeSlotDialog.show(activity,request,modalDialogs,name->{
@@ -921,6 +940,8 @@ public final class GameBridge {
                     activeDialogRequest = request;
                     activeDialog = builder.create();
                     activeDialog.show();
+                    if ((request.flags & 0x300) == 0x100 && buttons != 0)
+                        activeDialog.getButton(DialogInterface.BUTTON_NEGATIVE).requestFocus();
                 } catch (RuntimeException error) {
                     modalDialogs.fail(request, "native dialog UI failed: " + error);
                 }
@@ -1047,6 +1068,19 @@ public final class GameBridge {
     }
 
     public static String storage(String request) throws Exception {
+        if(request.equals("psp_savedata_catalog"))return "OK data\n"+pspSavedata.catalog();
+        if(request.startsWith("psp_savedata_read ")){
+            String[] fields=request.split(" ",-1);
+            if(fields.length!=3)throw new IllegalArgumentException("savedata read signature");
+            return "OK data\n"+pspSavedata.read(fields[1],fields[2]);
+        }
+        if(request.startsWith("psp_savedata_delete\n"))return "OK data\n"+pspSavedata.delete(request.substring(20));
+        if(request.startsWith("psp_allocation_probe\n"))return PspStorageCapacity.request(gameFiles,request);
+        if (request.equals("save_capacity")) {
+            if (gameFiles == null || !gameFiles.isDirectory())
+                throw new IllegalStateException("save directory is unavailable");
+            return "OK " + gameFiles.getUsableSpace();
+        }
         int newline = request.indexOf('\n');
         String head = newline < 0 ? request : request.substring(0, newline);
         String body = newline < 0 ? "" : request.substring(newline + 1);
@@ -1078,6 +1112,7 @@ public final class GameBridge {
         }
         if (action.equals("save_delete")) {
             if (file.exists() && !file.delete()) throw new IllegalStateException("save deletion failed");
+            syncSaveDirectory();
             return "OK";
         }
         if (action.equals("save_write")) {
@@ -1086,6 +1121,7 @@ public final class GameBridge {
                 output.write(body.getBytes(StandardCharsets.UTF_8)); output.getFD().sync();
             }
             Os.rename(pending.getAbsolutePath(), file.getAbsolutePath());
+            syncSaveDirectory();
             return "OK";
         }
         throw new IllegalArgumentException("unknown storage operation: " + action);
@@ -1497,7 +1533,9 @@ public final class GameBridge {
         return current;
     }
 
+    public static int[] pspDisplaySnapshot(){return PspDisplayClock.snapshot();}
     public static synchronized void pause() {
+        PspDisplayClock.active(false);
         MovieTextures.pause();
         modalDialogs.foreground(false); hideDialog();
         if (audioLifecycle.isBackground()) return;
@@ -1509,6 +1547,7 @@ public final class GameBridge {
         } catch (RuntimeException error) { setMediaError("media suspension failed: " + error); close(); }
     }
     public static synchronized void resume() {
+        PspDisplayClock.active(true);
         MovieTextures.resume();
         modalDialogs.foreground(true); scheduleDialog();
         if (!audioLifecycle.isBackground()) return;
@@ -1519,6 +1558,7 @@ public final class GameBridge {
         videoPaused = false;
     }
     public static synchronized void close() {
+        PspDisplayClock.active(false);
         GameWindowCommands.reset();
         if(clipboard!=null&&clipboardListener!=null)clipboard.removePrimaryClipChangedListener(clipboardListener);
         clipboardListener=null;

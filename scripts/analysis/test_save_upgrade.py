@@ -11,7 +11,7 @@ from lua_bridge import create_lua,table_value
 
 
 def fixture():
-    lua=create_lua();files={0:{},1:{}};failure={"index":False,"copy":False}
+    lua=create_lua();files={0:{},1:{}};failure={"index":False,"copy":False};modified={}
     legacy="a"*64;current="b"*64
     def host(request):
         if request.startswith("sha256\n"):return"OK "+hashlib.sha256(request[7:].encode()).hexdigest()
@@ -19,7 +19,8 @@ def fixture():
         op=head[0]
         if op=="save_legacy_identity":return"OK "+legacy
         if op=="save_legacy_catalog":
-            rows=[{"root":root,"name":name}for root,items in files.items()for name in sorted(items)
+            rows=[{"root":root,"name":name,"modified_ms":modified.get((root,name),0)}
+                  for root,items in files.items()for name in sorted(items)
                   if name=="index.mjs"or(name.startswith("index_")and name.endswith(".mjs"))]
             return"OK data\n"+json.dumps(rows)
         if op.startswith("save_legacy_"):
@@ -107,6 +108,25 @@ def run():
         if root==1:assert index["slots"]["slot_00101"]["info"]=="new chapter"
         assert all(f["files"][root][name]==data for name,data in old.items())
     checks.append("same-directory foreign indexes and companion indexes recover while current occupied slots win")
+    f=fixture();f["seed"](root=0,slots=());f["seed"](root=1,slots=())
+    for identity,masters,modified_ms in (("d"*64,(0,0,0),10),("e"*64,(700,0,920),20)):
+        previous=f["store"](identity);record=previous["load_index"](previous)
+        name=previous["index_name"]()
+        f["modified"][(0,name)]=modified_ms
+        record["profile"]=f["lua"].table_from({"marker":"foreign globals","settings":
+            dict(zip(("musicvolume","soundvolume","voicevolume"),masters))},recursive=True)
+        previous["commit"](previous,record)
+    target=f["store"]();f["recovery"](target)["recover"]()
+    profile=target["load_index"](target)["profile"]
+    assert profile["marker"]=="old progress"
+    assert dict(profile["settings"].items())=={"musicvolume":700,"soundvolume":0,"voicevolume":920}
+    existing=f["store"]();record=existing["load_index"](existing)
+    record["profile"]["settings"]["voicevolume"]=0;existing["commit"](existing,record)
+    f["seed"](root=1,slots=("slot_00101",))
+    f["recovery"](existing)["recover"]()
+    record=existing["load_index"](existing)
+    assert record["profile"]["settings"]["voicevolume"]==0 and record["slots"]["slot_00101"]
+    checks.append("new partitions inherit current local masters including a muted channel and save import preserves existing profiles")
     f=fixture();f["seed"]();target=f["store"]();f["failure"]["index"]=True
     try:f["recovery"](target)["recover"]()
     except IOError:pass

@@ -64,6 +64,22 @@ local function f32(x)
   if value>=math.ldexp(1,128) then value=math.huge end
   return sign*value
 end
+-- LuaJIT provides native bit operations and binary32 casts while the plain
+-- Lua 5.1 reference keeps its independently tested arithmetic fallback.
+local band,shift_left,shift_right
+do
+  local ok,bit=pcall(require,'bit')
+  if ok then
+    local operations={['and']=bit.band,['or']=bit.bor,xor=bit.bxor}
+    bitop=function(a,b,op)return operations[op](a,b)end
+    band,shift_left,shift_right=bit.band,bit.lshift,bit.arshift
+  end
+  local available,ffi=pcall(require,'ffi')
+  if available then
+    local scalar=ffi.new('float[1]')
+    f32=function(value)scalar[0]=value;return tonumber(scalar[0])end
+  end
+end
 local function value_type(value)
   if type(value)=='string'then return 2 end
   if type(value)=='table'and value.kind=='array'then return 3+value.element_type end
@@ -102,6 +118,60 @@ local function default(t)
   return 0
 end
 
+local SECTION_LIBRARIES={source=true,text45=true,text_dispatch=true,
+  layers=true,text47=true,secondary_text=true}
+local function section_library(name)
+  return SECTION_LIBRARIES[name:match('^psp_(.+)_s%d+%.mjo$')]==true
+end
+local function read_u32(data,at)
+  local a,b,c,d=data:byte(at,at+3)
+  return a+b*256+c*65536+d*16777216
+end
+local function write_u32(value)
+  return string.char(value%256,math.floor(value/256)%256,
+    math.floor(value/65536)%256,math.floor(value/16777216)%256)
+end
+local function function_directory(script)
+  if script.function_directory then return script.function_directory end
+  local first,keys={},{}
+  for _,row in ipairs(script.functions)do
+    local hash=row[1]
+    if first[hash]==nil then first[hash]=row[2];keys[#keys+1]=hash end
+  end
+  table.sort(keys)
+  for i,hash in ipairs(keys)do keys[i]=write_u32(hash)..write_u32(first[hash])end
+  return table.concat(keys)
+end
+local function function_offset(directory,hash)
+  local first,last=0,#directory/8
+  while first<last do
+    local middle=math.floor((first+last)/2)
+    if read_u32(directory,middle*8+1)<hash then first=middle+1 else last=middle end
+  end
+  local at=first*8+1
+  if at<=#directory and read_u32(directory,at)==hash then return read_u32(directory,at+4)end
+end
+local function code_positions(code)
+  return setmetatable({}, {__index=function(positions,offset)
+    local first,last=1,#code
+    while first<=last do
+      local middle=math.floor((first+last)/2)
+      local at=code[middle][1]
+      if at==offset then positions[offset]=middle;return middle
+      elseif at<offset then first=middle+1 else last=middle-1 end
+    end
+  end})
+end
+
+function VM:reset_loaded_scripts()
+  self.scripts={};self.script_names={};self.load_order={};self.duplicate_functions={}
+  self.function_sources={};self.function_source_by_name={};self.resolved_sources={}
+  self.unloaded_functions={};self.script_uses={};self.script_clock=0;self.section_script_count=0
+  self.functions=setmetatable({}, {__index=function(_,hash)
+    return self:resolve_global(hash)
+  end})
+end
+
 function M.new(options)
   assert(options and options.loader and options.opcodes and options.syscall)
   local numeric_profile=options.numeric_profile or 'sse32'
@@ -109,7 +179,23 @@ function M.new(options)
   local trace_limit=options.trace_limit==nil and 48 or math.max(0,math.floor(options.trace_limit))
   local trace_slots={}
   for i=1,trace_limit do trace_slots[i]={} end
+  local dispatch={}
+  for opcode,spec in pairs(options.opcodes)do
+    local name=spec[1]
+    local store=name:match('^stelemp?%.')or name:match('^stp?%.')
+    local tail=store and(name:match('^stp?%.(.*)')or name:match('^stelemp?%.(.*)'))
+    local operation,kind=name:match('^([%a]+)%.([irs])$')
+    if not operation and({rem=true,shr=true,shl=true,xor=true,andl=true,orl=true,
+      ['and']=true,['or']=true})[name]then operation,kind=name,'i'end
+    dispatch[opcode]={store=store,element=store and name:sub(1,6)=='stelem',
+      store_operation=tail and not({i=true,r=true,s=true,iarr=true,rarr=true,sarr=true})[tail]
+        and tail:match('^([%a]+)'),
+      discard=name:match('^stp%.')or name:match('^stelemp%.'),
+      array_compare=name:match('^ceq%.[irs]arr$')or name:match('^cne%.[irs]arr$'),
+      nop=name:match('^nop%.'),bsel=name:match('^bsel'),operation=operation,kind=kind}
+  end
   local vm=setmetatable({
+    dispatch=dispatch,
     loader=options.loader,opcodes=options.opcodes,syscall=options.syscall,
     after_init=options.after_init,
     restart_on_return=options.restart_on_return,
@@ -124,13 +210,16 @@ function M.new(options)
     numeric_profile=numeric_profile,
     array_3d_legacy_stride=options.array_3d_legacy_stride==true,
     case_string_relations=options.case_string_relations~=false,
-    scripts={},functions={},libraries={},frames={},stack={},stack_types={},duplicate_functions={},load_order={},
+    libraries={},frames={},stack={},stack_types={},
     globals={[0]=options.persistent_globals or{},[1]={},[2]={}},hooks={},steps=0,status='ready',
     trace={},trace_slots=trace_slots,trace_count=0,trace_head=0,trace_limit=trace_limit,
     stats_enabled=options.stats_enabled~=false,
+    call_count=0,syscall_count=0,
     opcode_counts={},syscall_counts={},syscall_keys={},flag_cache={},thread_id=1,next_thread=2,
     threads={},thread_order={1},schedule_cursor=0,context_generation=0,
+    frame_storage_pool={},
   },VM)
+  vm:reset_loaded_scripts()
   vm.threads[1]={id=1,frames=vm.frames,stack=vm.stack,stack_types=vm.stack_types,globals=vm.globals[2]}
   return vm
 end
@@ -183,12 +272,70 @@ end
 function VM:resolve(hash)
   hash=unsigned(hash)
   local frame=self:frame()
-  if frame then
-    for _,fn in ipairs(frame.script.functions)do
-      if fn[1]==hash then return {script=frame.script,offset=fn[2]} end
+  local local_function=frame and frame.script.function_map[hash]
+  if local_function then return local_function end
+  return self.functions[hash]
+end
+function VM:resolve_global(hash)
+  if type(hash)~='number'then return nil end
+  -- Schema 1 checkpoints may reserve hashes through the old unload map.
+  local legacy=self.unloaded_functions[hash]
+  if legacy then return self:load(legacy).function_map[hash]or nil end
+  local source=self.resolved_sources[hash]
+  if not source then
+    for _,candidate in ipairs(self.function_sources)do
+      if function_offset(candidate.directory,hash)then source=candidate;break end
+    end
+    if not source then return nil end
+    self.resolved_sources[hash]=source
+  end
+  local script=self.scripts[source.name]or self:load(source.name)
+  return script.function_map[hash]or nil
+end
+function VM:trim_scripts(limit,deadline)
+  if self.section_script_count<=limit then return self.section_script_count end
+  -- Only frames and executable continuations can retain section code.
+  -- Scope arrays, dialogue buffers and arguments never hold a script object.
+  local pinned,seen={},{}
+  local expired=function()return deadline and os.clock()>=deadline end
+  local function visit(action)
+    if type(action)~='table'or seen[action]then return end
+    if expired()then return end
+    seen[action]=true
+    if type(action.script)=='string'then pinned[action.script]=true end
+    if action.calls then
+      for i=(action.index or 0)+1,#action.calls do
+        if expired()then return end
+        visit(action.calls[i])
+      end
+    end
+    visit(action.done);visit(action.waiting)
+  end
+  for _,thread in pairs(self.threads)do
+    if expired()then return self.section_script_count end
+    if not thread.finished then
+      for _,frame in ipairs(thread.frames)do
+        if expired()then return self.section_script_count end
+        pinned[frame.script.name]=true;visit(frame.on_return)
+      end
+      visit(thread.at_end);visit(thread.waiting)
     end
   end
-  return self.functions[hash]
+  local candidates={}
+  for _,name in ipairs(self.load_order)do
+    if expired()then return self.section_script_count end
+    if self.function_source_by_name[name].evictable and not pinned[name]then
+      candidates[#candidates+1]=name
+    end
+  end
+  table.sort(candidates,function(a,b)return(self.script_uses[a]or 0)<(self.script_uses[b]or 0)end)
+  for _,name in ipairs(candidates)do
+    if self.section_script_count<=limit or expired()then break end
+    self.scripts[name]=nil;self.script_names[name:lower()]=nil;self.script_uses[name]=nil
+    self.section_script_count=self.section_script_count-1
+    for i,loaded in ipairs(self.load_order)do if loaded==name then table.remove(self.load_order,i);break end end
+  end
+  return self.section_script_count
 end
 function VM:spawn(hash,args,child)
   local fn=self:resolve(hash)
@@ -316,65 +463,108 @@ function VM:load(name)
   name=name:match('^[^%z]*'):gsub('\\','/'):match('([^/]*)$'):gsub('^[A-Za-z]:','')
   name=name:gsub('%.[^.]*$','')..'.mjo'
   if self.scripts[name] then return self.scripts[name] end
-  for loaded,script in pairs(self.scripts) do if loaded:lower()==name:lower() then return script end end
+  local canonical=self.script_names[name:lower()]
+  if canonical then return self.scripts[canonical] end
   local script=self.loader(name)
   if not script then self:fail('script not found: '..name) end
   -- The host resolves CP932/fullwidth case aliases to the archive's name.
   -- Reuse that script object before registering callbacks/functions again.
   if self.scripts[script.name]then return self.scripts[script.name]end
-  script.positions={}
-  for index,row in ipairs(script.code) do script.positions[row[1]]=index end
-  self.scripts[script.name]=script
-  self.load_order[#self.load_order+1]=script.name
-  if self.script_loaded then self.script_loaded(script.name)end
-  for _,fn in ipairs(script.functions) do
-    -- The original searches the current script first (0x43A470). Libraries
-    -- may intentionally repeat private helper hashes, e.g. both transit files.
-    local previous=self.functions[fn[1]]
-    if previous and previous.script~=script then
-      if fn[1]~=487755568 and fn[1]~=2981858012 then
-        self.duplicate_functions[#self.duplicate_functions+1]={hash=fn[1],
-          previous=previous.script.name,additional=script.name}
-      end
-    elseif not previous then
-      -- Native lookup includes main/init hashes when the current file does
-      -- not define them. Every fallback lookup selects the first table row,
-      -- including duplicate hashes within the same library.
-      self.functions[fn[1]]={script=script,offset=fn[2]}
-    end
+  if not script.positions then script.positions=code_positions(script.code)end
+  local directory=function_directory(script)
+  local source=self.function_source_by_name[script.name]
+  if not source then
+    source={name=script.name,directory=directory,evictable=section_library(script.name)}
+    self.function_sources[#self.function_sources+1]=source
+    self.function_source_by_name[script.name]=source
   end
+  script.function_map=setmetatable({}, {__index=function(map,hash)
+    local offset=function_offset(directory,hash)
+    local fn=offset and {script=script,offset=offset}or false
+    map[hash]=fn
+    return fn
+  end})
+  self.scripts[script.name]=script
+  self.script_names[script.name:lower()]=script.name
+  self.load_order[#self.load_order+1]=script.name
+  if source.evictable then self.section_script_count=self.section_script_count+1 end
+  if self.script_loaded then self.script_loaded(script.name)end
   return script
 end
 function VM:enter(script,offset,args,wants_result,on_return)
+  self.call_count=self.call_count+1;self.script_clock=self.script_clock+1
+  self.script_uses[script.name]=self.script_clock
   local index=script.positions[offset]
   if not index then self:fail('invalid function offset '..tostring(offset)) end
   -- Event hooks may reuse the same argument list for several calls. Each
   -- Majiro frame owns its scalar slots; arrays retain their referenced value.
-  local parameters,parameter_types={},{}
+  local pool=self.frame_storage_pool
+  local storage=pool[#pool]
+  if storage then pool[#pool]=nil
+  else storage={args={},types={},locals={},system={},tail={}} end
+  local parameters,parameter_types=storage.args,storage.types
   local parent=self:frame()
-  local argument_tail={}
+  local count
+  if type(args)=='number' then
+    -- The first declared argument is nearest the top of the caller stack.
+    local stack,types=self.stack,self.stack_types
+    local top=#stack
+    count=args
+    for i=1,count do
+      local at=top-i+1
+      local value=stack[at]
+      parameters[i],parameter_types[i]=value,types[at]or value_type(value)
+      stack[at],types[at]=nil,nil
+    end
+  else
+    count=0
+    if args then
+      local types=args._types
+      for i,value in ipairs(args)do
+        parameters[i],parameter_types[i]=value,types and types[i]or value_type(value)
+      end
+      count=#args
+    end
+  end
+  local argument_tail
   if parent then
     -- Original negative offsets address physical caller slots beyond argc.
     -- Keep explicit references to that layout instead of inventing optional
     -- arguments or weakening argcheck. Some shipped vararg helpers read here.
-    for i=#self.stack,parent.stack_base+1,-1 do
-      argument_tail[#argument_tail+1]={bank=self.stack,key=i}
-    end
-    local locals={}
-    for key in pairs(parent.locals)do if type(key)=='number'then locals[#locals+1]=key end end
-    table.sort(locals,function(a,b)return a>b end)
-    for _,key in ipairs(locals)do argument_tail[#argument_tail+1]={bank=parent.locals,key=key}end
-    argument_tail[#argument_tail+1]={bank=parent.system,key=2802105789}
-    for i=1,#parent.args do argument_tail[#argument_tail+1]={bank=parent.args,key=i}end
-    for _,slot in ipairs(parent.argument_tail or{})do argument_tail[#argument_tail+1]=slot end
+    argument_tail=storage.tail
+    argument_tail.stack,argument_tail.top,argument_tail.base=self.stack,#self.stack,parent.stack_base
+    argument_tail.locals,argument_tail.system=parent.locals,parent.system
+    argument_tail.args,argument_tail.parent=parent.args,parent.argument_tail
   end
-  for i,value in ipairs(args or {})do parameters[i]=value end
-  for i,value in ipairs(parameters)do parameter_types[i]=args._types and args._types[i]or value_type(value)end
-  self.frames[#self.frames+1]={script=script,index=index,args=parameters,locals={},
-    arg_types=parameter_types,
+  storage.system[2802105789]=count
+  self.frames[#self.frames+1]={script=script,index=index,entry_offset=offset,args=parameters,locals=storage.locals,
+    arg_types=parameter_types,storage=storage,
     argument_tail=argument_tail,
-    system={[2802105789]=#(args or {})},
+    system=storage.system,
     stack_base=#self.stack,wants_result=wants_result,on_return=on_return,line=0}
+end
+local function inherited_slot(view,index)
+  while view do
+    -- Accept checkpoints written with the former flattened slot list.
+    if not view.stack then return view[index]end
+    local count=view.top-view.base
+    if index<=count then return {bank=view.stack,key=view.top-index+1}end
+    index=index-count
+    if not view.local_order then
+      view.local_order={}
+      for key in pairs(view.locals)do
+        if type(key)=='number'then view.local_order[#view.local_order+1]=key end
+      end
+      table.sort(view.local_order)
+    end
+    count=#view.local_order
+    if index<=count then return {bank=view.locals,key=view.local_order[count-index+1]}end
+    index=index-count
+    if index==1 then return {bank=view.system,key=2802105789}end
+    index=index-1
+    if index<=#view.args then return {bank=view.args,key=index}end
+    index=index-#view.args;view=view.parent
+  end
 end
 function VM:resume(action,result)
   if not action then return end
@@ -406,13 +596,10 @@ function VM:begin(name)
   assert(#self.frames==0,'VM already started')
   local script=self:load(name)
   self.entry_script=script.name
-  local init
-  for _,fn in ipairs(script.functions)do
-    if fn[1]==2981858012 then init=fn[2];break end
-  end
+  local init=script.function_map[2981858012]
   self.status='running'
   if init then
-    self:enter(script,init,{},false,{kind='after_init',script=script.name})
+    self:enter(script,init.offset,{},false,{kind='after_init',script=script.name})
   else self:enter(script,script.main,{},false) end
 end
 function VM:load_library(name,wants_result)
@@ -430,6 +617,12 @@ function VM:call(hash,args,wants_result,on_return)
   if not fn then self:fail(string.format('unresolved function %08x',hash)) end
   self:enter(fn.script,fn.offset,args,wants_result,on_return)
 end
+local clear_table=table.clear
+if not clear_table then
+  local available,clear=pcall(require,'table.clear')
+  if available then clear_table=clear
+  else clear_table=function(entries)for key in pairs(entries)do entries[key]=nil end end end
+end
 function VM:finish()
   local frame=self:frame()
   if #self.stack<frame.stack_base+1 then
@@ -437,7 +630,7 @@ function VM:finish()
   end
   local result,result_type=self:pop_typed()
   if frame.return_value~=nil then result,result_type=frame.return_value,frame.return_type end
-  for i=#(frame.handlers or {}),1,-1 do
+  for i=frame.handlers and #frame.handlers or 0,1,-1 do
     if frame.handlers[i].kind=='destructor' then
       frame.return_value=result
       frame.return_type=result_type
@@ -449,7 +642,16 @@ function VM:finish()
     end
   end
   self:truncate_stack(frame.stack_base)
-  table.remove(self.frames)
+  self.frames[#self.frames]=nil
+  local storage=frame.storage
+  if storage and #self.frame_storage_pool<32 then
+    clear_table(storage.args)
+    clear_table(storage.types)
+    clear_table(storage.locals)
+    clear_table(storage.system)
+    clear_table(storage.tail)
+    self.frame_storage_pool[#self.frame_storage_pool+1]=storage
+  end
   if frame.wants_result then self:push(result,result_type) end
   if frame.on_return then self:resume(frame.on_return,result) end
   if #self.frames==0 then
@@ -549,6 +751,13 @@ function VM:export_state()
   for _,name in ipairs(self.load_order)do
     scripts[#scripts+1]={name=name,sha256=self.scripts[name].source_sha256}
   end
+  local function_sources={}
+  if #self.function_sources>#self.load_order then
+    for _,source in ipairs(self.function_sources)do
+      function_sources[#function_sources+1]={name=source.name,
+        directory=not self.scripts[source.name] and source.directory or nil}
+    end
+  end
   local function export_threads(source)
   local threads={}
   for id,thread in pairs(source)do
@@ -558,6 +767,8 @@ function VM:export_state()
     saved.frames={}
     for i,frame in ipairs(thread.frames)do
       assert(type(frame.on_return)~='function','non-serializable VM continuation')
+      -- Snapshot tables can outlive the returning frame.
+      frame.storage=nil
       local copy={}
       for k,v in pairs(frame)do if k~='script'and k~='index'then copy[k]=v end end
       local row=assert(frame.script.code[frame.index],'checkpoint outside bytecode')
@@ -580,6 +791,7 @@ function VM:export_state()
   return {schema=1,scripts=scripts,threads=threads,thread_id=self.thread_id,
     thread_order=thread_order,next_thread=self.next_thread,schedule_cursor=cursor,
     globals=self.globals,libraries=self.libraries,status=self.status,steps=self.steps,
+    unloaded_functions=self.unloaded_functions,function_sources=function_sources,
     entry_script=self.entry_script,exiting_context=self.exiting_context,reset_reason=self.reset_reason,
     numeric_profile=self.numeric_profile,array_3d_legacy_stride=self.array_3d_legacy_stride}
 end
@@ -594,10 +806,29 @@ function VM:import_state(data)
     'checkpoint engine numeric profile changed')
   assert(data.array_3d_legacy_stride==nil or
     data.array_3d_legacy_stride==self.array_3d_legacy_stride,'checkpoint array indexing profile changed')
-  self.scripts={};self.functions={};self.duplicate_functions={};self.load_order={}
+  self:reset_loaded_scripts()
+  self.unloaded_functions=data.unloaded_functions or{}
   for _,record in ipairs(data.scripts)do
     local script=self:load(record.name)
     assert(script.source_sha256==record.sha256,'checkpoint script changed: '..record.name)
+  end
+  if data.function_sources and #data.function_sources>0 then
+    local sources,seen={},{}
+    for _,record in ipairs(data.function_sources)do
+      local name=record.name
+      assert(type(name)=='string'and not seen[name],'invalid checkpoint script order')
+      local source=self.function_source_by_name[name]
+      if not source then
+        local directory=record.directory
+        assert(section_library(name)and type(directory)=='string'and #directory%8==0,
+          'invalid evicted checkpoint script')
+        source={name=name,directory=directory,evictable=true}
+        self.function_source_by_name[name]=source
+      end
+      sources[#sources+1]=source;seen[name]=true
+    end
+    for _,name in ipairs(self.load_order)do assert(seen[name],'missing checkpoint script order')end
+    self.function_sources=sources
   end
   local function import_threads(threads)
   for _,thread in pairs(threads)do
@@ -624,8 +855,7 @@ function VM:import_state(data)
   thread.stack_types=thread.stack_types or {};self.stack_types=thread.stack_types
   self.globals[2]=thread.globals
 end
-function VM:variable(flags,hash,offset)
-  local decoded=self:flags(flags)
+local function variable(self,decoded,hash,offset)
   local scope,vartype=decoded.scope,decoded.vartype
   if vartype>5 then self:fail('unsupported variable type '..vartype) end
   if scope==3 then
@@ -634,7 +864,7 @@ function VM:variable(flags,hash,offset)
     if offset<=-2 then
       local index=-offset-1
       if index>#frame.args then
-        local inherited=(frame.argument_tail or{})[index-#frame.args]
+        local inherited=inherited_slot(frame.argument_tail,index-#frame.args)
         if inherited then return inherited.bank,inherited.key,vartype end
       end
       return frame.args,index,vartype
@@ -645,28 +875,34 @@ function VM:variable(flags,hash,offset)
   if scope>2 then self:fail('invalid variable scope '..scope) end
   return self.globals[scope],hash,vartype
 end
-function VM:slot(flags,hash,offset,element)
-  local bank,key,vartype=self:variable(flags,hash,offset)
+function VM:variable(flags,hash,offset)
+  return variable(self,self:flags(flags),hash,offset)
+end
+local function slot(self,decoded,hash,offset,element)
+  local bank,key,vartype=variable(self,decoded,hash,offset)
+  local owner
   if bank[key]==nil then
     -- Parameters and allocated locals must exist. Global defaults are typed.
-    if self:flags(flags).scope==3 then self:fail('unallocated local/argument '..offset) end
+    if decoded.scope==3 then self:fail('unallocated local/argument '..offset) end
     bank[key]=default(element and vartype+3 or vartype)
   end
   if element then
     local array=bank[key]
+    owner=array
     if type(array)~='table' or array.kind~='array' then self:fail('array variable required') end
-    local dimensions=self:flags(flags).dimensions
+    local dimensions=decoded.dimensions
     local shape=array.dims
     if array.native_dimensions and #shape==3 and dimensions>0 then
       shape={}
       for i=1,dimensions do shape[i]=array.dims[3-dimensions+i]end
     end
     if dimensions==0 or #shape~=dimensions then self:fail('array dimensionality mismatch') end
-    local indices={}
-    for i=dimensions,1,-1 do indices[i]=self:pop() end
+    local third=dimensions==3 and self:pop()or nil
+    local second=dimensions>=2 and self:pop()or nil
+    local first=self:pop()
     local flat=0
     for i=1,dimensions do
-      local index=indices[i]
+      local index=i==1 and first or i==2 and second or third
       if type(index)~='number' or index%1~=0 then self:fail('nonintegral array index')end
       if shape[i]<=0 then self:fail('array dimension is empty')end
       -- Original 0x43A590 wraps every coordinate by its dimension, adding
@@ -679,7 +915,10 @@ function VM:slot(flags,hash,offset,element)
     bank,key,vartype=array.values,flat,array.element_type
     if bank[key]==nil then bank[key]=default(vartype) end
   end
-  return bank,key,vartype
+  return bank,key,vartype,owner
+end
+function VM:slot(flags,hash,offset,element)
+  return slot(self,self:flags(flags),hash,offset,element)
 end
 function VM:jump(offset)
   local index=self:frame().script.positions[offset]
@@ -737,9 +976,12 @@ function VM:binary(op,a,b,t)
   elseif op=='orl' then return bool(truth(a) or truth(b))
   elseif op=='and' or op=='or' or op=='xor' then return bitop(a,b,op)
   elseif op=='shl' then
+    if shift_left then return shift_left(a,b) end
     local shift=unsigned(b)%32
     result=(unsigned(a)%2^(32-shift))*2^shift
-  elseif op=='shr' then return math.floor(signed(a)/2^(unsigned(b)%32))
+  elseif op=='shr' then
+    if shift_right then return shift_right(a,b) end
+    return math.floor(signed(a)/2^(unsigned(b)%32))
   else self:fail('unsupported operator '..op) end
   if t=='i' then return signed(result) end
   if t=='r' then return f32(result) end
@@ -756,7 +998,20 @@ end
 function VM:step()
   local frame=self:frame()
   if not frame then self.status='finished';return false end
-  local row=frame.script.code[frame.index]
+  local script=frame.script
+  local cache=script.execution_code
+  local row
+  if cache then
+    if script.execution_ways==1 then row=cache[frame.index]or script.code[frame.index]
+    else
+      local mask=script.execution_mask
+      local set=band and mask and band(frame.index-1,mask)or(frame.index-1)%script.execution_sets
+      local slot=set*2+1
+      if script.execution_indices[slot]==frame.index then row=cache[slot]
+      elseif script.execution_indices[slot+1]==frame.index then row=cache[slot+1]
+      else row=script.code[frame.index]end
+    end
+  else row=script.code[frame.index]end
   if not row then self:fail('execution beyond script') end
   local spec=self.opcodes[row[2]]
   if not spec then self:fail('opcode description missing') end
@@ -764,11 +1019,12 @@ function VM:step()
   self.current_offset=row[1]
   frame.index=frame.index+1
   local name=spec[1]
+  local decoded=self.dispatch[row[2]]
   self.steps=self.steps+1
   if self.stats_enabled then
     self.opcode_counts[name]=(self.opcode_counts[name] or 0)+1
   end
-  local limit=trace_buffer(self)
+  local limit=self.trace_limit and self.trace_limit>0 and trace_buffer(self)
   if limit then
     self.trace_head=self.trace_head%limit+1
     local slot=self.trace_slots[self.trace_head]
@@ -794,8 +1050,11 @@ function VM:step()
   elseif name=='pop' then self:pop()
   elseif name=='ret' then self:finish()
   elseif name=='call' or name=='callp' then
-    self:call(row[3],self:arguments(row[5]),name=='call')
+    local count=row[5]
+    if count>#self.stack-frame.stack_base then self:fail('operand stack underflow')end
+    self:call(row[3],count,name=='call')
   elseif name=='syscall' or name=='syscallp' then
+    self.syscall_count=self.syscall_count+1
     local args=self:arguments(row[4])
     if self.stats_enabled then
       local key=self.syscall_keys[row]
@@ -845,37 +1104,35 @@ function VM:step()
     else yes=self:binary(operation,a,value,({'i','r','s'})[kind+1])~=0 end
     if yes then self:jump(row[3]) end
   elseif name=='ld' or name=='ldelem' then
-    local flags=row[3];local bank,key,t=self:slot(flags,row[4],row[5],name=='ldelem')
-    local value=bank[key];local modifier=flags%8
+    local flags=self:flags(row[3])
+    local bank,key,t=slot(self,flags,row[4],row[5],name=='ldelem')
+    local value=bank[key];local modifier=flags.modifier
     if modifier~=0 then
       if modifier>4 then self:fail('invalid reserved load modifier '..modifier)end
       if t>1 then self:fail('unsupported nonnumeric load modifier')end
       local updated=value+((modifier==1 or modifier==3)and 1 or -1)
       updated=t==1 and f32(updated)or signed(updated)
       bank[key]=updated
-      if self:flags(flags).scope==0 and self.persistent_changed then self.persistent_changed()end
+      if flags.scope==0 and self.persistent_changed then self.persistent_changed()end
       if modifier<=2 then value=updated end
     end
-    local invert=self:flags(flags).invert
+    local invert=flags.invert
     if invert==1 then value=t==1 and f32(-value) or signed(-value)
     elseif invert==2 and t==0 then value=bool(not truth(value))
     elseif invert==3 and t==0 then value=signed(4294967295-unsigned(value)) end
     local kind=t
-    if self:flags(flags).scope==3 and row[5]<=-2 and frame.arg_types then
+    if flags.scope==3 and row[5]<=-2 and frame.arg_types then
       kind=frame.arg_types[-row[5]-1]or kind
     end
     if t==0 and(invert==2 or invert==3)then kind=0 end
     self:push(value,kind)
-  elseif name:match('^stelemp?%.') or name:match('^stp?%.') then
-    local element=name:sub(1,6)=='stelem'
-    local bank,key,t=self:slot(row[3],row[4],row[5],element)
+  elseif decoded.store then
+    local element=decoded.element
+    local flags=self:flags(row[3])
+    local bank,key,t,array=slot(self,flags,row[4],row[5],element)
     local value,source_type=self:pop_typed()
     local source_value=value
-    local tail=name:match('^stp?%.(.*)') or name:match('^stelemp?%.(.*)')
-    local operation
-    if tail and not ({i=true,r=true,s=true,iarr=true,rarr=true,sarr=true})[tail] then
-      operation=tail:match('^([%a]+)')
-    end
+    local operation=decoded.store_operation
     local expression
     if element then
       local operand=t<=1 and raw_number(value,source_type,t)or value
@@ -904,8 +1161,9 @@ function VM:step()
       expression=value;source_type=t
     end
     bank[key]=value
-    if self:flags(row[3]).scope==0 and self.persistent_changed then self.persistent_changed()end
-    local discard=name:match('^stp%.') or name:match('^stelemp%.')
+    if array then array.revision=(array.revision or 0)+1 end
+    if flags.scope==0 and self.persistent_changed then self.persistent_changed()end
+    local discard=decoded.discard
     if not discard then self:push(expression,source_type) end
   elseif name=='notl' then self:push(bool(not truth(self:pop())))
   elseif name=='not' then self:push(signed(4294967295-unsigned(self:pop())))
@@ -913,7 +1171,7 @@ function VM:step()
   elseif name=='neg.r' then self:push(f32(-self:pop()),1)
   elseif name=='conv.i' then self:push(self:integer(self:pop()))
   elseif name=='conv.r' then self:push(f32(self:pop()),1)
-  elseif name:match('^ceq%.[irs]arr$')or name:match('^cne%.[irs]arr$')then
+  elseif decoded.array_compare then
     -- Original 0x43BB90 / 0x43CE30 compare the array object addresses,
     -- release both operands and push an integer; contents are not compared.
     local b,a=self:pop(),self:pop()
@@ -921,7 +1179,7 @@ function VM:step()
       self:fail('array comparison requires array operands')
     end
     self:push(bool((a==b)==(name:sub(1,3)=='ceq')))
-  elseif name:match('^nop%.') then -- documented no-op opcodes only
+  elseif decoded.nop then -- documented no-op opcodes only
   elseif name=='bsel.4' then
     -- Original 0x439E23 stores one destination in frame+0x20. It is
     -- separate from mouse hooks and from the return/destructor target.
@@ -939,7 +1197,7 @@ function VM:step()
         break
       end
     end
-  elseif name:match('^bsel') then
+  elseif decoded.bsel then
     frame.handlers=frame.handlers or {}
     if name=='bsel.clr' then
       -- Original 0x43C810 zeros three mouse slots; repeated clears are valid.
@@ -959,9 +1217,7 @@ function VM:step()
     if not self.text_ops then self:fail('text provider missing')end
     self.text_ops.execute(self,name,row[3])
   else
-    local operation,t=name:match('^([%a]+)%.([irs])$')
-    if not operation and ({rem=true,shr=true,shl=true,xor=true,andl=true,orl=true,
-      ['and']=true,['or']=true})[name] then operation,t=name,'i' end
+    local operation,t=decoded.operation,decoded.kind
     if not operation then self:fail('unimplemented opcode '..name) end
     local b,a=self:pop(),self:pop()
     local comparison=COMPARISONS[operation]
@@ -972,6 +1228,13 @@ end
 function VM:run(budget,deadline,clock)
   if self.status=='blocked' or self.status=='finished' then return self.status end
   self.host_budget_exhausted=false
+  -- A zero wait surrenders this host tick. Resume only waits inherited from
+  -- the previous tick; each runnable source thread still gets its quantum.
+  self:save_thread()
+  for _,t in pairs(self.threads)do
+    if t.waiting and t.waiting.kind=='yield'then t.waiting=nil end
+  end
+  self.waiting=self.threads[self.thread_id].waiting
   local consumed=0
   while consumed<budget do
     -- A native dialog suspends the complete interpreter while the owner
@@ -988,10 +1251,6 @@ function VM:run(budget,deadline,clock)
       local position=(self.schedule_cursor+shift-1)%#self.thread_order+1
       local candidate=self.thread_order[position]
       local t=self.threads[candidate]
-      if t.waiting and t.waiting.kind=='yield'then
-        t.waiting=nil
-        if candidate==self.thread_id then self.waiting=nil end
-      end
       if not t.finished and (#t.frames>0) and (not t.waiting or t.terminate_requested) then
         id=candidate;self.schedule_cursor=position;break
       end

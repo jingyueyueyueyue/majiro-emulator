@@ -1,6 +1,8 @@
 -- Backward pixel dependencies remove obsolete scenes from save replay.
 local M={}
 local function operands(op,n)
+  if op=='blitmod'or op=='glyph9'then return n[1],n[2]end
+  if op=='fadetablecopy'then return n[6],n[1]end
   if op=='copy'or op=='extcopy'or op=='modify'or op=='revmulcopy'or
     op=='mulcopy'or op=='mosaic'or op=='thumbrect'or op=='tablecopy'then return n[6],n[1]
   elseif op=='fuchidori'then return n[2],n[1]
@@ -83,7 +85,8 @@ function M.compact(commands,live)
           pixels[dest]=nil
         elseif op=='thumbnail'then pixels[dest]=nil end
         if source then need(source)end
-        if op=='fuchidori'then need(n[3])elseif op=='tablecopy'then need(n[9])end
+        if op=='fuchidori'or op=='glyph9'then need(n[3])
+        elseif op=='tablecopy'or op=='fadetablecopy'then need(n[9])end
       end
     end
   end

@@ -56,7 +56,8 @@ final class SaveMigration {
             if(indexes==null)continue;
             Arrays.sort(indexes,(a,b)->a.getName().compareTo(b.getName()));
             if(indexes.length>256)throw new IOException("too many legacy save indexes");
-            for(File index:indexes)result.put(new JSONObject().put("root",root).put("name",index.getName()));
+            for(File index:indexes)result.put(new JSONObject().put("root",root).put("name",index.getName())
+                .put("modified_ms",index.lastModified()));
         }
         return result.toString();
     }

@@ -27,6 +27,94 @@ end
 
 
 class VMTests(unittest.TestCase):
+    def test_linked_argument_tail_survives_serialized_checkpoint(self):
+        self.lua.globals()['CODEC']=self.lua.execute((ROOT/'player/runtime/majiro_codec.lua').read_text(encoding='utf-8'))
+        got=self.lua.execute('''
+          local v=makevm{{0,0x800,0},{6,0x82b}}
+          local script=v:frame().script
+          v:push(73,0);v:enter(script,0,{11},true)
+          v:frame().locals[0]=91;v:frame().local_order={0}
+          v:enter(script,0,{22},true)
+          local bank,key=v:variable(0x60,0,-3)
+          local before=bank[key]
+          local saved=CODEC.decode(CODEC.encode(v:export_state()))
+          local restored=makevm{{0,0x800,0},{6,0x82b}};restored:import_state(saved)
+          local bank2,key2=restored:variable(0x60,0,-3)
+          bank2[key2]=123
+          assert(restored.frames[2].locals[0]==123)
+          return{before,bank2[key2],v.frames[2].locals[0]}
+        ''')
+        self.assertEqual(table_value(got),[91,123,91])
+
+    def test_yield_surrenders_one_tick_and_preserves_other_threads(self):
+        got=self.lua.execute('''
+          local v=VM_MODULE.new{opcodes=OPCODES,loader=function()
+            return{name='yield.mjo',main=0,functions={{99,0}},
+              code={{0,0x835,1,0},{8,0x82c,0}}}end,
+            syscall=function(vm)vm.waiting={kind='yield'};return 0 end}
+          v:begin('yield.mjo');v:spawn(99,{},false)
+          local before=v.steps;assert(v:run(30000)=='waiting')
+          assert(v.steps-before==2 and v.threads[1].waiting and v.threads[2].waiting)
+          before=v.steps;v:run(30000)
+          return{v.steps-before,v.threads[1].frames[1].index,v.threads[2].frames[1].index}
+        ''')
+        self.assertEqual(table_value(got),[4,2,2])
+
+    def test_section_eviction_lazy_resolution_and_checkpoint(self):
+        got=self.lua.execute('''
+          local counts={}
+          local function loader(name)
+            counts[name]=(counts[name]or 0)+1
+            local key=name=='psp_source_s01.mjo'and 101 or 102
+            return{name=name,main=0,functions={{key,0}},source_sha256='fixture',code={{0,0x800,7},{6,0x82b}}}
+          end
+          local function make()return VM_MODULE.new{opcodes=OPCODES,loader=loader,syscall=function()end}end
+          local v=make();v:begin('main.mjo');v:load('psp_source_s01.mjo');v:load('psp_source_s02.mjo')
+          assert(v:trim_scripts(1)==1 and v.scripts['psp_source_s01.mjo']==nil)
+          local data=v:export_state();local restored=make();restored:import_state(data)
+          assert(restored:resolve(101).script.name=='psp_source_s01.mjo')
+          return{counts['psp_source_s01.mjo'],#restored.load_order}
+        ''')
+        self.assertEqual(table_value(got),[2,3])
+
+    def test_section_collisions_and_continuations_survive_eviction(self):
+        self.lua.globals()['CODEC']=self.lua.execute(
+            (ROOT/'player/runtime/majiro_codec.lua').read_text(encoding='utf-8'))
+        got=self.lua.execute('''
+          local families={'source','text45','text_dispatch','layers','text47','secondary_text'}
+          local names={}
+          for i,family in ipairs(families) do names[i]='psp_'..family..'_s04.mjo' end
+          local function make()
+            return VM_MODULE.new{opcodes=OPCODES,syscall=function()end,
+              loader=function(name)
+                local offset=name==names[1] and 6 or 0
+                local functions=name=='main.mjo' and {} or {{99,offset},{99,12},{313,12}}
+                return{name=name,main=0,source_sha256=name,functions=functions,
+                       code={{0,0x800,7},{6,0x800,8},{12,0x82b}}}
+              end}
+          end
+          local v=make();v:begin('main.mjo')
+          v:load(names[1]);v:load(names[2]);v:load(names[3]);v:load(names[4]);v:load(names[5]);v:load(names[6])
+          v:load('unrelated.mjo')
+          local first,nested=v:load(names[1]),v:load(names[2])
+          v:enter(nested,0,{},false,{kind='enter',script=names[6],offset=0})
+          assert(v:resolve(99).script==nested and v:resolve(99).offset==0)
+          assert(v:trim_scripts(0,0)==6)
+          assert(v:trim_scripts(0)==2 and not v.scripts[names[1]])
+          assert(v.scripts[names[2]] and v.scripts[names[6]] and v.scripts['unrelated.mjo'])
+          local saved=CODEC.decode(CODEC.encode(v:export_state()))
+          local restored=make();restored:import_state(saved)
+          assert(restored:resolve(99).script.name==names[2])
+          assert(restored.functions[99].script.name==names[1] and restored.functions[99].offset==6)
+          -- Legacy state maps reserve their owner even before its first reload.
+          saved=CODEC.decode(CODEC.encode(v:export_state()))
+          saved.function_sources=nil;saved.unloaded_functions={[99]=names[1]}
+          local legacy=make();legacy:import_state(saved)
+          assert(legacy.functions[99].script.name==names[1])
+          return{first.function_map[99].offset,nested.function_map[99].offset,#saved.scripts}
+        ''')
+        self.assertEqual(table_value(got),[6,0,4])
+
     def setUp(self):
         self.lua = create_lua()
         self.lua.globals()["VM_MODULE"] = self.lua.execute((ROOT / "player/runtime/majiro_vm.lua").read_text(encoding="utf-8"))

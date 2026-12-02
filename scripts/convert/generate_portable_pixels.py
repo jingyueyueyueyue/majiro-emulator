@@ -23,7 +23,7 @@ def generate(output):
     body = body.replace("static std::vector<std::wstring> private_fonts;\n", "")
     algorithm = section(source, "static void composite(", "static std::wstring save_path(")
     basic = section(source, '    if(op=="create")', '    if(op=="glyphs")')
-    advanced = section(source, '    if(op=="modify")', 'extern "C" __declspec(dllexport) char*')
+    advanced = section(source, '    if(op=="modify")', 'extern "C" __declspec(dllexport) char* __cdecl RuriPixels(')
     # Advanced includes the terminal throw/brace of run().
     generated = wrapper.replace("/*PAGE_ALGORITHMS*/", body + "\n" + algorithm)
     generated = generated.replace("/*BASIC_OPERATIONS*/", basic)

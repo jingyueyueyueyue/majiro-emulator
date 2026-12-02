@@ -29,6 +29,7 @@ function M.new(metadata,decode)
   end
   local function apply(script)
     if not script.patch_source then return script end
+    if script.materialize then script:materialize()end
     assert(not script.raw_patch_applied,'raw patch adapter applied twice')
     local record=assert(metadata.scripts[script.name:lower()],'raw patch script metadata absent')
     assert(record.sha256==script.source_sha256,'raw patch script hash changed')

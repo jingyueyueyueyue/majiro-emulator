@@ -31,6 +31,7 @@ EXTRA_SUITES = (
     "test_startup_performance",
     "test_android_keyboard",
     "test_android_touch_keys",
+    "test_psp_controller", "test_psp_storage_receipts", "test_psp_dialog_receipts", "test_psp_vtimer",
     "test_android_event_wait",
     "test_original_text_shadow",
     "test_original_typefaces",

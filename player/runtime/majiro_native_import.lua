@@ -179,7 +179,7 @@ function M.new(options)
         local marked={}
         for _,line in ipairs(record.marked_line_ids)do marked[line]=true end
         local current_line=0
-        for _,row in ipairs(loaded.code)do
+        for row_index=1,#loaded.code do local row=loaded.code[row_index]
           if row[2]==0x83a then current_line=row[3];if current_line>=32768 then current_line=current_line-65536 end end
           if marked[current_line]then
             progress.lines[loaded.source_sha256..':'..current_line]=true

@@ -22,6 +22,8 @@ struct ScriptSummary {
     bool has_main = false;
 };
 Archive read_archive(const ReadAt& read, uint64_t size);
-ScriptSummary read_script(std::vector<uint8_t> data);
+ScriptSummary read_script(const std::vector<uint8_t>& data,
+                          std::vector<uint32_t>* instruction_offsets = nullptr,
+                          std::vector<uint8_t>* decoded_code = nullptr);
 std::string inspect_archive(const ReadAt& read, uint64_t size, bool scripts);
 }

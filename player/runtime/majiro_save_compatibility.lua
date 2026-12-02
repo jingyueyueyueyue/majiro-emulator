@@ -1,5 +1,19 @@
 -- Upgrade only recognized same-game identities; old indexes remain immutable.
 local M={}
+local audio_fields={'musicvolume','soundvolume','voicevolume'}
+
+local function portable_audio(profile)
+  local settings=type(profile)=='table'and profile.settings
+  if type(settings)~='table'then return nil end
+  local result={}
+  for _,field in ipairs(audio_fields)do
+    local value=settings[field]
+    if type(value)~='number'or value<0 or value>1000 or value%1~=0 then return nil end
+    result[field]=value
+  end
+  return result
+end
+
 function M.new(store,host,json,resources,validate)
   local codec=store.codec
   local accepted={[store.identity]=true}
@@ -40,7 +54,9 @@ function M.new(store,host,json,resources,validate)
     local changed=false
     local recovered,rejected,conflicts=0,0,0
     local had_slots=next(index.slots)~=nil
+    local needs_profile=not had_slots and index.profile==nil
     local profile_recovered=false
+    local newest_audio,newest_audio_time
     index.recovered=index.recovered or{}
     for _,source in ipairs(sources)do
       if not(source.root==0 and source.name==store:index_name())then
@@ -54,6 +70,16 @@ function M.new(store,host,json,resources,validate)
           -- patch revision changed its identity; companion roots still need
           -- an explicitly recognized identity.
           local same_directory_root=source.root==0 and source.name=='index.mjs'
+          -- New script partitions can reuse master volumes from the same
+          -- game and mode without accepting foreign checkpoints or globals.
+          local modified=source.modified_ms
+          if needs_profile and source.root==0 and type(modified)=='number'
+             and modified>0 and (not newest_audio_time or modified>newest_audio_time)
+             and old.schema==1 and type(old.identity)=='string'
+             and #old.identity==64 and source.name=='index_'..old.identity..'.mjs'then
+            local audio=portable_audio(old.profile)
+            if audio then newest_audio,newest_audio_time=audio,modified end
+          end
           if not api.accepts(old.identity)and not same_directory_root then return end
           assert(old.schema==1 and type(old.slots)=='table','invalid legacy index')
           local candidate=codec.clone(index)
@@ -98,7 +124,7 @@ function M.new(store,host,json,resources,validate)
               end
             end
           end
-          if not had_slots and not profile_recovered and all_valid and old.profile then
+          if needs_profile and not profile_recovered and all_valid and type(old.profile)=='table'then
             candidate.profile=codec.clone(old.profile);profile_recovered=true
           end
           -- A receipt is published in the same atomic index as recovered slots.
@@ -113,6 +139,12 @@ function M.new(store,host,json,resources,validate)
           if M.log then M.log('legacy index '..tostring(source.name)..': '..tostring(problem))end
         end
       end
+    end
+    if newest_audio then
+      index.profile=index.profile or{}
+      if type(index.profile.settings)~='table'then index.profile.settings={}end
+      for field,value in pairs(newest_audio)do index.profile.settings[field]=value end
+      changed=true
     end
     if changed then store:commit(index)end
     return {recovered=recovered,rejected=rejected,conflicts=conflicts}

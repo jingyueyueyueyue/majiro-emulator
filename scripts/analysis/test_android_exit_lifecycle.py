@@ -32,6 +32,7 @@ public class DocumentsContract{public static String getTreeDocumentId(android.ne
 "android/view/KeyEvent.java": """package android.view;public class KeyEvent{
  public static final int KEYCODE_BACK=4,ACTION_UP=1,ACTION_DOWN=0,ACTION_MULTIPLE=2,FLAG_SOFT_KEYBOARD=2,FLAG_CANCELED=32;
  public static final int KEYCODE_0=7,KEYCODE_9=16,KEYCODE_A=29,KEYCODE_Z=54;
+ public static final int KEYCODE_Q=45,KEYCODE_W=51,KEYCODE_S=47,KEYCODE_X=52;
  public static final int KEYCODE_DPAD_UP=19,KEYCODE_DPAD_DOWN=20,KEYCODE_DPAD_LEFT=21,KEYCODE_DPAD_RIGHT=22;
  public static final int KEYCODE_ALT_LEFT=57,KEYCODE_ALT_RIGHT=58,KEYCODE_SHIFT_LEFT=59,KEYCODE_SHIFT_RIGHT=60;
  public static final int KEYCODE_TAB=61,KEYCODE_SPACE=62,KEYCODE_ENTER=66,KEYCODE_DEL=67;

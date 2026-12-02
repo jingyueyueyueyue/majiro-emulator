@@ -143,6 +143,7 @@ final class GameSettingsOverlay {
         hide.setOnClickListener(v->setTouchKeysVisible(false));header.addView(hide);
         touchPanel.addView(header);
         LinearLayout top=new LinearLayout(activity),bottom=new LinearLayout(activity);
+        LinearLayout psp=new LinearLayout(activity),pspSystem=new LinearLayout(activity);
         touchKey(top,"↑","方向键上",KeyEvent.KEYCODE_DPAD_UP);
         touchKey(top,"回车","回车键，确认",KeyEvent.KEYCODE_ENTER);
         touchKey(top,"空格","空格键",KeyEvent.KEYCODE_SPACE);
@@ -151,7 +152,16 @@ final class GameSettingsOverlay {
         touchKey(bottom,"↓","方向键下",KeyEvent.KEYCODE_DPAD_DOWN);
         touchKey(bottom,"→","方向键右",KeyEvent.KEYCODE_DPAD_RIGHT);
         touchKey(bottom,"Shift","Shift 键，按住生效",KeyEvent.KEYCODE_SHIFT_LEFT);
+        touchKey(psp,"L","PSP L，按住可组合方向键",KeyEvent.KEYCODE_Q);
+        touchKey(psp,"R","PSP R，按住可组合方向键",KeyEvent.KEYCODE_W);
+        touchKey(psp,"△","PSP 三角",KeyEvent.KEYCODE_S);
+        touchKey(psp,"□","PSP 方块",KeyEvent.KEYCODE_A);
+        touchKey(pspSystem,"○","PSP 圆圈",KeyEvent.KEYCODE_Z);
+        touchKey(pspSystem,"×","PSP 叉",KeyEvent.KEYCODE_X);
+        touchKey(pspSystem,"START","PSP START",KeyEvent.KEYCODE_TAB);
+        touchKey(pspSystem,"SELECT","PSP SELECT",KeyEvent.KEYCODE_DEL);
         touchPanel.addView(top);touchPanel.addView(bottom);
+        touchPanel.addView(psp);touchPanel.addView(pspSystem);
         FrameLayout.LayoutParams params=new FrameLayout.LayoutParams(Ui.dp(activity,336),-2,Gravity.BOTTOM|Gravity.LEFT);
         params.setMargins(Ui.dp(activity,8),Ui.dp(activity,8),Ui.dp(activity,8),Ui.dp(activity,8));
         layer.addView(touchPanel,params);fitTouchPanel();

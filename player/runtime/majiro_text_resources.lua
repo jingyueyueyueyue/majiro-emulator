@@ -199,6 +199,7 @@ function M.new(mode,config,host,modules)
     else assert(kind=='original','unverified local text resource: '..path)end
   end
   function api.apply(script)
+    if (api.raw or api.text)and script.materialize then script:materialize()end
     if api.raw then script=api.raw.apply(script)end
     if api.text then script=api.text.apply(script)end
     return script

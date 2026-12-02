@@ -5,7 +5,7 @@ local replay_operations={create=true,load=true,load8=true,alpha=true,antidata=tr
   text=true,glyphs=true,paste=true,modify=true,thumbnail=true,release=true,drawmode=true,
   reverse=true,revmulcopy=true,mulcopy=true,overlayfill=true,mosaic=true,
   thumbrect=true,fuchidori=true,tablecopy=true,smoothframe=true,
-  page_state=true,page_pixels=true}
+  page_state=true,page_pixels=true,blitmod=true,glyph9=true,fadetablecopy=true}
 function M.validate_checkpoint(packet,commands)
   assert(type(packet)=='table'and packet.schema==1 and type(packet.state)=='table'
     and type(packet.vm)=='table'and type(commands)=='table','invalid checkpoint structure')
@@ -653,6 +653,16 @@ function M.install(define,state,options,providers,graphics)
   local native_importer
   local native_plans=setmetatable({},{__mode='k'})
   return {key=key,capture=capture,
+    external_index_deleted=function()
+      assert(store and store.external_index_deleted,'external save deletion store is unavailable')
+      index=store:external_index_deleted();state.save_catalog=index.slots;checkpoint=nil
+    end,
+    plan_profile=function(vm,persistent)
+      assert(store and store.plan_commit,'profile capacity store is unavailable')
+      local candidate=codec.clone(index)
+      candidate.profile=profile({globals={[0]=persistent}})
+      return store:plan_commit(candidate)
+    end,
     plan_native_import=function(vm,native,manifest,system_native,readmarks_native)
       native_importer=native_importer or options.modules('runtime/majiro_native_import.lua').new(options)
       local plan=native_importer.plan(native,manifest,snapshot(vm),vm,system_native,readmarks_native)

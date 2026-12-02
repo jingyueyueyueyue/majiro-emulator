@@ -9,7 +9,7 @@ from port_common import ROOT,native_pixels_library,player_pixels_library
 
 
 class Pixels:
-    def __init__(self,port=False):
+    def __init__(self,port=False,initialize_font=True):
         self.path=native_pixels_library()if port else player_pixels_library()
         self.dll = ctypes.CDLL(str(self.path))
         self.dll.RuriPixels.argtypes = [ctypes.c_char_p]
@@ -17,8 +17,9 @@ class Pixels:
         self.dll.Delete.argtypes = [ctypes.c_void_p]
         self.dll.Delete.restype = None
         self("reset")
-        reply=self("fontfile "+str(ROOT/"resources/font/SourceHanSansSC-Regular.otf"))
-        if reply!="OK":raise RuntimeError(reply)
+        if initialize_font:
+            reply=self("fontfile "+str(ROOT/"resources/font/SourceHanSansSC-Regular.otf"))
+            if reply!="OK":raise RuntimeError(reply)
 
     def __call__(self, request: str):
         if request.startswith("batch\n"):

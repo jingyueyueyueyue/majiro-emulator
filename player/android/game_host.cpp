@@ -10,6 +10,12 @@
 #include "media_cache.hpp"
 #include "lua_memory.hpp"
 #include "event_wait.hpp"
+#include "../core/owner_executor.hpp"
+#include "psp_controller.hpp"
+#include "../core/psp_vtimer.hpp"
+#include "../core/psp_runtime_data.hpp"
+#include <optional>
+#include <new>
 #include <jni.h>
 #include <android/log.h>
 #include <unistd.h>
@@ -20,6 +26,7 @@
 #include <array>
 #include <cerrno>
 #include <cstdint>
+#include <ctime>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -29,6 +36,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if __has_include("psp_math.generated.hpp")
+#include "psp_math.generated.hpp"
+#endif
 extern "C" {
 #include "lua.h"
 #include "lauxlib.h"
@@ -36,7 +46,11 @@ extern "C" {
 }
 
 namespace {
-JNIEnv* env;
+thread_local JNIEnv* env;
+std::unique_ptr<majiro::OwnerExecutor> logic_executor;
+std::unique_ptr<majiro::android_host::EventWait> event_wait;
+uint64_t submitted_sequence=0,completed_sequence=0;
+bool gpu_backend=false;
 jclass bridge;
 lua_State* lua;
 SDL_Renderer* renderer;
@@ -45,6 +59,20 @@ majiro::android_host::LuaMemory lua_memory;
 std::vector<uint8_t> screen_rgba;
 uint64_t screen_cpu_updates=0,last_render_error_log=0;
 uint64_t vm_time_us=0,present_time_us=0,jni_time_us=0,perf_frequency=0;
+uint64_t tick_wall_us=0,logic_time_us=0,owner_wait_us=0;
+uint64_t host_ticks=0,event_wait_us=0,event_wait_calls=0;
+uint64_t wake_zero=0,wake_1=0,wake_2_4=0,wake_5_16=0,wake_over_16=0;
+struct TickTiming { uint64_t timestamp_us, duration_us, steps; };
+struct FrameTiming { uint64_t timestamp_us; bool black; };
+constexpr size_t frame_timing_limit=16384;
+constexpr size_t tick_timing_limit=65536;
+std::vector<FrameTiming> changed_frames;
+std::vector<TickTiming> tick_timings;
+std::vector<uint64_t> cpu_present_durations;
+uint64_t timing_start=0, dropped_frames=0, dropped_ticks=0;
+uint64_t dropped_cpu_presents=0;
+bool vsync_request_ok=false;
+bool capture_timings=false;
 bool render_paused=false;
 std::string application_id;
 std::string json_string(const std::string& text);
@@ -56,7 +84,16 @@ std::string translation_mode="original";
 std::string runtime_text_encoding="cp932";
 struct PatchLayer{std::string directory,kind,encoding;};
 std::vector<PatchLayer> patch_layers;
-struct Source { int descriptor; uint64_t bytes; majiro::Archive archive;std::string name;bool active=true;bool image_only=false;std::string scope="original"; };
+struct Source {
+    int descriptor;
+    uint64_t bytes;
+    majiro::Archive archive;
+    std::string name;
+    bool active=true;
+    bool image_only=false;
+    std::string scope="original";
+    std::map<std::string,std::string> packaged_text_digests;
+};
 struct Entry { size_t archive; majiro::Member member; std::string name; };
 std::vector<Source> sources;
 std::vector<size_t> source_order;
@@ -68,6 +105,7 @@ std::map<std::string,std::string> text_snapshot;
 std::map<std::string,std::set<std::string>> text_catalog;
 std::map<std::string,std::string> archive_text_identity;
 std::map<std::string,std::string> archive_text_snapshot;
+std::map<std::string,std::map<std::string,bool>> packaged_png_alpha;
 bool text_snapshot_ready=false;
 majiro::TextSnapshotCache text_bytes;
 struct CachedImage {
@@ -94,8 +132,47 @@ bool movie_texture_mode=false,movie_surface_active=false;
 bool movie_clear_background=false;
 SDL_FRect movie_rect{0,0,1280,720};
 void refresh_movie_frame();
+bool psp_display_owned();
 std::map<int, bool> key_down;
 std::map<int, int> physical_keys;
+majiro::psp_host::Controller psp_controller;
+std::map<SDL_JoystickID,SDL_Gamepad*> psp_gamepads;
+bool psp_input_focused=true;
+majiro::psp_host::ControllerSample sample_psp_controller() {
+    bool ready=true;
+    int count=0;
+    auto ids=SDL_GetGamepads(&count);
+    if(!ids)ready=false;
+    std::set<SDL_JoystickID> present;
+    for(int index=0;index<count;++index){
+        const auto id=ids[index];present.insert(id);
+        if(!psp_gamepads.count(id)){
+            auto pad=SDL_OpenGamepad(id);
+            if(pad)psp_gamepads[id]=pad;else ready=false;
+        }
+    }
+    SDL_free(ids);
+    for(auto it=psp_gamepads.begin();it!=psp_gamepads.end();){
+        if(!present.count(it->first)){SDL_CloseGamepad(it->second);it=psp_gamepads.erase(it);}
+        else ++it;
+    }
+    std::vector<majiro::psp_host::GamepadSample> samples;
+    for(const auto& entry:psp_gamepads){
+        auto pad=entry.second;majiro::psp_host::GamepadSample sample;
+        const std::pair<SDL_GamepadButton,uint32_t> mapping[]={
+            {SDL_GAMEPAD_BUTTON_BACK,0x0001},{SDL_GAMEPAD_BUTTON_START,0x0008},
+            {SDL_GAMEPAD_BUTTON_DPAD_UP,0x0010},{SDL_GAMEPAD_BUTTON_DPAD_RIGHT,0x0020},
+            {SDL_GAMEPAD_BUTTON_DPAD_DOWN,0x0040},{SDL_GAMEPAD_BUTTON_DPAD_LEFT,0x0080},
+            {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,0x0100},{SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,0x0200},
+            {SDL_GAMEPAD_BUTTON_NORTH,0x1000},{SDL_GAMEPAD_BUTTON_EAST,0x2000},
+            {SDL_GAMEPAD_BUTTON_SOUTH,0x4000},{SDL_GAMEPAD_BUTTON_WEST,0x8000}};
+        for(const auto& button:mapping)if(SDL_GetGamepadButton(pad,button.first))sample.buttons|=button.second;
+        sample.x=SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFTX);
+        sample.y=SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFTY);
+        samples.push_back(sample);
+    }
+    return psp_controller.sample(key_down,samples,psp_input_focused,ready);
+}
 bool cursor_warp_pending=false;
 SDL_Cursor* script_cursor=nullptr;
 float cursor_warp_x=0,cursor_warp_y=0;
@@ -212,7 +289,8 @@ std::vector<uint8_t> read_at(int descriptor, uint64_t offset, size_t size) {
     return result;
 }
 void verify_patch_member(const std::string& name,const std::vector<uint8_t>& raw);
-void verify_text_resource(const std::string& name,const std::vector<uint8_t>& raw,const majiro::TextSource& source);
+void verify_text_resource(const std::string& name,const std::vector<uint8_t>& raw,
+                          const majiro::TextSource& source,const std::string* packaged_digest=nullptr);
 void push_source_script(lua_State* state,const std::string& name,const std::vector<uint8_t>& raw,const majiro::TextSource& source);
 std::string decode_source(const std::vector<uint8_t>& raw,const majiro::TextSource& source);
 bool read_patch(const std::string& name,std::vector<uint8_t>& bytes,majiro::TextSource& source){
@@ -246,17 +324,21 @@ std::vector<uint8_t> read_member(const std::string& name,majiro::TextSource* pro
     }
     const auto indexed=members.find(normalized);
     const bool indexed_only=indexed!=members.end()&&!loose_names.count(normalized);
+    const std::string* packaged_digest=nullptr;
     bool loose=false;
     auto raw=indexed_only?std::vector<uint8_t>{}:java_read(name,false,&loose);
     if(loose)source={"original","loose/"+key(name)};
     else{
-        auto found=members.find(key(name));need(found!=members.end(),"resource not found: "+name);
-        const auto& entry=found->second;const auto& owner=sources[entry.archive];
-        source={owner.scope,owner.name+"/"+key(name)};
+        need(indexed!=members.end(),"resource not found: "+name);
+        const auto& entry=indexed->second;const auto& owner=sources[entry.archive];
+        source={owner.scope,owner.name+"/"+normalized};
+        const auto digest=owner.packaged_text_digests.find(normalized);
+        if(digest!=owner.packaged_text_digests.end())packaged_digest=&digest->second;
         raw=read_at(owner.descriptor,entry.member.offset,entry.member.size);
     }
     if(majiro::text_resource_member(normalized)){
-        verify_text_resource(name,raw,source);text_bytes.put(normalized,raw,source);
+        verify_text_resource(name,raw,source,packaged_digest);
+        text_bytes.put(normalized,raw,source);
     }
     if(provenance)*provenance=source;
     return raw;
@@ -291,7 +373,15 @@ bool image_transparency(const std::string& name) {
     const auto found=members.find(name);
     if(!loose_names.count(name)&&found!=members.end()) {
         const auto& entry=found->second;
-        data=read_at(sources[entry.archive].descriptor,entry.member.offset,std::min<size_t>(entry.member.size,33));
+        const auto& owner=sources[entry.archive];
+        if(owner.scope=="original"){
+            const auto archive=packaged_png_alpha.find(owner.name);
+            if(archive!=packaged_png_alpha.end()){
+                const auto alpha=archive->second.find(name);
+                if(alpha!=archive->second.end())return alpha->second;
+            }
+        }
+        data=read_at(owner.descriptor,entry.member.offset,std::min<size_t>(entry.member.size,33));
     }else data=read_member(name);
     if(data.size()>=29&&data[25]!=4&&data[25]!=6)data=read_member(name);
     const bool result=majiro::png_has_transparency(data);
@@ -351,8 +441,10 @@ void verify_patch_member(const std::string& name,const std::vector<uint8_t>& raw
         lua_settop(lua,base);
     }catch(...){lua_settop(lua,base);throw;}
 }
-void verify_text_resource(const std::string& name,const std::vector<uint8_t>& raw,const majiro::TextSource& source){
-    const auto digest=hash(raw),normalized=key(name);
+void verify_text_resource(const std::string& name,const std::vector<uint8_t>& raw,
+                          const majiro::TextSource& source,const std::string* packaged_digest){
+    const auto digest=packaged_digest?*packaged_digest:hash(raw);
+    const auto normalized=key(name);
     const auto stamp=majiro::text_resource_stamp(source,digest);
     auto expected=text_snapshot.find(normalized);
     const auto known=text_catalog.find(normalized);
@@ -426,7 +518,7 @@ void push_source_script(lua_State* state,const std::string& name,const std::vect
         }catch(...){lua_settop(state,base);throw;}
     }
     const auto data=patched?majiro::repair_script_jumps(raw,repairs):raw;
-    majiro::push_script(state,name,data,sha,[&source](const auto& bytes){return decode_source(bytes,source);});
+    majiro::push_script(state,name,data,sha,[source](const auto& bytes){return decode_source(bytes,source);});
     text_field(state,"text_origin",source.scope);
     text_field(state,"text_encoding",patched?"cp932-tunnel":source.charset());
     text_field(state,"resource_path",source.path);
@@ -585,9 +677,21 @@ majiro::Image load_image(std::string name, bool with_alpha=false, std::set<std::
     return finish(std::move(image));
 }
 
-template<int (*Function)(lua_State*)>
+template<int (*Function)(lua_State*),bool Owner=true>
 int guarded(lua_State* state) {
-    try { return Function(state); }
+    try {
+        if constexpr(Owner)if(logic_executor&&!logic_executor->is_owner())return logic_executor->call([&]{
+            // A local protected boundary is essential: luaL_check* must never
+            // longjmp from the SDL owner into the suspended producer thread.
+            const int arguments=lua_gettop(state);
+            lua_pushcfunction(state,(guarded<Function,false>));lua_insert(state,1);
+            if(lua_pcall(state,arguments,LUA_MULTRET,0)){
+                std::string error=lua_tostring(state,-1);lua_pop(state,1);throw std::runtime_error(error);
+            }
+            return lua_gettop(state);
+        });
+        return Function(state);
+    }
     catch (const std::exception& error) { return luaL_error(state, "%s", error.what()); }
 }
 int asset_text(lua_State* state) {
@@ -755,16 +859,72 @@ int member_names(lua_State* state) {
     }
     return 1;
 }
-void pin_archive_text(int fd,const majiro::Archive& archive,const std::string& name,
-                      const std::string& scope,bool image_only){
+void load_packaged_png_alpha(const Source& source){
+    if(source.scope!="original"||key(source.name)!="scripts.arc")return;
+    for(const auto& member:source.archive.members){
+        if(member.raw_name!="psp_image_alpha.bin")continue;
+        need(member.size<=512u*1024,"packaged PNG alpha index exceeds its size limit");
+        auto raw=read_at(source.descriptor,member.offset,member.size);
+        std::istringstream input(std::string(raw.begin(),raw.end()));
+        std::string row;
+        need(bool(std::getline(input,row))&&row=="PSP-IMAGE-ALPHA-1","invalid packaged PNG alpha header");
+        while(std::getline(input,row)){
+            auto first=row.find('\t'),last=row.rfind('\t');
+            need(first!=std::string::npos&&last>first&&last+2==row.size()&&
+                 (row.back()=='0'||row.back()=='1'),"invalid packaged PNG alpha row");
+            auto archive=row.substr(0,first),name=row.substr(first+1,last-first-1);
+            need(packaged_png_alpha[archive].emplace(name,row.back()=='1').second,
+                 "duplicate packaged PNG alpha entry: "+name);
+        }
+        return;
+    }
+}
+std::string load_packaged_text_digests(Source& source){
+    if(source.scope!="original"||key(source.name)!="scripts.arc")return {};
+    for(const auto& member:source.archive.members){
+        if(member.raw_name!="psp_script_identity.bin")continue;
+        need(member.size<=65536,"packaged script identity exceeds its size limit");
+        auto raw=read_at(source.descriptor,member.offset,member.size);
+        std::istringstream input(std::string(raw.begin(),raw.end()));
+        auto valid_digest=[](const std::string& value){
+            return value.size()==64&&value.find_first_not_of("0123456789abcdef")==std::string::npos;
+        };
+        std::string line,identity;
+        need(bool(std::getline(input,line))&&line=="PSP-SCRIPT-IDENTITY-1"&&
+             bool(std::getline(input,identity))&&valid_digest(identity),"invalid packaged script identity header");
+        while(std::getline(input,line)){
+            const auto tab=line.find('\t');
+            need(tab!=std::string::npos,"invalid packaged script identity row");
+            auto name=line.substr(0,tab);
+            auto digest=line.substr(tab+1);
+            need(majiro::text_resource_member(name)&&valid_digest(digest)&&
+                 source.packaged_text_digests.emplace(name,std::move(digest)).second,
+                 "invalid packaged text member: "+name);
+        }
+        return identity;
+    }
+    return {};
+}
+void pin_archive_text(Source& owner){
+    const auto& name=owner.name;
+    const auto& scope=owner.scope;
+    const auto packaged_identity=load_packaged_text_digests(owner);
     std::string identity;
-    if(!image_only)for(const auto& member:archive.members){
+    size_t packaged_rows=0;
+    if(!owner.image_only)for(const auto& member:owner.archive.members){
         auto decoded=archive_name(member.raw_name);
         const auto normalized=key(decoded);
         if(!majiro::text_resource_member(normalized))continue;
-        auto raw=read_at(fd,member.offset,member.size);
-        const auto digest=hash(raw);
-        identity+=normalized+"\n"+digest+"\n";
+        std::string digest;
+        if(packaged_identity.empty()){
+            digest=hash(read_at(owner.descriptor,member.offset,member.size));
+            identity+=normalized+"\n"+digest+"\n";
+        }else{
+            auto packaged=owner.packaged_text_digests.find(normalized);
+            need(packaged!=owner.packaged_text_digests.end(),"packaged script identity omits "+normalized);
+            digest=packaged->second;
+            ++packaged_rows;
+        }
         // Source rows are registered highest-priority first. Keep the first
         // digest as the effective member while retaining every alternative in
         // text_catalog for archive checkpoint and reload validation.
@@ -776,7 +936,9 @@ void pin_archive_text(int fd,const majiro::Archive& archive,const std::string& n
             text_catalog[normalized].insert(majiro::text_resource_stamp(source,digest));
         }
     }
-    archive_text_identity[key(name)]=hash(std::vector<uint8_t>(identity.begin(),identity.end()));
+    need(packaged_rows==owner.packaged_text_digests.size(),"packaged script identity contains unexpected rows");
+    archive_text_identity[key(name)]=packaged_identity.empty()
+        ?hash(std::vector<uint8_t>(identity.begin(),identity.end())):packaged_identity;
 }
 int archive_control(lua_State* state){
     auto action=argument(state,1),name=key(argument(state,2));
@@ -802,8 +964,9 @@ int archive_control(lua_State* state){
                     auto data=read_at(fd,at,count);std::copy(data.begin(),data.end(),out);
                 };
                 auto archive=majiro::read_archive(read,bytes);
-                pin_archive_text(fd,archive,name,scope,scope=="images");
-                sources.push_back(Source{fd,bytes,std::move(archive),name,true,scope=="images",scope});
+                Source source{fd,bytes,std::move(archive),name,true,scope=="images",scope,{}};
+                pin_archive_text(source);
+                sources.push_back(std::move(source));
             }catch(...){close(fd);throw;}
         }
         sources[index].active=true;
@@ -950,15 +1113,29 @@ int script(lua_State* state) {
     return 1;
 }
 int graphics(lua_State* state) {
-    if(movie_texture_mode)refresh_movie_frame();
+    if(movie_texture_mode){
+        if(logic_executor)logic_executor->call([]{refresh_movie_frame();});else refresh_movie_frame();
+    }
     auto request=argument(state,1);
     auto result = majiro::pixels::command(request);
+    if(request.rfind("present",0)==0&&result.rfind("OK",0)==0){
+        const auto sequence=++submitted_sequence;
+        auto complete=[sequence]{completed_sequence=sequence;if(event_wait)event_wait->signal();};
+        if(logic_executor)logic_executor->post(complete);else complete();
+    }
     if(result.rfind("ERR",0)==0){
         auto operation=request.substr(0,request.find('\n'));
         if(operation.size()>180)operation.resize(180);
         debug("pixel_error="+result+" operation="+operation);
     }
     lua_pushlstring(state, result.data(), result.size()); return 1;
+}
+int present_receipt(lua_State* state){lua_pushnumber(state,double(completed_sequence));return 1;}
+int render_backend(lua_State* state){
+    const auto selected=argument(state,1);
+    need(selected=="cpu"||selected=="gpu","render backend must be cpu or gpu");
+    gpu_backend=selected=="gpu";majiro::pixels::display_lists(gpu_backend);
+    lua_pushstring(state,selected.c_str());return 1;
 }
 int external_save(lua_State* state){
     auto action=java_string(argument(state,1)),data=java_string(argument(state,2));
@@ -1226,6 +1403,7 @@ int movie_position(lua_State* state){
     checked_java();lua_pushnumber(state,double(position));return 1;
 }
 void refresh_movie_frame(){
+    if(psp_display_owned())return;
     if(!movie_texture_mode&&!movie_surface_active)return;
     auto array=static_cast<jintArray>(env->CallStaticObjectMethod(bridge,method("movieFrame","()[I")));
     checked_java();
@@ -1321,9 +1499,26 @@ int movie_asset(lua_State* state) {
     lua_newtable(state);text_field(state,"file","movie/"+name);
     number_field(state,"duration_ms",double(duration));return 1;
 }
+#include "psp_movie.hpp"
+#include "psp_display.hpp"
+#include "psp_runtime_data.hpp"
+#include "psp_raster.hpp"
+#include "psp_vtimer.hpp"
+#if __has_include("psp_math.generated.hpp")
+int psp_trig(lua_State* state) {
+    const auto input=static_cast<float>(lua_tonumber(state,1));
+    const bool cosine=lua_tointeger(state,2)==1;
+    const uint32_t bits=majiro::psp_math::word(input);
+    // Nonfinite input stays on the MJO path, including its legacy NaN behavior.
+    if ((bits&0x7fffffffu)>=0x7f800000u) lua_pushnumber(state,2.0);
+    else lua_pushnumber(state,majiro::psp_math::real(majiro::psp_math::evaluate(bits,cosine)));
+    return 1;
+}
+#endif
 void host_functions() {
     lua_newtable(lua);
 #define HOST(NAME) lua_pushcfunction(lua, guarded<NAME>); lua_setfield(lua, -2, #NAME)
+#define PRODUCER(NAME) lua_pushcfunction(lua, (guarded<NAME,false>)); lua_setfield(lua, -2, #NAME)
     HOST(asset_text); HOST(game_text); HOST(resource_text); HOST(cp932);
     HOST(decode_bytes);HOST(service);HOST(translation);HOST(text_mode);HOST(patch_configuration);
     HOST(patch_resource_names);HOST(text_resource_names);HOST(text_resource_pinned);HOST(seal_text_resources);
@@ -1333,13 +1528,23 @@ void host_functions() {
     HOST(archive_state);
     HOST(script_file_read);HOST(script_file_write);
     HOST(member_names); HOST(identity); HOST(engine_requirements); HOST(image_metadata); HOST(image_asset); HOST(script);
-    HOST(graphics); HOST(storage);HOST(external_save); HOST(dialog);HOST(platform); HOST(debug_output);HOST(startup_phase); HOST(load_font);
+    PRODUCER(graphics); HOST(storage);HOST(external_save); HOST(dialog);HOST(platform); HOST(debug_output);HOST(startup_phase); HOST(load_font);
     HOST(wallpaper); HOST(change_cursor);
     HOST(resize_window);
     HOST(font_filter);
     HOST(set_clock); HOST(screen_mode);HOST(screen_fit); HOST(font_dialog);
     HOST(media_asset); HOST(audio); HOST(movie); HOST(movie_position); HOST(movies); HOST(movie_asset);
+    HOST(psp_movie);
+    HOST(psp_display);
+    PRODUCER(psp_data);
+    PRODUCER(psp_raster);
+#if __has_include("psp_math.generated.hpp")
+    PRODUCER(psp_trig);
+#endif
+    HOST(psp_vtimer);
     HOST(picture_key);
+    HOST(present_receipt);PRODUCER(render_backend);
+#undef PRODUCER
 #undef HOST
     lua_setglobal(lua, "HOST");
 }
@@ -1390,8 +1595,9 @@ void initialize_sources() {
             members.emplace(key(name), Entry{index, member, name});
         }
         source_order.push_back(index);
-        sources.push_back(Source{fd, size, std::move(archive),row.substr(0,first),true,image_only,scope});
-        pin_archive_text(fd,sources.back().archive,row.substr(0,first),scope,image_only);
+        sources.push_back(Source{fd, size, std::move(archive),row.substr(0,first),true,image_only,scope,{}});
+        pin_archive_text(sources.back());
+        load_packaged_png_alpha(sources.back());
     }
     need(!sources.empty(), "no game archives found");
 }
@@ -1420,8 +1626,21 @@ std::string render_stats(bool detailed=true) {
        <<",\"lua_stack\":"<<(lua?lua_gettop(lua):0)
        <<",\"cpu_updates\":"<<screen_cpu_updates
        <<",\"vm_us\":"<<vm_time_us
+       <<",\"tick_wall_us\":"<<tick_wall_us<<",\"logic_us\":"<<logic_time_us<<",\"owner_wait_us\":"<<owner_wait_us
+       <<",\"host_ticks\":"<<host_ticks<<",\"event_wait_us\":"<<event_wait_us<<",\"event_wait_calls\":"<<event_wait_calls
+       <<",\"wake_zero\":"<<wake_zero
+       <<",\"wake_1\":"<<wake_1<<",\"wake_2_4\":"<<wake_2_4<<",\"wake_5_16\":"<<wake_5_16<<",\"wake_over_16\":"<<wake_over_16
        <<",\"present_us\":"<<present_time_us
        <<",\"compose_us\":"<<majiro::pixels::compose_us()
+       <<",\"render_backend\":"<<json_string(gpu_backend?"gpu":"cpu")
+       <<",\"gpu_uploads\":"<<presentation.resident.uploads
+       <<",\"gpu_upload_bytes\":"<<presentation.resident.uploaded_bytes
+       <<",\"gpu_resident_bytes\":"<<presentation.resident.bytes()
+       <<",\"gpu_frames\":"<<presentation.resident.frames
+       <<",\"gpu_draws\":"<<presentation.resident.draws
+       <<",\"gpu_evictions\":"<<presentation.resident.evictions
+       <<",\"submit_sequence\":"<<submitted_sequence<<",\"complete_sequence\":"<<completed_sequence
+       <<",\"logic_worker\":"<<(logic_executor?"true":"false")
        <<",\"upload_bytes\":"<<(presentation.screen.uploaded_bytes+presentation.movie.uploaded_bytes)
        <<",\"jni_us\":"<<jni_time_us
        <<",\"image_cache_entries\":"<<image_cache.size()
@@ -1450,6 +1669,53 @@ std::string render_stats(bool detailed=true) {
     return out.str();
 }
 
+std::string frame_timings(bool start) {
+    capture_timings=start;
+    if(start){
+        changed_frames.clear();changed_frames.reserve(frame_timing_limit);
+        tick_timings.clear();tick_timings.reserve(tick_timing_limit);
+        cpu_present_durations.clear();cpu_present_durations.reserve(frame_timing_limit);
+        dropped_frames=0;dropped_ticks=0;dropped_cpu_presents=0;
+        presentation.cpu_present_timing=[](uint64_t duration_us){
+            if(cpu_present_durations.size()<frame_timing_limit)cpu_present_durations.push_back(duration_us);
+            else ++dropped_cpu_presents;
+        };
+        timing_start=SDL_GetPerformanceCounter();
+        return "{\"active\":true}";
+    }
+    presentation.cpu_present_timing=nullptr;
+    int vsync=0;
+    const bool vsync_available=SDL_GetRenderVSync(renderer,&vsync);
+    auto* render_window=SDL_GetRenderWindow(renderer);
+    const auto* mode=render_window?SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(render_window)):nullptr;
+    std::ostringstream out;
+    out<<"{\"active\":false,\"elapsed_us\":"<<(timing_start?elapsed_us(timing_start):0)
+       <<",\"dropped_frames\":"<<dropped_frames<<",\"dropped_ticks\":"<<dropped_ticks
+       <<",\"dropped_cpu_presents\":"<<dropped_cpu_presents
+       <<",\"vsync_request_ok\":"<<(vsync_request_ok?"true":"false")
+       <<",\"render_vsync\":"<<(vsync_available?std::to_string(vsync):"null")
+       <<",\"display_refresh_hz\":"<<(mode&&mode->refresh_rate>0?std::to_string(mode->refresh_rate):"null")
+       <<",\"cpu_present_durations_us\":[";
+    for(size_t i=0;i<cpu_present_durations.size();++i)
+        out<<(i?",":"")<<cpu_present_durations[i];
+    out<<"]"
+       <<",\"changed_cpu_frames_us\":[";
+    for(size_t i=0;i<changed_frames.size();++i)
+        out<<(i?",":"")<<changed_frames[i].timestamp_us;
+    out<<"],\"black_cpu_frames_us\":[";
+    bool first=true;
+    for(const auto& frame:changed_frames)if(frame.black){
+        out<<(first?"":",")<<frame.timestamp_us;first=false;
+    }
+    out<<"],\"tick_fields\":[\"timestamp_us\",\"duration_us\",\"steps\"],\"ticks\":[";
+    for(size_t i=0;i<tick_timings.size();++i){
+        const auto& tick=tick_timings[i];
+        out<<(i?",":"")<<"["<<tick.timestamp_us<<","<<tick.duration_us<<","<<tick.steps<<"]";
+    }
+    out<<"]}";
+    return out.str();
+}
+
 void install_pixels() {
     majiro::pixels::Host callbacks;
     callbacks.load = [](const std::string& name,bool alpha) { return load_image(name,alpha); };
@@ -1467,15 +1733,47 @@ void install_pixels() {
     };
     callbacks.present_frame = [](int width,int height,const std::vector<uint8_t>& pixels,bool comparable) {
         majiro::android_host::validate_rgba(width,height,pixels);
+        auto publish=[width,height,pixels,comparable]()mutable{
         const bool resized=width!=screen_width||height!=screen_height;
         if(resized)need(SDL_SetRenderLogicalPresentation(renderer,width,height,
             SDL_LOGICAL_PRESENTATION_LETTERBOX),SDL_GetError());
         if(comparable&&!resized){
-            if(!presentation.screen.changed_frame(width,height,screen_rgba,pixels))return false;
+            if(!presentation.screen.changed_frame(width,height,screen_rgba,pixels))return;
         }else presentation.screen.changed();
-        screen_rgba=pixels;screen_width=width;screen_height=height;++screen_cpu_updates;
+        presentation.software();
+        screen_rgba=std::move(pixels);screen_width=width;screen_height=height;++screen_cpu_updates;
         if(screen_cpu_updates==1)
             debug("startup phase=first_frame elapsed_ms="+std::to_string(SDL_GetTicks()-startup_started));
+        const auto started=SDL_GetPerformanceCounter();
+        need(presentation.draw(renderer,screen_frame(),movie_frame(),
+            !movie_surface_active||!movie_clear_background||psp_display_owned(),
+            movie_surface_active&&!psp_display_owned(),movie_rect),presentation.last_error);
+        present_time_us+=elapsed_us(started);
+        if(capture_timings){
+            if(changed_frames.size()<frame_timing_limit){
+                const auto timestamp=elapsed_us(timing_start);
+                bool black=true;
+                for(size_t i=0;black&&i<screen_rgba.size();i+=4)
+                    black=screen_rgba[i+3]==0||(screen_rgba[i]|screen_rgba[i+1]|screen_rgba[i+2])==0;
+                changed_frames.push_back({timestamp,black});
+            }else ++dropped_frames;
+        }
+        };
+        if(logic_executor)logic_executor->post(std::move(publish));else publish();
+        return true;
+    };
+    callbacks.display_list=[](const majiro::render::DisplayList& list){
+        if(movie_surface_active||movie_texture_mode)return false;
+        std::set<uint64_t> textures;size_t bytes=0;
+        for(const auto& draw:list.draws)if(textures.insert(draw.texture.identity).second)bytes+=draw.texture.rgba->size();
+        if(bytes>majiro::android_host::ResidentDisplay::budget)return false;
+        auto publish=[list]{
+            need(SDL_SetRenderLogicalPresentation(renderer,list.width,list.height,SDL_LOGICAL_PRESENTATION_LETTERBOX),SDL_GetError());
+            const auto started=SDL_GetPerformanceCounter();
+            need(presentation.submit_list(renderer,list),presentation.last_error);
+            present_time_us+=elapsed_us(started);
+        };
+        if(logic_executor)logic_executor->post(std::move(publish));else publish();
         return true;
     };
     callbacks.png = [](const std::string& path, int w, int h, const std::vector<uint8_t>& pixels) {
@@ -1598,6 +1896,15 @@ void debug_poll(float& x, float& y, int& buttons, std::vector<int>& pressed) {
         std::string response;
         if(command=="RENDER_STATS"){
             response=render_stats();
+        } else if(command=="RENDER_COUNTERS"){
+            response=render_stats(false);
+        } else if(command=="FRAME_TIMINGS"){
+            std::string mode;in>>mode;need(mode=="start"||mode=="stop","invalid frame timings mode");
+            response=frame_timings(mode=="start");
+        } else if(command=="RENDER_BACKEND"){
+            std::string backend;in>>backend;need(backend=="cpu"||backend=="gpu","invalid backend");
+            majiro::pixels::display_lists(backend=="gpu");gpu_backend=backend=="gpu";
+            response="{\"backend\":"+json_string(backend)+"}";
         } else if(command=="COLLECT"){
             auto before=lua_gc(lua,LUA_GCCOUNT,0);
             lua_gc(lua,LUA_GCCOLLECT,0);
@@ -1607,6 +1914,25 @@ void debug_poll(float& x, float& y, int& buttons, std::vector<int>& pressed) {
             lua_getglobal(lua, "PLAYER_STATUS");
             if (lua_pcall(lua, 0, 1, 0)) throw std::runtime_error(lua_tostring(lua, -1));
             response = json_value(-1); lua_pop(lua, 1);
+        } else if(command=="VARIABLE"){
+            uint64_t hash;need(bool(in>>hash)&&hash<=0xffffffffu,"invalid variable hash");
+            lua_getglobal(lua,"PLAYER_VARIABLE");lua_pushnumber(lua,double(hash));
+            if(lua_pcall(lua,1,1,0))throw std::runtime_error(lua_tostring(lua,-1));
+            response=json_value(-1);lua_pop(lua,1);
+        } else if(command=="RUNTIME_TRACE"||command=="RUNTIME_JIT"||command=="RUNTIME_PROFILE"||command=="MJO_PROFILE"){
+            std::string mode;need(bool(in>>mode),"runtime diagnostic mode missing");
+            if(command!="RUNTIME_JIT")need(mode=="start"||mode=="stop","invalid runtime diagnostic mode");
+            else need(mode=="default"||mode=="4096"||mode=="8192"||mode=="area8192"||mode=="off","invalid JIT diagnostic mode");
+            lua_getglobal(lua,command=="RUNTIME_TRACE"?"PLAYER_RUNTIME_TRACE":
+                command=="RUNTIME_PROFILE"?"PLAYER_RUNTIME_PROFILE":
+                command=="MJO_PROFILE"?"PLAYER_MJO_PROFILE":"PLAYER_RUNTIME_JIT");
+            lua_pushlstring(lua,mode.data(),mode.size());
+            if(command=="RUNTIME_PROFILE"){
+                logic_executor->run([]{
+                    if(lua_pcall(lua,1,1,0))throw std::runtime_error(lua_tostring(lua,-1));
+                });
+            }else if(lua_pcall(lua,1,1,0))throw std::runtime_error(lua_tostring(lua,-1));
+            response=json_value(-1);lua_pop(lua,1);
         } else if (command == "CLICK") {
             int bit; need(bool(in >> x >> y >> bit) && bit >= 1 && bit <= 3, "invalid debug input");
             buttons |= bit; response = "{\"accepted\":true}";
@@ -1656,11 +1982,11 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         root_uri = argc > 1 ? argv[1] : "";
         if(argc>2&&argv[2]&&argv[2][0])root_uri+="\n"+std::string(argv[2]);
         SDL_SetHint(SDL_HINT_ANDROID_ALLOW_RECREATE_ACTIVITY,"1");
-        need(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO), SDL_GetError());
+        need(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD), SDL_GetError());
         window = SDL_CreateWindow("majiro模拟器", 1280, 720, SDL_WINDOW_FULLSCREEN);
         need(window != nullptr, SDL_GetError());
         renderer = SDL_CreateRenderer(window, nullptr); need(renderer != nullptr, SDL_GetError());
-        SDL_SetRenderVSync(renderer, 1);
+        vsync_request_ok=SDL_SetRenderVSync(renderer, 1);
         draw_startup_splash(renderer);
         startup_started=SDL_GetTicks();
         lua = luaL_newstate(); need(lua != nullptr, "Lua allocation failed"); luaL_openlibs(lua);
@@ -1672,15 +1998,33 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         execute(std::string(boot.begin(), boot.end()), "player_boot", 0);
         lua_memory.settled(lua,SDL_GetTicks());
         start_debug_server();
+        logic_executor=std::make_unique<majiro::OwnerExecutor>();
         lua_getglobal(lua, "PLAYER_SIZE"); need(lua_pcall(lua, 0, 2, 0) == 0, "game dimensions");
         int logical_w = int(lua_tonumber(lua, -2)), logical_h = int(lua_tonumber(lua, -1)); lua_pop(lua, 2);
         SDL_SetRenderLogicalPresentation(renderer, logical_w, logical_h, SDL_LOGICAL_PRESENTATION_LETTERBOX);
         bool quit = false, paused = false; float x = float(logical_w / 2), y = float(logical_h / 2);
         uint64_t paused_at = 0;
         int held = 0; uint64_t last_debug = 0; uint16_t last_media_error_sequence = 0;
-        majiro::android_host::EventWait event_wait;
+        lua_newtable(lua);
+        auto input_subtable=[&](const char* name){
+            lua_newtable(lua);lua_pushvalue(lua,-1);const int ref=luaL_ref(lua,LUA_REGISTRYINDEX);
+            lua_setfield(lua,-2,name);return ref;
+        };
+        const int controller_event_ref=input_subtable("psp_controller");
+        const int down_event_ref=input_subtable("down");
+        const int pressed_event_ref=input_subtable("pressed");
+        const int input_event_ref=luaL_ref(lua,LUA_REGISTRYINDEX);
+        auto clear_input_table=[&](int ref){
+            lua_rawgeti(lua,LUA_REGISTRYINDEX,ref);
+            lua_pushnil(lua);
+            while(lua_next(lua,-2)!=0){
+                lua_pop(lua,1);lua_pushvalue(lua,-1);lua_pushnil(lua);lua_settable(lua,-4);
+            }
+            lua_pop(lua,1);
+        };
+        event_wait=std::make_unique<majiro::android_host::EventWait>();
         while (!quit) {
-            event_wait.before_poll();
+            event_wait->before_poll();
             SDL_Event event; int buttons = 0,input_activity=0;
             std::vector<int> pressed;
             while (SDL_PollEvent(&event)) {
@@ -1702,14 +2046,17 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
                     if (!paused) paused_at = SDL_GetTicks();
                     paused = true; render_paused=true; held = 0;
                     key_down.clear();physical_keys.clear();buttons=0;pressed.clear();input_activity=0;
+                    psp_input_focused=false;
                 } else if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
                     if (paused) began += SDL_GetTicks() - paused_at;
-                    paused = false;render_paused=false;
+                    paused = false;render_paused=false;psp_input_focused=true;
                     presentation.event(SDL_EVENT_DID_ENTER_FOREGROUND);
                 }
                 else if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST){
                     key_down.clear();physical_keys.clear();held=0;buttons=0;pressed.clear();
+                    psp_input_focused=false;
                 }
+                else if(event.type==SDL_EVENT_WINDOW_FOCUS_GAINED){psp_input_focused=true;}
                 else if (!paused && event.type == SDL_EVENT_MOUSE_MOTION) { x = event.motion.x; y = event.motion.y; }
                 else if (!paused && event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
                     x = event.button.x; y = event.button.y;
@@ -1728,6 +2075,9 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
                     bool down=event.type==SDL_EVENT_KEY_DOWN;
                     int code=0;
                     auto key=event.key.key;
+                    // A held OS key may emit repeat DOWN after focus returns.
+                    // Only a fresh physical/touch DOWN can reacquire ownership.
+                    if(down&&(!psp_input_focused||event.key.repeat))continue;
                     if(key==SDLK_AC_BACK&&down)buttons|=2;
                     else if(key>='a'&&key<='z')code=int(key-'a'+'A');
                     else if(key>='0'&&key<='9')code=int(key);
@@ -1785,21 +2135,46 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             if (paused) { SDL_Delay(20); continue; }
             lua_getglobal(lua, "PLAYER_TICK");
             lua_pushnumber(lua, double(SDL_GetTicks() - began + clock_adjust));
-            lua_newtable(lua); number_field(lua, "x", x); number_field(lua, "y", y);
+            lua_rawgeti(lua,LUA_REGISTRYINDEX,input_event_ref);
+            number_field(lua, "x", x); number_field(lua, "y", y);
             number_field(lua, "buttons", buttons); number_field(lua, "held_buttons", held);
             number_field(lua,"input_activity",input_activity);
             number_field(lua,"window_command",window_command);
-            lua_newtable(lua);
+            const auto controller_sample=sample_psp_controller();
+            lua_rawgeti(lua,LUA_REGISTRYINDEX,controller_event_ref);
+            number_field(lua,"sequence",controller_sample.sequence);
+            number_field(lua,"buttons",controller_sample.buttons);
+            number_field(lua,"analog_x",controller_sample.x);
+            number_field(lua,"analog_y",controller_sample.y);
+            number_field(lua,"poll_result",controller_sample.poll_result);
+            number_field(lua,"source_flags",controller_sample.sources);
+            lua_setfield(lua,-2,"psp_controller");
+            clear_input_table(down_event_ref);lua_rawgeti(lua,LUA_REGISTRYINDEX,down_event_ref);
             for (const auto& row : key_down) {
                 lua_pushboolean(lua, row.second); lua_rawseti(lua, -2, row.first);
             }
             lua_setfield(lua, -2, "down");
-            lua_newtable(lua);
+            clear_input_table(pressed_event_ref);lua_rawgeti(lua,LUA_REGISTRYINDEX,pressed_event_ref);
             for (auto code : pressed) { lua_pushboolean(lua, true); lua_rawseti(lua, -2, code); }
             lua_setfield(lua, -2, "pressed");
             const auto vm_began=SDL_GetPerformanceCounter();
-            if (lua_pcall(lua, 2, 5, 0)) throw std::runtime_error(lua_tostring(lua, -1));
-            vm_time_us+=elapsed_us(vm_began);
+            const auto nested_present_before=present_time_us;
+            const auto compose_before=majiro::pixels::compose_us();
+            logic_executor->run([]{
+                env=static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+                need(env!=nullptr,"logic thread JNI attachment failed");
+                if(lua_pcall(lua,2,5,0))throw std::runtime_error(lua_tostring(lua,-1));
+            });
+            const auto tick_us=elapsed_us(vm_began);
+            if(capture_timings){
+                if(tick_timings.size()<tick_timing_limit)
+                    tick_timings.push_back({elapsed_us(timing_start),tick_us,uint64_t(lua_tonumber(lua,-4))});
+                else ++dropped_ticks;
+            }
+            tick_wall_us+=tick_us;owner_wait_us+=logic_executor->wait_us;
+            const auto active=logic_executor->run_us-std::min(logic_executor->run_us,logic_executor->wait_us);
+            logic_time_us+=active;
+            vm_time_us+=active-std::min(active,majiro::pixels::compose_us()-compose_before);
             const char* status=lua_tostring(lua,-5);
             if(status&&std::strcmp(status,"finished")==0){
                 debug("game finished; returning to library");
@@ -1812,6 +2187,9 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
                 debug(message.str()+" render="+render_stats(false)); last_debug = SDL_GetTicks();
             }
             const int next_wake=int(lua_tonumber(lua,-1));
+            ++host_ticks;
+            if(next_wake<=0)++wake_zero;else if(next_wake==1)++wake_1;else if(next_wake<=4)++wake_2_4;
+            else if(next_wake<=16)++wake_5_16;else ++wake_over_16;
             lua_pop(lua, 5);
             lua_memory.tick(lua,SDL_GetTicks());
             if(window_command){
@@ -1823,7 +2201,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             }
             refresh_movie_frame();
             const auto present_began=SDL_GetPerformanceCounter();
-            if(!presentation.draw(renderer,screen_frame(),movie_frame(),
+            if(!psp_display_owned()&&!presentation.draw(renderer,screen_frame(),movie_frame(),
                     !movie_surface_active||!movie_clear_background,movie_surface_active,movie_rect)){
                 auto now=SDL_GetTicks();
                 if(presentation.failures==1||now-last_render_error_log>=2000){
@@ -1835,7 +2213,9 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             // Lua movie waits may have a distant completion deadline. Decoder
             // frame publication must still be sampled at display cadence.
             const int wake_limit=(movie_surface_active||movie_texture_mode)?8:250;
-            event_wait.wait(std::max(1,std::min(wake_limit,next_wake)));
+            const auto wait_began=SDL_GetPerformanceCounter();
+            event_wait->wait(std::max(0,std::min(wake_limit,next_wake)));
+            event_wait_us+=elapsed_us(wait_began);++event_wait_calls;
         }
     } catch (const std::exception& error) {
         std::string message = error.what();
@@ -1843,6 +2223,8 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         try { if (env && bridge) debug("ERROR: " + message); } catch (...) {}
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "majiro模拟器运行已停止", message.c_str(), window);
     }
+    logic_executor.reset();
+    event_wait.reset();
     if(lua){
         lua_getglobal(lua,"PLAYER_SHUTDOWN");
         if(lua_isfunction(lua,-1)){
@@ -1855,17 +2237,31 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         lua_close(lua);
     }
     lua = nullptr;
+    psp_display_clear();
+    psp_runtime_data.reset();
+    psp_vtimer_clear();
+    try { psp_movie_clear(); }
+    catch (const std::exception& error) {
+        __android_log_print(ANDROID_LOG_ERROR, "MajiroPlayer", "movie lease cleanup failed: %s", error.what());
+    }
     majiro::pixels::install({});
     for (const auto& source : sources) close(source.descriptor);
     sources.clear();source_order.clear(); members.clear();loose_names.clear(); clear_image_cache();png_transparency_cache.clear(); audio_cache.clear();
     text_snapshot.clear();text_catalog.clear();archive_text_identity.clear();archive_text_snapshot.clear();text_snapshot_ready=false;
+    packaged_png_alpha.clear();
     text_bytes.clear();
     password.clear();has_password=false;key_down.clear();physical_keys.clear();cursor_warp_pending=false;
+    for(const auto& entry:psp_gamepads)SDL_CloseGamepad(entry.second);
+    psp_gamepads.clear();psp_controller=majiro::psp_host::Controller{};psp_input_focused=true;
     for (auto& client : debug_clients) close(client.descriptor);
     debug_clients.clear();
     if (debug_socket >= 0) close(debug_socket); debug_socket = -1;
     presentation.clear();screen_rgba.clear();screen_rgba.shrink_to_fit();
+    capture_timings=false;timing_start=0;
     screen_cpu_updates=last_render_error_log=0;render_paused=false;application_id.clear();
+    submitted_sequence=completed_sequence=0;gpu_backend=false;
+    vm_time_us=present_time_us=jni_time_us=tick_wall_us=logic_time_us=owner_wait_us=0;
+    host_ticks=event_wait_us=event_wait_calls=wake_zero=wake_1=wake_2_4=wake_5_16=wake_over_16=0;
     movie_rgba={};movie_page=0;movie_sequence=-1;
     movie_texture_mode=false;movie_surface_active=false;movie_clear_background=false;
     screen_width=screen_height=0;root_uri.clear();

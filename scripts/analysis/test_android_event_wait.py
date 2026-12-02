@@ -18,8 +18,10 @@ def run():
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #define SDLCALL
+inline uint64_t SDL_GetTicks(){return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
 constexpr int SDL_EVENT_POLL_SENTINEL=1;
 struct SDL_Event{int type;};
 struct SDL_Semaphore{std::mutex mutex;std::condition_variable ready;int count=0;};
@@ -64,9 +66,13 @@ int main(){
   std::thread input([&]{std::this_thread::sleep_for(milliseconds(2));emit(4);});
   began=steady_clock::now();wait.wait(16);input.join();
   assert(last_result);
+  // Present completion is an actual event, not a mandatory one-ms sleep.
+  wait.signal();began=steady_clock::now();wait.wait(250);
+  assert(last_result&&last_timeout==16);
+  assert(duration_cast<milliseconds>(steady_clock::now()-began).count()<7);
  }
  assert(!watch);
- std::cout<<"{\"checks\":6}";
+ std::cout<<"{\"checks\":7}";
 }
 ''',encoding="ascii")
     env=msvc_environment()

@@ -4,6 +4,7 @@
 #include "page_checkpoint.hpp"
 #include "pixel_blend.hpp"
 #include "text_shadow.hpp"
+#include "psp_projected_quad.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -21,6 +22,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <memory>
+#include <tuple>
+#include <set>
 namespace majiro::pixels {
 static Host host;
 /*PAGE_ALGORITHMS*/
@@ -83,7 +87,7 @@ static bool present_rgba(int width,int height,const std::vector<uint8_t>& rgba,
 static std::string run(const std::string& request) {
     std::istringstream in(request);
     std::string op; in >> op;
-    track_graphics_revision(op);
+    track_graphics_revision(op,request);
     if (op == "batch") {
         size_t offset = request.find('\n');
         require(offset != std::string::npos, "batch missing"); ++offset;
@@ -179,15 +183,51 @@ static std::string run(const std::string& request) {
         auto path=path_arg(in);invalidate_output(path);png(get(id),path);return "OK";
     }
     /*ADVANCED_OPERATIONS*/
+#include "deferred_pixels.inc"
+void display_lists(bool enabled){gpu_flush();gpu_enabled=enabled;gpu_sources.clear();gpu_source_bytes=0;}
 void install(Host callbacks) {
+    gpu_pages.clear();gpu_sources.clear();gpu_source_bytes=0;gpu_enabled=false;
     host = std::move(callbacks); pages.clear();checkpoint_pages.clear();checkpoint_active=false;
     reset_presentation();screen_view.reset();
     compose_ns=0;
 }
 uint64_t compose_us(){return compose_ns/1000;}
+std::vector<uint32_t> rgba_texture(int page,int width,int height){
+    gpu_materialize(page);
+    const auto& source=get(page);
+    require(source.depth==32&&width>0&&height>0&&width<=source.w&&height<=source.h,"texture cache bounds");
+    std::vector<uint32_t> result(size_t(width)*height);
+    for(int y=0;y<height;++y)for(int x=0;x<width;++x){const auto at=(size_t(y)*source.w+x)*4;
+        result[size_t(y)*width+x]=source.rgba[at]|uint32_t(source.rgba[at+1])<<8|uint32_t(source.rgba[at+2])<<16|
+            uint32_t(alpha_at(source,at/4))<<24;}
+    return result;
+}
+void fill_triangle_fan(int destination,int scale,TriangleVertex center,
+    const std::array<TriangleVertex,9>& ring,uint32_t color){
+    require(scale>=1&&scale<=4,"triangle scale");
+    // Match the graphics command's CPU barrier, including attached masks.
+    gpu_flush();
+    gpu_sources.clear();
+    gpu_source_bytes=0;
+    ComposeTimer timer;
+    auto& page=get(destination);
+    require(page.depth==32,"triangle destination depth");
+    auto* mask=page.antidata?&get(page.antidata):nullptr;
+    ++graphics_revision;
+    for(size_t sector=1;sector<ring.size();++sector){
+        raster_triangle(page,mask,scale,color,false,{center,ring[sector-1],ring[sector]});
+    }
+}
+std::optional<std::array<float,2>> projected_quad(int destination,const std::vector<uint32_t>& texture,
+    int width,int height,const std::array<float,12>& points,uint32_t color,
+    int left,int top,int right,int bottom,int scale){
+    gpu_prepare_write(destination);gpu_materialize(destination);gpu_invalidate(destination);
+    ComposeTimer timer;++graphics_revision;auto& page=get(destination);
+    return majiro::psp::projected_quad(page.rgba,page.w,page.h,texture,width,height,points,color,left,top,right,bottom,scale);
+}
 void reset_perf(){compose_ns=0;}
 std::string command(const std::string& request) {
-    try { return run(request); }
+    try { if(auto result=gpu_command(request))return *result;return run(request); }
     catch (const std::exception& error) { return "ERR " + std::string(error.what()); }
 }
 }

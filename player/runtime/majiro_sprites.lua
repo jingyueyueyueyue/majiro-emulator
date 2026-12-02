@@ -1,7 +1,100 @@
 -- Majiro sprite identities and geometry. Pages and sprite lifetimes are separate.
 local M={}
+local function active(s)
+  return s.move or s.fade or s.alpha_sequence or s.animation
+    or s.tweens and next(s.tweens) or s.transform_sequences and next(s.transform_sequences)
+end
+
+local function move_curve(flags,progress,slow_start,slow_end)
+  if math.floor(flags/slow_start)%2==1 then return 1-math.cos(progress*math.pi/2) end
+  if math.floor(flags/slow_end)%2==1 then return math.sin(progress*math.pi/2) end
+  return progress
+end
+
+local function trunc(x)
+  return x<0 and math.ceil(x) or math.floor(x)
+end
+
+local function sequence_value(sequence,integer,now)
+  local elapsed=math.abs(now-sequence.began)
+  local from=sequence.from
+  local cycle,terminal=0,false
+  for _,point in ipairs(sequence.points)do
+    if point.duration<0 then terminal=true;break end
+    cycle=cycle+point.duration
+  end
+  if not terminal and cycle>0 and elapsed>=cycle then
+    elapsed=elapsed%cycle;from=sequence.points[#sequence.points].value
+  end
+  for _,point in ipairs(sequence.points)do
+    if point.duration<0 then return point.value,true end
+    if point.duration>0 and elapsed<point.duration then
+      local value=from+(point.value-from)*elapsed/point.duration
+      if integer then value=math.max(0,math.min(255,trunc(value)))end
+      return value,false
+    end
+    elapsed=elapsed-point.duration;from=point.value
+  end
+  return from,false
+end
+
+function M.present_rows(state,frontbuffer,cache)
+  local order=state.sprite_order
+  local collection_changed=cache.frontbuffer~=frontbuffer or cache.order_count~=#order
+  local changed=collection_changed
+  for index,id in ipairs(order)do
+    if cache.ids[index]~=id then cache.ids[index]=id;changed=true end
+    local sprite=state.sprites[id]
+    local entry=cache.entries[id]
+    if not entry then entry={};cache.entries[id]=entry;changed=true end
+    local visible=sprite~=nil and sprite.destination==frontbuffer and sprite.anti<255
+      and(sprite.hidden or 0)==0
+    local page=sprite and sprite.page
+    local sx=sprite and sprite.sx
+    local sy=sprite and sprite.sy
+    local width=sprite and sprite.width
+    local height=sprite and sprite.height
+    local x=sprite and sprite.x
+    local y=sprite and sprite.y
+    local xscale=sprite and sprite.xscale
+    local yscale=sprite and sprite.yscale
+    local rotate=sprite and sprite.rotate
+    local anti=sprite and sprite.anti
+    local extended=sprite and sprite.extended and 1 or 0
+    if entry.visible~=visible or entry.page~=page or entry.sx~=sx or entry.sy~=sy
+      or entry.width~=width or entry.height~=height or entry.x~=x or entry.y~=y
+      or entry.xscale~=xscale or entry.yscale~=yscale or entry.rotate~=rotate
+      or entry.anti~=anti or entry.extended~=extended then
+      entry.visible=visible;entry.page=page;entry.sx=sx;entry.sy=sy
+      entry.width=width;entry.height=height;entry.x=x;entry.y=y
+      entry.xscale=xscale;entry.yscale=yscale;entry.rotate=rotate
+      entry.anti=anti;entry.extended=extended
+      entry.row=visible and string.format('%d %d %d %d %d %.8g %.8g %.8g %.8g %.8g %d %d',
+        page,sx,sy,width,height,x,y,xscale,yscale,rotate,anti,extended)or nil
+      changed=true
+    end
+  end
+  for index=#order+1,#cache.ids do cache.ids[index]=nil end
+  cache.frontbuffer=frontbuffer;cache.order_count=#order
+  if collection_changed then
+    for id in pairs(cache.entries)do
+      if not state.sprites[id]then cache.entries[id]=nil end
+    end
+  end
+  if changed or not cache.rows then
+    local rows={}
+    for _,id in ipairs(order)do
+      local entry=cache.entries[id]
+      if entry and entry.visible then rows[#rows+1]=entry.row end
+    end
+    cache.rows=table.concat(rows,'\n')
+  end
+  return cache.rows
+end
+
 function M.install(define,state,options,graphics,providers,dispose_page)
   state.sprites={};state.sprite_order={};state.next_sprite=268435456
+  local present_cache={ids={},entries={}}
   local register=define
   define=function(name,provider)
     if type(name)=='string'and name:match('^%$sprite_')and
@@ -33,50 +126,29 @@ function M.install(define,state,options,graphics,providers,dispose_page)
     return value
   end
   local function update(s)
+    if not active(s) then return false end
     local old_page,old_sx,old_sy=s.page,s.sx,s.sy
     local old_x,old_y=s.x,s.y
     local old_anti=s.anti
     local old_xscale,old_yscale,old_rotate=s.xscale,s.yscale,s.rotate
-    local function changed()
-      return old_page~=s.page or old_sx~=s.sx or old_sy~=s.sy or old_x~=s.x or old_y~=s.y
-        or old_anti~=s.anti or old_xscale~=s.xscale or old_yscale~=s.yscale or old_rotate~=s.rotate
-    end
-    local function sequence_value(sequence,integer)
-      local elapsed=math.abs(options.now()-sequence.began)
-      local from=sequence.from
-      local cycle,terminal=0,false
-      for _,point in ipairs(sequence.points)do
-        if point.duration<0 then terminal=true;break end
-        cycle=cycle+point.duration
+    if s.transform_sequences then
+      for key,sequence in pairs(s.transform_sequences)do
+        local complete;s[key],complete=sequence_value(sequence,false,options.now())
+        if complete then s.transform_sequences[key]=nil end
       end
-      if not terminal and cycle>0 and elapsed>=cycle then
-        elapsed=elapsed%cycle;from=sequence.points[#sequence.points].value
-      end
-      for _,point in ipairs(sequence.points)do
-        if point.duration<0 then return point.value,true end
-        if point.duration>0 and elapsed<point.duration then
-          local value=from+(point.value-from)*elapsed/point.duration
-          if integer then value=math.max(0,math.min(255,value<0 and math.ceil(value)or math.floor(value)))end
-          return value,false
-        end
-        elapsed=elapsed-point.duration;from=point.value
-      end
-      return from,false
-    end
-    for key,sequence in pairs(s.transform_sequences or {})do
-      local complete;s[key],complete=sequence_value(sequence,false)
-      if complete then s.transform_sequences[key]=nil end
     end
     if s.alpha_sequence then
-      local complete;s.anti,complete=sequence_value(s.alpha_sequence,true)
+      local complete;s.anti,complete=sequence_value(s.alpha_sequence,true,options.now())
       if complete then s.alpha_sequence=nil end
     end
-    for key,tween in pairs(s.tweens or {})do
-      local p=tween.duration==0 and 1 or(tween.continuous
-        and math.abs(options.now()-tween.began)/tween.duration
-        or math.min(1,math.max(0,(options.now()-tween.began)/tween.duration)))
-      s[key]=tween.from+(tween.to-tween.from)*p
-      if p==1 and not tween.continuous then s.tweens[key]=nil end
+    if s.tweens then
+      for key,tween in pairs(s.tweens)do
+        local p=tween.duration==0 and 1 or(tween.continuous
+          and math.abs(options.now()-tween.began)/tween.duration
+          or math.min(1,math.max(0,(options.now()-tween.began)/tween.duration)))
+        s[key]=tween.from+(tween.to-tween.from)*p
+        if p==1 and not tween.continuous then s.tweens[key]=nil end
+      end
     end
     if s.animation then
       local a=s.animation
@@ -127,20 +199,16 @@ function M.install(define,state,options,graphics,providers,dispose_page)
       s.anti=math.floor(fade.from+(fade.to-fade.from)*progress)
       if progress==1 then s.fade=nil end
     end
-    if not s.move then return changed() end
-    local move=s.move
-    local progress=move.duration==0 and 1 or math.min(1,math.max(0,(options.now()-move.began)/move.duration))
-    local function curve(a,b)
+    if s.move then
+      local move=s.move
+      local progress=move.duration==0 and 1 or math.min(1,math.max(0,(options.now()-move.began)/move.duration))
       local flag=move.flags or 0
-      if math.floor(flag/a)%2==1 then return 1-math.cos(progress*math.pi/2) end
-      if math.floor(flag/b)%2==1 then return math.sin(progress*math.pi/2) end
-      return progress
+      s.x=trunc(move.x+(move.tx-move.x)*move_curve(flag,progress,0x40000000,0x20000000))
+      s.y=trunc(move.y+(move.ty-move.y)*move_curve(flag,progress,0x10000000,0x08000000))
+      if progress==1 then s.move=nil end
     end
-    local function trunc(x)return x<0 and math.ceil(x) or math.floor(x)end
-    s.x=trunc(move.x+(move.tx-move.x)*curve(0x40000000,0x20000000))
-    s.y=trunc(move.y+(move.ty-move.y)*curve(0x10000000,0x08000000))
-    if progress==1 then s.move=nil end
-    return changed()
+    return old_page~=s.page or old_sx~=s.sx or old_sy~=s.sy or old_x~=s.x or old_y~=s.y
+      or old_anti~=s.anti or old_xscale~=s.xscale or old_yscale~=s.yscale or old_rotate~=s.rotate
   end
   local function create(vm,args,extended)
     assert(#args>=1 and #args<=6,'sprite_create signature')
@@ -444,16 +512,16 @@ function M.install(define,state,options,graphics,providers,dispose_page)
     state.dirty=true
   end,update=function()
     local changed=false
-    local active=false
+    local animating=false
     for _,s in pairs(state.sprites) do
       if update(s) then changed=true end
-      if s.move or s.fade or s.alpha_sequence or s.animation or s.tweens and next(s.tweens)
-          or s.transform_sequences and next(s.transform_sequences) then active=true end
+      if not animating and active(s) then animating=true end
     end
-    state.animation_active=active
+    state.animation_active=animating
     if changed then state.dirty=true end
     return changed
   end,
+  present_rows=function(frontbuffer)return M.present_rows(state,frontbuffer,present_cache)end,
   capture=function(vm,destination,source,exclude_script)
     -- Majiro's frontbuffer contains the composed scene, including sprites.
     -- Our retained page is only its base; materialize the visible layers

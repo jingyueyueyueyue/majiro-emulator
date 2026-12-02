@@ -56,6 +56,7 @@ function M.new(data,source_bytes)
   function api.apply(script)
     local record=data.scripts[script.name:lower()]
     if not record then return script end
+    if script.materialize then script:materialize()end
     assert(script.source_sha256==record.sha256 and script.code_size==record.code_size,
       'text patch original MJO changed: '..script.name)
     assert(not script.text_patch,'text script adapter applied twice')

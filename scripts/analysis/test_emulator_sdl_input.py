@@ -1,5 +1,6 @@
 """Compile and execute the production SDL event loop against deterministic events."""
 from pathlib import Path
+import argparse
 import json
 import re
 import subprocess
@@ -42,7 +43,7 @@ def original_wheel():
     return {"exe_sha256":sample["exe_sha256"],"cases":rows}
 
 
-def run():
+def run(host_only=False):
     source = ROOT/"player/android/game_host.cpp"
     text = source.read_text("utf8")
     start = text.index("            while (SDL_PollEvent(&event))")
@@ -65,7 +66,7 @@ struct SDL_Event{
  struct{float x=0,y=0;}motion;
  struct{float x=0,y=0;int button=0;}button;
  struct{float y=0;int direction=0;}wheel;
- struct{int key=0;}key;
+ struct{int key=0;bool repeat=false;}key;
 };
 std::vector<SDL_Event> queue;size_t cursor=0;
 bool SDL_PollEvent(SDL_Event* e){if(cursor==queue.size())return false;*e=queue[cursor++];return true;}
@@ -75,7 +76,7 @@ uint64_t SDL_GetTicks(){return 100;}
 struct{std::string last_event;void event(int){}void reupload(){}}presentation;
 void debug(std::string){}
 int renderer=0,window=0,held=0,buttons=0,input_activity=0;
-bool quit=false,paused=false,render_paused=false;uint64_t paused_at=0,began=0;
+bool quit=false,paused=false,render_paused=false,psp_input_focused=true;uint64_t paused_at=0,began=0;
 float x=0,y=0;std::vector<int> pressed;std::map<int,bool> key_down;std::map<int,int> physical_keys;
 void process(){SDL_Event event;cursor=0;
 // LOOP
@@ -99,6 +100,7 @@ int main(){
  assert(key_down[17]&&pressed.size()==1);
  queue={event(SDL_EVENT_WINDOW_FOCUS_LOST)};process();
  assert(key_down.empty()&&pressed.empty()&&buttons==0&&held==0);
+ queue={event(SDL_EVENT_WINDOW_FOCUS_GAINED)};process();
  queue={event(SDL_EVENT_KEY_DOWN,SDLK_PAGEUP),event(SDL_EVENT_KEY_DOWN,SDLK_PAGEDOWN)};process();
  assert(pressed==std::vector<int>({33,34}));
  pressed.clear();
@@ -171,7 +173,8 @@ int main(){
     (folder/"20261111_run.txt").write_bytes(result.stdout+result.stderr)
     assert result.returncode == 0, result.stderr.decode("utf8", errors="replace")
     report = json.loads(result.stdout)
-    report["original_wheel"]=original_wheel()
+    report["original_wheel"]=({"status":"not_run","reason":"explicit --host-only"}
+                              if host_only else original_wheel())
     report.update(timestamp=timestamp(), source_sha256=sha256(source), device_accessed=False,
                   scope="unchanged production SDL event dispatch block, deterministic SDL boundary stubs")
     write_json(folder/"20261111_result.json", report)
@@ -179,4 +182,6 @@ int main(){
 
 
 if __name__ == "__main__":
-    run()
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host-only",action="store_true",help="Only host SDL dispatch; do not load the separate original EXE wheel oracle")
+    run(parser.parse_args().host_only)

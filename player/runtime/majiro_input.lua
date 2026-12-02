@@ -4,6 +4,38 @@ function M.install(define,state,options,screen)
   local input={x=100000,y=100000,pressed={},down={},buttons=0,debounce_mask=0,
     debounce_remaining=0,last_click=-100000}
   state.input=input
+  -- Explicit PSP host extension, not a stock Majiro syscall. Field0 freezes
+  -- one complete native sample; subsequent fields never consume kb_read or
+  -- mix values from different host polls. No provider means poll_result=-1.
+  local psp_latest={0,0,128,128,-1,0}
+  local psp_latched
+  define(0xa4c9c1ea,function(vm,args)
+    assert(#args==1 and type(args[1])=='number'and args[1]%1==0 and args[1]>=0 and args[1]<=5,
+      'psp_controller_sample field must be0..5')
+    local field=args[1]
+    if field==0 then
+      psp_latched={unpack(psp_latest)}
+      local sequence=psp_latched[1]
+      return sequence>=2147483648 and sequence-4294967296 or sequence
+    end
+    assert(psp_latched,'psp_controller_sample requires field0 before fields1..5')
+    return psp_latched[field+1]
+  end)
+  local function psp_sample(event)
+    local sample=event.psp_controller
+    if sample==nil then
+      psp_latest={psp_latest[1],0,128,128,-1,0}
+      return
+    end
+    local values={sample.sequence,sample.buttons,sample.analog_x,sample.analog_y,sample.poll_result,sample.source_flags}
+    local bounds={{0,4294967295},{0,4294967295},{0,255},{0,255},{-2147483648,2147483647},{0,4294967295}}
+    for n=1,6 do
+      local value=values[n]
+      assert(type(value)=='number'and value%1==0 and value>=bounds[n][1]and value<=bounds[n][2],
+        'invalid native PSP controller sample field'..n)
+    end
+    psp_latest=values
+  end
   define(0xf65aa4c0,function(vm,args)assert(#args==0);return input.activity_count or 0 end)
   local physical_x,physical_y=input.x,input.y
   local function script_coordinate(value)
@@ -232,6 +264,7 @@ function M.install(define,state,options,screen)
     return 0
   end)
   local function sample(event)
+    psp_sample(event)
     if state.platform_sample then state.platform_sample(event)end
     local next_x,next_y=event.x or physical_x,event.y or physical_y
     local moved=next_x~=physical_x or next_y~=physical_y

@@ -28,8 +28,12 @@
 ## 项目目录
 
 - `player/`：模拟器核心代码、Lua 运行时与 Android 客户端源码
+- `player/android/yield_budget.hpp`：零时长脚本 yield 的宿主事件轮询预算，限制连续立即恢复的次数与墙钟时长。
 - `scripts/build/`、`scripts/analysis/`、`scripts/convert/`：构建打包、自动化真机批测与资源转换脚本
 - `localization/`、`resources/`、`reports/`、`archive/`：本地翻译资料、测试报告与运行日志归档
+- `references/player/`：固定版本的 Lua、SDL3 与媒体依赖；本隔离工作树从已有恢复目录复用 SDL3 ARM64 库和 Java API，实际路径及哈希由构建报告记录。
+
+本隔离工作树补充了 PSP 移植所需的显式宿主扩展，仍使用标准 MJO 文件与指令格式。控制器、持久化提交回执、UTF-8 原字节对话框、影片播放代次及帧所有权的接口详见 `player/README.md`。它们不属于 stock Majiro ABI；新增支持和组件测试不代表 PSP 移植已完成或已经通过 Android 实机验收。原标准参考检出保持独立。
 
 ## 测试过的游戏（17 款）
 

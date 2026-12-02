@@ -28,6 +28,8 @@ import tv.danmaku.ijk.media.player.IMediaPlayer;
  */
 public final class MovieTextures {
     private static final MediaSessionOwner<Session> sessions=new MediaSessionOwner<Session>();
+    private static final MovieReceipts receipts=new MovieReceipts();
+    private static volatile int latestGeneration;
     private static volatile boolean background;
     private MovieTextures() {}
 
@@ -39,10 +41,15 @@ public final class MovieTextures {
                                          long from, long to, int volume,long position) throws Exception {
         if (from < 0 || (to >= 0 && to <= from))
             throw new IllegalArgumentException("invalid movie range");
-        Session next = new Session(context, uri, loop, from, to, volume);
         if(position<from||(to>=0&&position>=to))throw new IllegalArgumentException("invalid movie resume position");
+        Session next = new Session(context, uri, loop, from, to, volume);
         next.initialPosition=position;
-        return sessions.play(next)?1:0;
+        try{
+            boolean accepted=sessions.play(next);
+            if(accepted)receipts.ready(next.receipt);
+            return accepted?1:0;
+        }
+        catch(Exception failure){next.fail("movie start: "+failure);next.close();throw failure;}
     }
     public static long position() throws Exception {
         final Session current=sessions.current();
@@ -83,16 +90,46 @@ public final class MovieTextures {
     }
     public static void pause() { background=true;Session current=sessions.current();if(current!=null)current.pause(true); }
     public static void resume() { background=false;Session current=sessions.current();if(current!=null)current.pause(false); }
-    public static void stop() {sessions.stop();}
-    public static void stopAndWait() throws Exception {
-        if(!sessions.stopAndAwait(5000))throw new IOException("movie cleanup timed out");
+    public static void stop() {
+        Session current=sessions.current();
+        if(current!=null)receipts.stop(current.receipt);
+        sessions.stop();
     }
+    public static void stopAndWait() throws Exception {
+        Session current=sessions.current();
+        if(current!=null)receipts.stop(current.receipt);
+        if(!sessions.stopAndAwait(5000))throw new IOException("movie cleanup timed out");
+        Session retiring=sessions.retiring();
+        if(retiring!=null)retiring.checkClosed();
+    }
+    // Explicit target-host extension ABI. Receipts survive local-slot removal.
+    public static int generation(){Session current=sessions.current();return current==null?latestGeneration:current.receipt.generation;}
+    public static int[] receipt(int generation){return receipts.status(generation);}
+    public static String receiptError(int generation){return receipts.error(generation);}
+    public static void requestStop(int generation) {
+        Session current=sessions.current(),retiring=sessions.retiring();
+        Session matched=current!=null&&current.receipt.generation==generation?current:
+            retiring!=null&&retiring.receipt.generation==generation?retiring:null;
+        if(matched==null) {
+            if(receipts.status(generation)[4]!=0)return;
+            throw new IllegalArgumentException("stale movie stop generation");
+        }
+        receipts.stop(matched.receipt);
+        if(matched==current) {
+            if(!sessions.stop(matched))throw new IllegalStateException("movie generation changed before stop");
+        }else matched.close();
+    }
+    public static int acquireFrame(int generation,int afterSequence){return receipts.acquire(generation,afterSequence);}
+    public static int[] acquiredFrame(int token){return receipts.frame(token);}
+    public static void releaseFrame(int generation,int token){receipts.release(generation,token);}
+    public static void forgetReceipt(int generation){receipts.forget(generation);}
 
     private static final class Session implements MediaSessionOwner.Resource {
         final Context context;
         final Uri uri;
         final boolean repeat;
         final long from, requestedEnd;
+        final MovieReceipts.Receipt receipt;
         final HandlerThread thread = new HandlerThread("majiro-movie-rgba");
         final CountDownLatch firstFrame = new CountDownLatch(1);
         final CountDownLatch released = new CountDownLatch(1);
@@ -118,6 +155,7 @@ public final class MovieTextures {
             .asFloatBuffer();
 
         Session(Context context, Uri uri, boolean repeat, long from, long to, int gain) {
+            receipt=receipts.begin();latestGeneration=receipt.generation;
             this.context=context; this.uri=uri; this.repeat=repeat;
             this.from=from; this.requestedEnd=to; this.gain=gain;
             this.initialPosition=from;
@@ -125,7 +163,7 @@ public final class MovieTextures {
         }
         void check() throws IOException { if (error != null) throw new IOException(error); }
         void fail(String why) {
-            error=why; finished=true; firstFrame.countDown();
+            error=why;receipts.fail(receipt,why); finished=true; firstFrame.countDown();
         }
         @Override public void open() throws Exception {
             synchronized(this) {
@@ -172,7 +210,7 @@ public final class MovieTextures {
                             if(closed || owner!=player)return;
                             try{
                                 if(pixels==null){fail("movie decoder completed without a frame");return;}
-                                if(repeat)seekStart();else finished=true;
+                                if(repeat)seekStart();else {finished=true;receipts.eof(receipt);}
                             }catch(RuntimeException failure){fail("movie completion: "+failure);}
                         }
                     });
@@ -199,7 +237,7 @@ public final class MovieTextures {
             if(closed || finished || error!=null)return;
             try {
                 if(!suspended && !seeking && player!=null && player.getCurrentPosition()>=end) {
-                    if(repeat)seekStart();else {player.pause();finished=true;return;}
+                    if(repeat)seekStart();else {player.pause();finished=true;receipts.eof(receipt);return;}
                 }
                 handler.postDelayed(this,15);
             } catch(RuntimeException failure) {fail("movie range poll: "+failure);}
@@ -308,43 +346,71 @@ public final class MovieTextures {
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP,0,4);
             rgba.position(0);GLES20.glReadPixels(0,0,width,height,GLES20.GL_RGBA,GLES20.GL_UNSIGNED_BYTE,rgba);
             if(GLES20.glGetError()!=GLES20.GL_NO_ERROR)throw new IOException("movie GL readback failed");
-            pixels=MovieFramePixels.pack(rgba,width,height,++sequence);firstFrame.countDown();
+            if(sequence==Integer.MAX_VALUE)throw new IOException("movie frame sequence exhausted");
+            pixels=MovieFramePixels.pack(rgba,width,height,++sequence);
+            receipts.publish(receipt,pixels);firstFrame.countDown();
         }
         @Override public boolean isClosed(){return closed;}
         @Override public boolean awaitClosed(long timeoutMs) throws InterruptedException {
             return released.await(timeoutMs,TimeUnit.MILLISECONDS);
+        }
+        @Override public void checkClosed() throws IOException {
+            if(released.getCount()!=0)throw new IOException("movie cleanup remains pending");
+            check();
+        }
+        void cleanupFailure(String why,Throwable failure) {
+            String detail=why+(failure==null?"":": "+failure);
+            error=error==null?detail:error+"; "+detail;receipts.fail(receipt,detail);
         }
         @Override public void close() {
             final Handler owner;
             synchronized(this) {
                 if(closed)return;
                 closed=true;finished=true;firstFrame.countDown();owner=handler;
-                if(owner==null){released.countDown();return;}
+                if(owner==null){receipts.released(receipt);released.countDown();return;}
             }
-            owner.post(new Runnable(){@Override public void run(){
+            if(!owner.post(new Runnable(){@Override public void run(){
                 try {
-                    try{if(player!=null){player.setSurface(null);player.release();}}
-                    catch(RuntimeException failure){error="movie decoder release failed";}
+                    try{if(player!=null)player.setSurface(null);}
+                    catch(RuntimeException failure){cleanupFailure("movie decoder surface detach failed",failure);}
+                    try{if(player!=null)player.release();}
+                    catch(RuntimeException failure){cleanupFailure("movie decoder release failed",failure);}
                     finally{player=null;}
-                    try{if(surface!=null)surface.release();}catch(RuntimeException failure){error="movie surface release failed";}
+                    try{if(surface!=null)surface.release();}catch(RuntimeException failure){cleanupFailure("movie surface release failed",failure);}
                     finally{surface=null;}
-                    try{if(texture!=null)texture.release();}catch(RuntimeException failure){error="movie texture release failed";}
+                    try{if(texture!=null)texture.release();}catch(RuntimeException failure){cleanupFailure("movie texture release failed",failure);}
                     finally{texture=null;}
                     if(display!=EGL14.EGL_NO_DISPLAY){
-                        if(program!=0)GLES20.glDeleteProgram(program);
-                        if(textureId!=0)GLES20.glDeleteTextures(1,new int[]{textureId},0);
-                        EGL14.eglMakeCurrent(display,EGL14.EGL_NO_SURFACE,EGL14.EGL_NO_SURFACE,EGL14.EGL_NO_CONTEXT);
-                        if(pbuffer!=EGL14.EGL_NO_SURFACE)EGL14.eglDestroySurface(display,pbuffer);
-                        if(glContext!=EGL14.EGL_NO_CONTEXT)EGL14.eglDestroyContext(display,glContext);
+                        try{if(program!=0)GLES20.glDeleteProgram(program);}
+                        catch(RuntimeException failure){cleanupFailure("movie GL program release failed",failure);}
+                        try{if(textureId!=0)GLES20.glDeleteTextures(1,new int[]{textureId},0);}
+                        catch(RuntimeException failure){cleanupFailure("movie GL texture release failed",failure);}
+                        if(GLES20.glGetError()!=GLES20.GL_NO_ERROR)cleanupFailure("movie GL resource release failed",null);
+                        if(!EGL14.eglMakeCurrent(display,EGL14.EGL_NO_SURFACE,EGL14.EGL_NO_SURFACE,EGL14.EGL_NO_CONTEXT))
+                            cleanupFailure("movie EGL detach failed",null);
+                        if(pbuffer!=EGL14.EGL_NO_SURFACE&&!EGL14.eglDestroySurface(display,pbuffer))
+                            cleanupFailure("movie EGL surface release failed",null);
+                        if(glContext!=EGL14.EGL_NO_CONTEXT&&!EGL14.eglDestroyContext(display,glContext))
+                            cleanupFailure("movie EGL context release failed",null);
                         // SDL may own contexts on this same EGLDisplay.
                         // Release only this session's surface/context/thread.
-                        EGL14.eglReleaseThread();
+                        if(!EGL14.eglReleaseThread())cleanupFailure("movie EGL thread release failed",null);
                         display=EGL14.EGL_NO_DISPLAY;
                         glContext=EGL14.EGL_NO_CONTEXT;pbuffer=EGL14.EGL_NO_SURFACE;
                         program=0;textureId=0;
                     }
-                } finally {pixels=null;released.countDown();thread.quitSafely();}
-            }});
+                } catch(Throwable failure){cleanupFailure("movie cleanup failed",failure);}
+                finally {
+                    pixels=null;
+                    try{if(!thread.quitSafely())cleanupFailure("movie GL thread quit rejected",null);}
+                    catch(Throwable failure){cleanupFailure("movie GL thread quit failed",failure);}
+                    receipts.released(receipt);released.countDown();
+                }
+            }})) {
+                // An undelivered cleanup is not a released decoder. Preserve
+                // pending ownership, and expose the actual post rejection.
+                cleanupFailure("movie cleanup owner rejected task",null);
+            }
         }
     }
 }

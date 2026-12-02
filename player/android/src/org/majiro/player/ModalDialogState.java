@@ -11,7 +11,7 @@ public final class ModalDialogState {
         private String error;
         Request(String token, int flags, String message, String caption) {
             this.token = token; this.flags = flags; this.message = message; this.caption = caption;
-            this.draft = (flags >>> 16) == 5 ? "" : (flags >>> 16) == 1 ? caption : message;
+            this.draft = (flags >>> 16) == 5 || (flags >>> 16) == 6 ? "" : (flags >>> 16) == 1 ? caption : message;
         }
     }
     private Request current;

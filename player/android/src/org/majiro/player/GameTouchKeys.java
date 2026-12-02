@@ -2,7 +2,10 @@ package org.majiro.player;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** One-shot original PC keys from the touchscreen drawer to the SDL thread. */
+/** Legacy one-shot PC edges from drawer actions. Never a held PSP sample.
+ * Held touch controls use GameActivity.sendTouchKey down/up with pointer-owned
+ * release/cancel in GameSettingsOverlay, then the real SDL keyboard state.
+ */
 final class GameTouchKeys {
     private static final int[] KEYS={13,27,37,38,39,40,33,34};
     private static final AtomicInteger pending=new AtomicInteger();

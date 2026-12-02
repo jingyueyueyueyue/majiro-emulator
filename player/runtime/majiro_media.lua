@@ -354,6 +354,7 @@ function M.install(define,state,options)
         spec.loop_duration_ms=loop_asset.duration_ms
       end
       spec.volume=effective(spec)
+      if media.psp_prepare_play then media.psp_prepare_play(spec)end
       host(vm,'play',spec);media.channels[channel]=spec;return 0
     end
     players[channel]=play
@@ -522,7 +523,7 @@ function M.install(define,state,options)
     if not options.movie then vm:fail('movie host provider missing')end
     media.generation=media.generation+1
     local spec={file=asset.file,name=args[1],started=wall_now(),duration_ms=asset.duration_ms,
-      volume=media.movie_volume or 1000,skippable=true,generation=media.generation,
+      volume=media.movie_volume or 1000,skippable=not state.psp_display_owner,generation=media.generation,
       clear=args[2]==nil and 1 or args[2],x=args[3]or 0,y=args[4]or 0,
       width=args[5]or options.width,height=args[6]or options.height}
     if options.movie('play',spec)==false then vm:fail('movie playback rejected by host')end
@@ -543,7 +544,7 @@ function M.install(define,state,options)
     media.generation=media.generation+1
     local spec={file=asset.file,name=args[1],started=wall_now(),duration_ms=asset.duration_ms,
       generation=media.generation,
-      volume=media.movie_volume or 1000,skippable=true,repeat_play=not range,
+      volume=media.movie_volume or 1000,skippable=not state.psp_display_owner,repeat_play=not range,
       clear=args[base]==nil and 1 or args[base],x=args[base+1]or 0,y=args[base+2]or 0,
       width=args[base+3]or options.width,height=args[base+4]or options.height}
     if range then
@@ -651,6 +652,7 @@ function M.install(define,state,options)
     end
     return 0
   end)
+  options.modules('runtime/majiro_psp_audio.lua').install(define,state,options)
   return media
 end
 return M

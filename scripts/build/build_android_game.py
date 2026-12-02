@@ -1,7 +1,5 @@
 """Build the shared VM's Android SDL3 host from pinned source dependencies."""
 from __future__ import annotations
-from concurrent.futures import ThreadPoolExecutor
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,21 +7,25 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "convert"))
 from generate_portable_pixels import generate
 from port_common import ROOT, archive_dir, atomic_bytes, read_json, sha256, timestamp, write_json
+from build_android_luajit import build as build_luajit
 
 
 def native_inputs():
     paths=set()
-    for base in ("player/core","references/player/lua/src","references/player/SDL3/include"):
+    paths.update((ROOT/'player/android').glob('*.hpp'))
+    for base in ("player/core","references/player/LuaJIT/src","references/player/SDL3/include"):
         paths.update(path for path in (ROOT/base).rglob("*")
                      if path.is_file()and path.suffix in(".cpp",".hpp",".inc",".c",".h"))
     paths.update(ROOT/name for name in(
-        "player/android/game_host.cpp","player/android/render_recovery.hpp","player/android/media_cache.hpp","player/android/lua_memory.hpp","player/android/event_wait.hpp","player/native/majiro_pixels.cpp",
-        "scripts/convert/generate_portable_pixels.py","scripts/build/build_android_game.py",
+        "player/android/game_host.cpp","player/android/render_recovery.hpp","player/android/media_cache.hpp","player/android/lua_memory.hpp","player/android/event_wait.hpp","player/android/psp_controller.hpp","player/android/psp_movie.hpp","player/android/psp_display.hpp","player/android/psp_vtimer.hpp","player/android/psp_runtime_data.hpp","player/android/psp_raster.hpp","player/native/majiro_pixels.cpp",
+        "scripts/convert/generate_portable_pixels.py","scripts/build/build_android_game.py","scripts/build/build_android_luajit.py",
+        "resources/player/android/arm64-v8a/libluajit.a",
         "references/majiro-py/opcodes.py","references/player/SDL3/arm64-v8a/libSDL3.so"))
     return {path.relative_to(ROOT).as_posix():sha256(path)for path in sorted(paths)}
 
 
 def main():
+    lua_root, library = build_luajit()
     inputs=native_inputs()
     tools = read_json(ROOT / "reports/android_toolchain.json")
     if tools["status"] != "ready":
@@ -43,25 +45,10 @@ def main():
             + ",\n".join(f'{{{code},"{encoding}"}}'for code,(_,encoding)in sorted(definitions.items())) \
             + "\n}};\n}\n"
     (evidence / "majiro_opcodes.hpp").write_text(table, encoding="ascii")
-    lua_root = ROOT / "references/player/lua/src"
     sdl = ROOT / "references/player/SDL3"
     if not (lua_root / "lua.h").is_file() or not (sdl / "arm64-v8a/libSDL3.so").is_file():
         raise RuntimeError("fetch_player_dependencies.py must pass first")
-    common = ["--target=aarch64-linux-android26", "-O3", "-flto", "-fPIC", "-fvisibility=hidden"]
-    c_sources = [p for p in lua_root.glob("*.c") if p.name not in ("lua.c", "luac.c", "print.c")]
-
-    def compile_c(source):
-        output = evidence / (source.stem + ".o")
-        result = subprocess.run([str(clang), *common, "-DLUA_USE_LINUX",
-                                 "-c", str(source), "-o", str(output)], capture_output=True)
-        (evidence / (source.stem + ".txt")).write_bytes(result.stdout + result.stderr)
-        if result.returncode:
-            raise RuntimeError("Lua C compilation failed: " + str(source))
-        return output
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        objects = list(pool.map(compile_c, c_sources))
-    library = evidence / "liblua.a"
-    subprocess.run([str(archiver), "rcs", str(library), *map(str, objects)], check=True, capture_output=True)
+    common = ["--target=aarch64-linux-android26", "-O3", "-flto", "-fPIC", "-fvisibility=hidden", "-ffp-contract=off"]
     sources = [
         ROOT / "player/core/majiro_core.cpp", ROOT / "player/core/majiro_image.cpp",
         ROOT / "player/core/majiro_save.cpp",
@@ -92,11 +79,13 @@ def main():
         "input_sha256":inputs,
         "device_verified": False, "full_gameplay_verified": False,
         "build_evidence": str(evidence),
+        "lua_engine": "LuaJIT 2.1 ARM64 GC64",
+        "lua_library_sha256": sha256(library),
     }
     if inputs!=native_inputs():
         raise RuntimeError("Android native inputs changed during compilation; rebuild before packaging")
     write_json(ROOT / "reports/android_game_build.json", record)
-    for path in [*objects, library, binary]:
+    for path in [binary]:
         path.unlink(missing_ok=True)
     print("Android SDL3 + Lua VM host built:", destination)
     return 0

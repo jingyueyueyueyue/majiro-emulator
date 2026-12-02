@@ -23,12 +23,17 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 #include "../core/screen_view.hpp"
 #include "../core/page_checkpoint.hpp"
+#include "../core/psp_projected_quad.hpp"
+#include "../core/psp_runtime_data.hpp"
 #include "../core/pixel_blend.hpp"
+#include "../core/portable_pixels.hpp"
 #include "../core/text_shadow.hpp"
 using Microsoft::WRL::ComPtr;
+using majiro::pixels::TriangleVertex;
 struct Page {
     int w=0,h=0;
     int depth=32;
@@ -51,13 +56,14 @@ static std::string last_target;
 static int last_width=0,last_height=0;
 static uint64_t graphics_revision=0,last_composed_revision=0;
 static std::string last_composed_request;
+static std::vector<int> last_composed_pages;
 static majiro::screen::Frame screen_view;
 static unsigned frame_session=0;
 static std::mutex guard;
 static void reset_presentation() {
     composition_scratch=Page{};
     std::vector<uint8_t>().swap(last_presented);
-    last_target.clear();last_composed_request.clear();last_width=last_height=0;
+    last_target.clear();last_composed_request.clear();last_composed_pages.clear();last_width=last_height=0;
 }
 static void invalidate_output(const std::string& path) {
     if(path==last_target){last_target.clear();last_composed_request.clear();}
@@ -66,12 +72,13 @@ static void invalidate_output(const std::string& path) {
 // so a profile can tell VM work from pixel work. RuriPixels holds guard for the
 // whole request, so this counter needs no further synchronisation.
 static uint64_t compose_ns=0;
+static unsigned compose_depth=0;
 struct ComposeTimer{
     uint64_t began;
     ComposeTimer():began(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count())){}
+        std::chrono::steady_clock::now().time_since_epoch()).count())){++compose_depth;}
     ~ComposeTimer(){
-        compose_ns+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        if(--compose_depth==0)compose_ns+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count())-began;
     }
 };
@@ -174,13 +181,37 @@ static void put(int id,Page&& value) {
     require(id>0 && pages.find(id)==pages.end(),"duplicate/invalid page handle");
     pages.emplace(id,std::move(value));
 }
-static void track_graphics_revision(const std::string& op) {
+static void track_graphics_revision(const std::string& op,const std::string& request) {
     // New operations invalidate conservatively; nested batches track their
     // individual commands. Read-only requests never change page storage.
     if(op=="get"||op=="pixel"||op=="stats"||op=="perf"||op=="checkpoint_export"||op=="batch"||
        op=="png"||op=="cachebmp"||op=="session"||op=="fontfile"||op=="font_dialog"||
        op=="sha256"||op.rfind("save_",0)==0||op=="render"||op=="renderfast"||
        op=="renderref"||op=="present"||op=="presentview"||op=="presentzoom")return;
+    // A source may copy the displayed frame into independent history buffers.
+    // These writes preserve the displayed base, sprite pages and alpha planes.
+    // Keep its already composed screen; unknown operations still invalidate.
+    if(!last_composed_request.empty()&&(op=="create"||op=="load"||op=="load8"||
+       op=="release"||op=="copy"||op=="extcopy")){
+        const char* at=request.c_str();
+        while(*at&&std::isspace(static_cast<unsigned char>(*at)))++at;
+        while(*at&&!std::isspace(static_cast<unsigned char>(*at)))++at;
+        int target=0;bool parsed=true;
+        const int argument=(op=="copy"||op=="extcopy")?5:0;
+        for(int n=0;n<=argument;++n){
+            char* end=nullptr;const auto value=std::strtol(at,&end,10);
+            if(end==at||value<std::numeric_limits<int>::min()||value>std::numeric_limits<int>::max()){
+                parsed=false;break;
+            }
+            target=int(value);at=end;
+        }
+        auto depends=[](int id){return std::find(last_composed_pages.begin(),last_composed_pages.end(),id)
+            !=last_composed_pages.end();};
+        if(parsed&&target>0&&!depends(target)){
+            const auto page=pages.find(target);
+            if(page==pages.end()||!page->second.antidata||!depends(page->second.antidata))return;
+        }
+    }
     ++graphics_revision;
 }
 static ComPtr<IWICImagingFactory> factory() {
@@ -352,7 +383,26 @@ static void composite(Page& destination,const Page& source,int sx,int sy,int w,i
     const uint8_t* mask_pixels=source.antidata?get(source.antidata).rgba.data():nullptr;
     const bool has_mask=source.alpha||mask_pixels;
     const double base_x=x-(centered?w/2.0:0),base_y=y-(centered?h/2.0:0);
-    if(allow_fast&&source.depth==32&&xs==1&&ys==1&&std::fmod(angle,360.0)==0&&
+    bool unit_samples=xs==1&&ys==1;
+    if(allow_fast&&!unit_samples&&xs>0&&ys>0&&std::fmod(angle,360.0)==0&&
+       base_x==std::floor(base_x)&&base_y==std::floor(base_y)){
+        // Source float32 projection can produce e.g. 1.000000119 instead
+        // of 1. Preserve that transform. Use the row kernel only when its
+        // nearest pixel samples are provably identical across both axes.
+        // The sample error is affine, so its extrema occur at the endpoints.
+        // Check adjacent outside centers too: no extra border may be drawn.
+        auto same_samples=[](int extent,double base,double position,double scale,bool center){
+            const double origin=center?extent/2.0:0;
+            auto sample=[&](double n){return((base+n+0.5-position)/scale)+origin;};
+            constexpr double margin=0.000001;
+            const double first=sample(0),last=sample(extent-1)-(extent-1);
+            return first>margin&&first<1-margin&&last>margin&&last<1-margin&&
+                sample(-1)<-margin&&sample(extent)>extent+margin;
+        };
+        unit_samples=same_samples(w,base_x,x,xs,centered)&&
+            same_samples(h,base_y,y,ys,centered);
+    }
+    if(allow_fast&&source.depth==32&&unit_samples&&std::fmod(angle,360.0)==0&&
        base_x==std::floor(base_x)&&base_y==std::floor(base_y)){
         if(base_x>=destination.w||base_y>=destination.h||base_x+w<=0||base_y+h<=0)return;
         const int64_t dx0=int64_t(base_x),dy0=int64_t(base_y);
@@ -473,6 +523,136 @@ static void parse_render_row(const std::string& row,int& page,int& sx,int& sy,in
     real(x);real(y);real(xs);real(ys);real(angle);integer(anti);integer(centered);
     whitespace();require(*cursor=='\0',"render row trailing data");
 }
+struct GlyphSourceSnapshot {
+    std::vector<uint8_t> rgba;
+    std::vector<uint8_t> alpha;
+};
+struct GlyphPassPixel {
+    uint16_t x=0,y=0;
+    std::array<uint8_t,4> value{};
+    uint8_t anti=255;
+};
+struct CachedGlyph {
+    GlyphSourceSnapshot white,black;
+    std::vector<GlyphPassPixel> outline,foreground;
+    uint64_t used=0;
+};
+using GlyphCacheKey=std::tuple<int,int,int,uint32_t,int,int>;
+static std::map<GlyphCacheKey,CachedGlyph> glyph_cache;
+static uint64_t glyph_cache_clock=0;
+static uint8_t glyph_source_alpha(const Page& source,const Page* mask,size_t pixel) {
+    return mask?uint8_t(255-mask->rgba[pixel*4]):source.rgba[pixel*4+3];
+}
+static GlyphSourceSnapshot snapshot_glyph_source(const Page& source,int sx,int sy,int size) {
+    GlyphSourceSnapshot result;
+    const size_t count=size_t(size)*size;
+    result.rgba.resize(count*4);result.alpha.resize(count);
+    const Page* mask=source.antidata?&get(source.antidata):nullptr;
+    for(int y=0;y<size;++y)for(int x=0;x<size;++x){
+        const size_t from=(size_t(sy+y)*source.w+sx+x)*4,to=(size_t(y)*size+x)*4;
+        std::memcpy(result.rgba.data()+to,source.rgba.data()+from,4);
+        result.alpha[size_t(y)*size+x]=glyph_source_alpha(source,mask,from/4);
+    }
+    return result;
+}
+static bool same_glyph_source(const GlyphSourceSnapshot& cached,const Page& source,int sx,int sy,int size) {
+    const Page* mask=source.antidata?&get(source.antidata):nullptr;
+    for(int y=0;y<size;++y){
+        const size_t from=size_t(sy+y)*source.w+sx,to=size_t(y)*size;
+        if(std::memcmp(cached.rgba.data()+to*4,source.rgba.data()+from*4,size_t(size)*4)!=0)return false;
+        for(int x=0;x<size;++x){
+            if(cached.alpha[to+x]!=glyph_source_alpha(source,mask,from+x))return false;
+        }
+    }
+    return true;
+}
+static const CachedGlyph& cached_glyph(int white,int black,int slot,uint32_t color,int alpha,int scale) {
+    const int size=16*scale,sx=(slot%64)*size,sy=(slot/64)*size;
+    const GlyphCacheKey key{white,black,slot,color,alpha,scale};
+    auto found=glyph_cache.find(key);
+    const auto& w=get(white);const auto& b=get(black);
+    if(found!=glyph_cache.end()&&same_glyph_source(found->second.white,w,sx,sy,size)&&
+       same_glyph_source(found->second.black,b,sx,sy,size)){
+        found->second.used=++glyph_cache_clock;return found->second;
+    }
+    CachedGlyph entry;
+    entry.white=snapshot_glyph_source(w,sx,sy,size);
+    entry.black=snapshot_glyph_source(b,sx,sy,size);
+    const auto prepare=[&](const GlyphSourceSnapshot& source,std::vector<GlyphPassPixel>& pixels,bool foreground){
+        for(int y=0;y<size;++y)for(int x=0;x<size;++x){
+            const size_t at=size_t(y)*size+x;
+            const unsigned anti=255-unsigned(source.alpha[at])*unsigned(alpha)/255;
+            if(anti==255)continue;
+            GlyphPassPixel pixel;pixel.x=uint16_t(x);pixel.y=uint16_t(y);pixel.anti=uint8_t(anti);
+            for(int c=0;c<4;++c)pixel.value[c]=foreground?
+                (c<3?uint8_t((color>>(c*8))&255):255):source.rgba[at*4+c];
+            pixels.push_back(pixel);
+        }
+    };
+    prepare(entry.black,entry.outline,false);
+    prepare(entry.white,entry.foreground,true);
+    if(found==glyph_cache.end()&&glyph_cache.size()>=128){
+        auto oldest=glyph_cache.begin();
+        for(auto it=std::next(glyph_cache.begin());it!=glyph_cache.end();++it)
+            if(it->second.used<oldest->second.used)oldest=it;
+        glyph_cache.erase(oldest);
+    }
+    entry.used=++glyph_cache_clock;
+    return glyph_cache.insert_or_assign(key,std::move(entry)).first->second;
+}
+static void raster_triangle(Page& d,Page* mask,int scale,uint32_t color,bool additive,
+                            std::array<TriangleVertex,3> v) {
+    for(const auto& p:v)require(std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.alpha)&&
+        p.alpha>=0&&p.alpha<=255,"triangle vertex");
+    auto edge=[](const TriangleVertex& a,const TriangleVertex& b,float x,float y){return (b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x);};
+    float area=edge(v[0],v[1],v[2].x,v[2].y);
+    require(std::isfinite(area),"triangle area overflow");
+    if(area==0)return;
+    if(area<0){std::swap(v[1],v[2]);area=-area;}
+    const int width=std::min(480,(d.w+scale-1)/scale),height=std::min(272,(d.h+scale-1)/scale);
+    const int left=int(std::clamp(std::min({v[0].x,v[1].x,v[2].x}),0.f,float(width)));
+    const int right=std::min(width,int(std::clamp(std::max({v[0].x,v[1].x,v[2].x}),0.f,float(width)))+1);
+    const int top=int(std::clamp(std::min({v[0].y,v[1].y,v[2].y}),0.f,float(height)));
+    const int bottom=std::min(height,int(std::clamp(std::max({v[0].y,v[1].y,v[2].y}),0.f,float(height)))+1);
+    if(left>=right||top>=bottom)return;
+    bool tops[3];for(int n=0;n<3;++n){const auto& a=v[(n+1)%3];const auto& b=v[(n+2)%3];
+        tops[n]=b.y<a.y||(b.y==a.y&&b.x>a.x);}
+    const unsigned source[3]={(color)&255u,(color>>8)&255u,(color>>16)&255u};
+    for(int y=top;y<bottom;++y)for(int x=left;x<right;++x){
+        float weights[3];bool inside=true;
+        for(int n=0;n<3;++n){weights[n]=edge(v[(n+1)%3],v[(n+2)%3],float(x)+.5f,float(y)+.5f);
+            if(weights[n]<0||(weights[n]==0&&!tops[n])){inside=false;break;}}
+        if(!inside)continue;
+        const int alpha=int(((v[0].alpha*weights[0]+v[1].alpha*weights[1])+v[2].alpha*weights[2])/area);
+        if(alpha<=0)continue;
+        unsigned added[3],weighted[3];
+        for(int c=0;c<3;++c){added[c]=source[c]*unsigned(alpha)>>8;weighted[c]=source[c]*unsigned(alpha+1);}
+        const int yend=std::min(d.h,(y+1)*scale),xend=std::min(d.w,(x+1)*scale);
+        if(!additive&&alpha==255){
+            const uint8_t rgba[4]={uint8_t(source[0]),uint8_t(source[1]),uint8_t(source[2]),255};
+            uint32_t packed;std::memcpy(&packed,rgba,4);
+            for(int yy=y*scale;yy<yend;++yy)for(int xx=x*scale;xx<xend;++xx){
+                const size_t at=(size_t(yy)*d.w+xx)*4;
+                std::memcpy(d.rgba.data()+at,&packed,4);
+                if(mask)mask->rgba[at]=mask->rgba[at+1]=mask->rgba[at+2]=0;
+            }
+            continue;
+        }
+        for(int yy=y*scale;yy<yend;++yy)for(int xx=x*scale;xx<xend;++xx){
+            const size_t at=(size_t(yy)*d.w+xx)*4;
+            if(additive)for(int c=0;c<3;++c)
+                d.rgba[at+c]=uint8_t(std::min(255u,unsigned(d.rgba[at+c])+added[c]));
+            else{
+                for(int c=0;c<3;++c)
+                    d.rgba[at+c]=uint8_t((unsigned(d.rgba[at+c])*(256-alpha)+weighted[c])>>8);
+                d.rgba[at+3]=uint8_t((unsigned(d.rgba[at+3])*(256-alpha)+255u*unsigned(alpha+1))>>8);
+            }
+            if(mask){const auto reverse=uint8_t(unsigned(mask->rgba[at])*(256-alpha)>>8);
+                mask->rgba[at]=mask->rgba[at+1]=mask->rgba[at+2]=reverse;}
+        }
+    }
+}
+
 static std::wstring save_path(const std::string& name){
     require(!name.empty()&&name.size()<=120&&name.front()!='.'&&
         name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.")==std::string::npos,
@@ -484,7 +664,7 @@ static std::wstring save_path(const std::string& name){
 static std::string run(const std::string& request) {
     require(request.size()<=65536,"request too long");
     std::istringstream in(request);std::string op;in>>op;
-    track_graphics_revision(op);
+    track_graphics_revision(op,request);
     if(op=="font_dialog"){
         auto split=request.find('\n');require(split!=std::string::npos,"font family missing");
         auto face=wide(request.substr(split+1));
@@ -1017,29 +1197,161 @@ static std::string run(const std::string& request) {
         p.rgba[at+2]=p.depth==8?uint8_t(color):uint8_t(color>>16);p.rgba[at+3]=255;
         return "OK";
     }
+    if(op=="projquad"){
+        ComposeTimer timer;
+        int source,dest,w,h,scale,left,top,right,bottom;uint32_t color;std::array<float,12> points;
+        require(bool(in>>source>>dest>>w>>h>>scale>>color>>left>>top>>right>>bottom),"projected quad arguments");
+        for(auto& value:points)require(bool(in>>value),"projected quad vertices");
+        const auto& s=get(source);auto& d=get(dest);
+        require(s.depth==32&&d.depth==32&&w>0&&h>0&&w<=s.w&&h<=s.h,"projected quad source bounds");
+        std::vector<uint32_t> texture(size_t(w)*h);
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x){const auto at=(size_t(y)*s.w+x)*4;
+            texture[size_t(y)*w+x]=s.rgba[at]|uint32_t(s.rgba[at+1])<<8|uint32_t(s.rgba[at+2])<<16|uint32_t(alpha_at(s,at/4))<<24;}
+        majiro::psp::projected_quad(d.rgba,d.w,d.h,texture,w,h,points,color,left,top,right,bottom,scale);
+        return "OK";
+    }
+    if(op=="textrun"){
+        ComposeTimer timer;
+        int white,black,dest,visible,dx,dy,scale;
+        require(bool(in>>white>>black>>dest>>visible>>dx>>dy>>scale)&&scale>=1&&scale<=4,"text run arguments");
+        std::string text;std::getline(in,text);std::getline(in,text,'\0');
+        struct Glyph{int slot,x,y;};
+        static std::map<std::string,std::vector<Glyph>> programs;
+        require(text.size()%14==0&&text.size()<=14u*8192,"packed text size");
+        auto found=programs.find(text);
+        if(found==programs.end()){
+            std::vector<Glyph> glyphs;
+            for(size_t n=0;n<text.size();n+=14){
+                char field[6];
+                auto number=[&](size_t offset,size_t width){std::memcpy(field,text.data()+n+offset,width);field[width]='\0';return std::atoi(field);};
+                const int slot=number(0,4);
+                require(slot>=0&&slot<8192,"packed text slot");
+                glyphs.push_back({slot,number(4,5),number(9,5)});
+            }
+            if(programs.size()>=64)programs.erase(programs.begin());
+            found=programs.emplace(text,std::move(glyphs)).first;
+        }
+        auto& destination=get(dest);
+        require(white!=dest&&black!=dest,"text atlas aliases destination");
+        constexpr int offsets[9][2]={{-1,-1},{0,-1},{1,-1},{-1,0},{1,0},{-1,1},{0,1},{1,1},{0,0}};
+        const int count=std::min(std::max(visible,0),int(found->second.size()));
+        if(count==0)return "OK 0";
+        const auto& white_page=get(white);const auto& black_page=get(black);
+        for(int n=0;n<count;++n){const auto& glyph=found->second[n];
+            for(int pass=0;pass<9;++pass)composite(destination,pass==8?white_page:black_page,
+                glyph.slot%64*16*scale,glyph.slot/64*16*scale,16*scale,16*scale,
+                double(int64_t(glyph.x)+dx+offsets[pass][0])*scale,double(int64_t(glyph.y)+dy+offsets[pass][1])*scale,
+                1,1,0,0,false);
+        }
+        return "OK "+std::to_string(count);
+    }
+    if(op=="filltri"){
+        ComposeTimer timer;
+        int dest,scale,additive;
+        uint32_t color;
+        std::array<TriangleVertex,3> vertices;
+        require(bool(in>>dest>>scale),"triangle destination/scale");
+        for(auto& vertex:vertices)require(bool(in>>vertex.x>>vertex.y>>vertex.alpha),"triangle vertex");
+        require(bool(in>>color>>additive)&&scale>=1&&scale<=4&&(additive==0||additive==1),"triangle arguments");
+        auto& destination=get(dest);require(destination.depth==32,"triangle destination depth");
+        auto* mask=destination.antidata?&get(destination.antidata):nullptr;
+        raster_triangle(destination,mask,scale,color,additive!=0,vertices);
+        return "OK";
+    }
+    if(op=="blitmod"){
+        ComposeTimer timer;
+        int dest,source,dx,dy,w,h;uint32_t color;
+        require(bool(in>>dest>>source>>dx>>dy>>w>>h>>color),"modulated blit arguments");
+        std::optional<Page> snapshot;
+        const auto& s=blit_source(source,dest,snapshot);auto& d=get(dest);
+        require(s.depth==32&&d.depth==32&&w>=0&&h>=0&&w<=s.w&&h<=s.h,"modulated blit bounds");
+        const int64_t left=std::max(int64_t(0),-int64_t(dx)),top=std::max(int64_t(0),-int64_t(dy));
+        const int64_t right=std::min(int64_t(w),int64_t(d.w)-dx),bottom=std::min(int64_t(h),int64_t(d.h)-dy);
+        if(left>=right||top>=bottom)return "OK";
+        const Page* source_mask=s.antidata?&get(s.antidata):nullptr;
+        Page* mask=d.antidata?&get(d.antidata):nullptr;
+        const unsigned color_gain[4]={((color)&255u)+1,((color>>8)&255u)+1,
+            ((color>>16)&255u)+1,((color>>24)&255u)+1};
+        for(int64_t y=top;y<bottom;++y)for(int64_t x=left;x<right;++x){
+            const size_t from=(size_t(y)*s.w+x)*4,to=(size_t(y+dy)*d.w+x+dx)*4;
+            const unsigned source_alpha=glyph_source_alpha(s,source_mask,from/4);
+            const unsigned anti=255-(source_alpha*color_gain[0]>>8);
+            if(anti==255)continue;
+            for(int c=0;c<4;++c){
+                const unsigned value=c<3?unsigned(s.rgba[from+c])*color_gain[c+1]>>8:source_alpha;
+                d.rgba[to+c]=anti?uint8_t((unsigned(d.rgba[to+c])*(anti+1)+value*(256-anti))>>8):uint8_t(value);
+            }
+            if(mask){const auto value=uint8_t(unsigned(mask->rgba[to])*(anti+1)>>8);
+                mask->rgba[to]=mask->rgba[to+1]=mask->rgba[to+2]=value;}
+        }
+        return "OK";
+    }
+    if(op=="glyph9"){
+        ComposeTimer timer;
+        int dest,white,black,slot,dx,dy,alpha,scale;uint32_t color;
+        require(bool(in>>dest>>white>>black>>slot>>dx>>dy>>color>>alpha>>scale),"glyph batch arguments");
+        require(slot>=0&&slot<8192&&alpha>=0&&alpha<=255&&scale>=1&&scale<=4,"glyph batch bounds");
+        auto& d=get(dest);const auto& w=get(white);const auto& b=get(black);
+        require(white!=dest&&black!=dest&&w.depth==32&&b.depth==32&&d.depth==32,"glyph batch pages");
+        const int size=16*scale,sx=(slot%64)*size,sy=(slot/64)*size;
+        require(sx+size<=w.w&&sy+size<=w.h&&sx+size<=b.w&&sy+size<=b.h,"glyph atlas bounds");
+        constexpr int offsets[9][2]={{-1,-1},{0,-1},{1,-1},{-1,0},{1,0},{-1,1},{0,1},{1,1},{0,0}};
+        const CachedGlyph& cached=cached_glyph(white,black,slot,color,alpha,scale);
+        Page* mask=d.antidata?&get(d.antidata):nullptr;
+        for(int pass=0;pass<9;++pass){
+            const int64_t x0=int64_t(dx)+offsets[pass][0]*scale,y0=int64_t(dy)+offsets[pass][1]*scale;
+            const auto& pixels=pass==8?cached.foreground:cached.outline;
+            for(const auto& pixel:pixels){
+                const int64_t x=x0+pixel.x,y=y0+pixel.y;
+                if(x<0||y<0||x>=d.w||y>=d.h)continue;
+                const size_t to=(size_t(y)*d.w+x)*4;
+                const unsigned anti=pixel.anti;
+                for(int c=0;c<4;++c){
+                    const unsigned value=pixel.value[c];
+                    d.rgba[to+c]=anti?uint8_t((unsigned(d.rgba[to+c])*(anti+1)+value*(256-anti))>>8):uint8_t(value);
+                }
+                if(mask){const auto value=uint8_t(unsigned(mask->rgba[to])*(anti+1)>>8);
+                    mask->rgba[to]=mask->rgba[to+1]=mask->rgba[to+2]=value;}
+            }
+        }
+        return "OK";
+    }
     if(op=="smoothframe"){
         int source,sx,sy,nx,ny,w,h,dest,anti;
         require(bool(in>>source>>sx>>sy>>nx>>ny>>w>>h>>dest>>anti),"smooth frame arguments");
-        const Page s=get(source);auto& d=get(dest);
+        std::optional<Page> snapshot;
+        const Page& s=blit_source(source,dest,snapshot);auto& d=get(dest);
         require(s.depth==32&&d.depth==32&&w==d.w&&h==d.h&&anti>=0&&anti<=255,"smooth frame format");
         require(sx>=0&&sy>=0&&nx>=0&&ny>=0&&int64_t(sx)+w<=s.w&&int64_t(nx)+w<=s.w&&
             int64_t(sy)+h<=s.h&&int64_t(ny)+h<=s.h,"smooth animation frame outside page");
+        Page* out=d.antidata?&get(d.antidata):nullptr;
+        if(anti==255){
+            for(int y=0;y<h;++y){
+                const size_t from=(size_t(sy+y)*s.w+sx)*4,to=size_t(y)*w*4;
+                std::memcpy(d.rgba.data()+to,s.rgba.data()+from,size_t(w)*4);
+                if(out)for(int x=0;x<w;++x){
+                    const size_t pixel=(size_t(sy+y)*s.w+sx+x),at=(size_t(y)*w+x)*4;
+                    out->rgba[at]=out->rgba[at+1]=out->rgba[at+2]=uint8_t(255-alpha_at(s,pixel));
+                }
+            }
+            return "OK";
+        }
         for(int y=0;y<h;++y)for(int x=0;x<w;++x){
             const size_t from=(size_t(sy+y)*s.w+sx+x)*4,next=(size_t(ny+y)*s.w+nx+x)*4;
             const size_t to=(size_t(y)*w+x)*4;
-            for(int c=0;c<4;++c)d.rgba[to+c]=anti==255?s.rgba[from+c]:
-                uint8_t((s.rgba[from+c]*(anti+1)+s.rgba[next+c]*(256-anti))>>8);
-            if(d.antidata){auto& out=get(d.antidata);
+            for(int c=0;c<4;++c)d.rgba[to+c]=uint8_t((s.rgba[from+c]*(anti+1)+s.rgba[next+c]*(256-anti))>>8);
+            if(out){
                 const auto a=255-alpha_at(s,from/4),b=255-alpha_at(s,next/4);
-                const auto value=anti==255?a:(a*(anti+1)+b*(256-anti))>>8;
-                out.rgba[to]=out.rgba[to+1]=out.rgba[to+2]=uint8_t(value);}
+                const auto value=(a*(anti+1)+b*(256-anti))>>8;
+                out->rgba[to]=out->rgba[to+1]=out->rgba[to+2]=uint8_t(value);}
         }
         return "OK";
     }
     if(op=="thumbrect"){
         int source,sx,sy,w,h,dest,dx,dy,dw,dh;
         require(bool(in>>source>>sx>>sy>>w>>h>>dest>>dx>>dy>>dw>>dh),"thumbnail rectangle arguments");
-        const Page frozen=get(source);auto& output=get(dest);
+        std::optional<Page> snapshot;
+        const Page& frozen=blit_source(source,dest,snapshot);auto& output=get(dest);
         if(frozen.depth!=32||output.depth!=32)return "OK";
         require(w>0&&h>0&&dw>0&&dh>0&&dw<=32768&&dh<=32768,"thumbnail dimensions");
         require(sx>=0&&sy>=0&&int64_t(sx)+w<=frozen.w&&int64_t(sy)+h<=frozen.h,
@@ -1061,29 +1373,46 @@ static std::string run(const std::string& request) {
             }
         return "OK";
     }
-    if(op=="tablecopy"){
+    if(op=="tablecopy"||op=="fadetablecopy"){
+        ComposeTimer timer;
         int source,sx,sy,w,h,dest,dx,dy,control;
         require(bool(in>>source>>sx>>sy>>w>>h>>dest>>dx>>dy>>control),"table copy arguments");
-        auto& s=get(source);auto& d=get(dest);const Page mask=get(control);
+        auto& s=get(source);auto& d=get(dest);
+        // The control page is read-only except when it aliases the output's
+        // reverse-alpha plane. Freeze only that overlapping case.
+        std::optional<Page> mask_snapshot;
+        if(control==dest||control==d.antidata)mask_snapshot=get(control);
+        const Page& mask=mask_snapshot?*mask_snapshot:get(control);
         require(s.depth==32&&d.depth==32&&mask.depth==8,"table copy depth");
         require(mask.w==s.w&&mask.h==s.h,"table copy mask dimensions");
         std::array<uint8_t,256> table{};
-        for(auto& value:table){uint32_t bits;require(bool(in>>bits),"table copy lookup");
+        if(op=="fadetablecopy"){
+            int frame,duration,hard,invert;
+            require(bool(in>>frame>>duration>>hard>>invert)&&duration>0&&frame>=0&&frame<=duration&&
+                (hard==0||hard==1)&&(invert==0||invert==1),"fade table parameters");
+            const int progress=int(int64_t(frame)*(hard?256:512)/duration)+(hard?256:0);
+            for(int n=0;n<256;++n){const int level=std::max(512-progress-(n^(invert?255:0)),0);
+                table[n]=uint8_t(255-(level>(hard?0:255)?255:level));}
+        }else for(auto& value:table){uint32_t bits;require(bool(in>>bits),"table copy lookup");
             int64_t signed_value=bits<0x80000000u?bits:int64_t(bits)-0x100000000ll;
             value=uint8_t(std::clamp<int64_t>(signed_value,0,255));}
         const int64_t left=std::max({int64_t(0),-int64_t(sx),-int64_t(dx)});
         const int64_t top=std::max({int64_t(0),-int64_t(sy),-int64_t(dy)});
         const int64_t right=std::min({int64_t(w),int64_t(s.w)-sx,int64_t(d.w)-dx});
         const int64_t bottom=std::min({int64_t(h),int64_t(s.h)-sy,int64_t(d.h)-dy});
+        if(left>=right||top>=bottom)return "OK";
         // Keep live source traversal, as the original row blender does.
+        Page* destination_mask=d.antidata?&get(d.antidata):nullptr;
         for(int64_t y=top;y<bottom;++y)for(int64_t x=left;x<right;++x){
             const size_t from=(size_t(sy+y)*s.w+sx+x)*4,to=(size_t(dy+y)*d.w+dx+x)*4;
             const unsigned anti=table[mask.rgba[from]];
-            if(anti<255)for(int c=0;c<4;++c)
-                d.rgba[to+c]=anti?uint8_t((d.rgba[to+c]*(anti+1)+s.rgba[from+c]*(256-anti))>>8):s.rgba[from+c];
-            if(d.antidata){auto& dm=get(d.antidata);const unsigned previous=dm.rgba[to];
+            if(anti==255)continue;
+            if(anti==0)std::memcpy(d.rgba.data()+to,s.rgba.data()+from,4);
+            else for(int c=0;c<4;++c)
+                d.rgba[to+c]=uint8_t((d.rgba[to+c]*(anti+1)+s.rgba[from+c]*(256-anti))>>8);
+            if(destination_mask){const unsigned previous=destination_mask->rgba[to];
                 const auto value=uint8_t((previous*(anti+1))>>8);
-                dm.rgba[to]=dm.rgba[to+1]=dm.rgba[to+2]=value;}
+                destination_mask->rgba[to]=destination_mask->rgba[to+1]=destination_mask->rgba[to+2]=value;}
         }
         return "OK";
     }
@@ -1145,7 +1474,8 @@ static std::string run(const std::string& request) {
     }
     if(op=="thumbnail"){
         int source,dest;require(bool(in>>source>>dest),"thumbnail arguments");
-        const Page frozen=get(source);auto& output=get(dest);
+        std::optional<Page> snapshot;
+        const Page& frozen=blit_source(source,dest,snapshot);auto& output=get(dest);
         require(frozen.depth==32&&output.depth==32,"thumbnail depth");
         int cw=frozen.w/output.w,ch=frozen.h/output.h;
         const int offsets[4][2]={{cw/5,ch/5},{2*cw/5,3*ch/5},
@@ -1337,7 +1667,42 @@ static std::string run(const std::string& request) {
             std::abs(ys)<=3.4028234663852886e38&&dw>=0&&dh>=0&&dw<=32768&&dh<=32768,"modify bounds");
         std::optional<Page> snapshot;
         const Page& frozen=blit_source(source,dest,snapshot);
-        composite(get(dest),frozen,sx,sy,sw,sh,dx+dw/2.0,dy+dh/2.0,xs,ys,angle,0,true,true,
+        auto& destination=get(dest);
+        // A whole-page, size-doubling raw copy samples each texel four
+        // times at integer coordinates. Duplicate the rows and alpha
+        // values directly, CPU-side, when the affine call has that shape.
+        if(sx==0&&sy==0&&dx==0&&dy==0&&sw==frozen.w&&sh==frozen.h&&
+           int64_t(sw)*2==dw&&int64_t(sh)*2==dh&&dw==destination.w&&dh==destination.h&&
+           xs==2&&ys==2&&angle==0&&frozen.depth==32&&destination.depth==32){
+            ComposeTimer timer;
+            const auto* source_mask=frozen.antidata?get(frozen.antidata).rgba.data():nullptr;
+            auto* target_mask=destination.antidata?get(destination.antidata).rgba.data():nullptr;
+            const size_t target_stride=size_t(dw)*4;
+            for(int y=0;y<sh;++y){
+                const size_t source_offset=size_t(y)*sw*4;
+                auto* target=destination.rgba.data()+size_t(2*y)*target_stride;
+                for(int x=0;x<sw;++x){
+                    const size_t from=source_offset+size_t(x)*4;
+                    const size_t to=size_t(x)*8;
+                    uint8_t pixel[4];
+                    std::memcpy(pixel,frozen.rgba.data()+from,4);
+                    if(source_mask)pixel[3]=uint8_t(255-source_mask[from]);
+                    std::memcpy(target+to,pixel,4);
+                    std::memcpy(target+to+4,pixel,4);
+                    if(target_mask){
+                        const uint8_t anti=uint8_t(255-pixel[3]);
+                        auto* mask=target_mask+size_t(2*y)*target_stride+to;
+                        std::memset(mask,anti,3);
+                        std::memset(mask+4,anti,3);
+                        std::memset(mask+target_stride,anti,3);
+                        std::memset(mask+target_stride+4,anti,3);
+                    }
+                }
+                std::memcpy(target+target_stride,target,target_stride);
+            }
+            return "OK";
+        }
+        composite(destination,frozen,sx,sy,sw,sh,dx+dw/2.0,dy+dh/2.0,xs,ys,angle,0,true,true,
             dx,dy,dw,dh);
         return "OK";
     }
@@ -1365,6 +1730,8 @@ static std::string run(const std::string& request) {
         std::string path;std::getline(in>>std::ws,path);
         require(!path.empty(),"render path");
         const Page& background=get(base);
+        std::vector<int> composed_pages{base};
+        if(background.antidata)composed_pages.push_back(background.antidata);
         Page& result=composition_scratch;
         result.w=background.w;result.h=background.h;
         const bool has_rows=in.peek()!=std::char_traits<char>::eof();
@@ -1382,6 +1749,8 @@ static std::string run(const std::string& request) {
             if(row.empty())continue;
             int page,sx,sy,w,h,anti,centered;double x,y,xs,ys,angle;
             parse_render_row(row,page,sx,sy,w,h,x,y,xs,ys,angle,anti,centered);
+            composed_pages.push_back(page);
+            if(get(page).antidata)composed_pages.push_back(get(page).antidata);
             // Source transforms are float32, not capped at 128x. Inverse
             // sampling already clips work to the destination framebuffer.
             require(std::isfinite(x)&&std::isfinite(y)&&std::isfinite(xs)&&std::isfinite(ys)&&
@@ -1421,6 +1790,7 @@ static std::string run(const std::string& request) {
             const bool changed=present_rgba(result.w,result.h,*output,path,comparable);
             last_target=path;last_width=result.w;last_height=result.h;
             last_composed_request=request;last_composed_revision=graphics_revision;
+            last_composed_pages=std::move(composed_pages);
             return changed?"OK changed":"OK unchanged";
         }
         invalidate_output(path);
@@ -1439,3 +1809,42 @@ extern "C" __declspec(dllexport) char* __cdecl RuriPixels(const char* input) {
     if(!output)return nullptr;std::memcpy(output,result.c_str(),result.size()+1);return output;
 }
 extern "C" __declspec(dllexport) void __cdecl Delete(const char* output){std::free(const_cast<char*>(output));}
+// Analysis ABI exercises exactly the production kernels, with no PNG tunnel.
+extern "C" __declspec(dllexport) int __cdecl PspTextureRgba(int id,int w,int h,uint32_t* output,size_t count){
+    std::lock_guard<std::mutex> lock(guard);
+    try{const auto& page=get(id);require(w>0&&h>0&&w<=page.w&&h<=page.h&&count==size_t(w)*h&&output,"texture ABI bounds");
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x){const size_t at=(size_t(y)*page.w+x)*4;
+            output[size_t(y)*w+x]=page.rgba[at]|uint32_t(page.rgba[at+1])<<8|uint32_t(page.rgba[at+2])<<16|uint32_t(alpha_at(page,at/4))<<24;}
+        return 0;
+    }catch(...){return -1;}
+}
+extern "C" __declspec(dllexport) int __cdecl PspProjectedQuad(int dest,const uint32_t* texture,size_t count,
+    int w,int h,const float* points,uint32_t color,int left,int top,int right,int bottom,int scale,float* uv){
+    std::lock_guard<std::mutex> lock(guard);
+    try{require(w>0&&h>0&&count==size_t(w)*h&&count<=16u*1024*1024&&texture&&points&&uv,"quad ABI bounds");
+        ComposeTimer timer;++graphics_revision;auto& d=get(dest);
+        std::array<float,12> vertices;std::copy_n(points,12,vertices.begin());
+        const auto result=majiro::psp::projected_quad(d.rgba,d.w,d.h,std::vector<uint32_t>(texture,texture+count),w,h,
+            vertices,color,left,top,right,bottom,scale);
+        if(result){uv[0]=(*result)[0];uv[1]=(*result)[1];return 1;}return 0;
+    }catch(...){return -1;}
+}
+extern "C" __declspec(dllexport) void* __cdecl PspDataCreate(const uint8_t* bytes,size_t count){
+    try{if(!bytes||count>128u*1024*1024)return nullptr;return new majiro::psp::RuntimeData({bytes,bytes+count});}
+    catch(...){return nullptr;}
+}
+extern "C" __declspec(dllexport) void __cdecl PspDataFree(void* data){delete static_cast<majiro::psp::RuntimeData*>(data);}
+extern "C" __declspec(dllexport) char* __cdecl PspDataQuery(void* handle,int action,int value){
+    std::string result;
+    try{require(handle,"PSP data handle missing");auto& data=*static_cast<majiro::psp::RuntimeData*>(handle);
+        if(action==0)result="OK "+data.chunk(value);
+        else if(action==1)result="OK "+std::to_string(data.byte(value));
+        else if(action==2)result="OK "+std::to_string(data.u16(value));
+        else if(action==3)result="OK "+data.text(value);
+        else if(action==4)result="OK "+data.byte_hex(value);
+        else if(action>=5&&action<=7)result="OK "+data.lookup(action-5,value);
+        else throw std::runtime_error("PSP data action invalid");
+    }catch(const std::exception& error){result="ERR "+std::string(error.what());}
+    auto* output=static_cast<char*>(std::malloc(result.size()+1));
+    if(output)std::memcpy(output,result.c_str(),result.size()+1);return output;
+}

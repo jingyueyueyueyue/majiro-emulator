@@ -212,7 +212,7 @@ function M.plan(native,manifest,baseline,live_vm,options,decode,value,reset_obje
       assert(script.line_count==record.line_count,'native readmark source line count differs')
       local marked={};for _,line in ipairs(record.marked_line_ids)do marked[line]=true end
       local line=0
-      for _,row in ipairs(script.code)do
+      for row_index=1,#script.code do local row=script.code[row_index]
         if row[2]==0x83a then line=row[3]>=32768 and row[3]-65536 or row[3]end
         if marked[line]then
           progress.lines[script.source_sha256..':'..line]=true

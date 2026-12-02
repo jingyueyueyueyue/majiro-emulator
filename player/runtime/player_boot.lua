@@ -1,7 +1,20 @@
 -- Shared Majiro VM inside the Android SDL owner thread.
 -- Every host callback performs the requested operation or raises an error.
+-- Android's fragmented address space can reject a second nearby 64 KiB JIT
+-- area. That failure flushes every compiled trace and repeats each frame.
+-- Reserve one bounded 8 MiB area before loading runtime modules; committed
+-- machine code still grows on demand, with normal write/execute protection.
+local jit_options_available,jit_options=pcall(require,'jit.opt')
+if jit_options_available then
+  jit_options.start('maxtrace=4096','maxmcode=8192','sizemcode=8192')
+end
+local module_chunks={}
 local function module(path)
-  return assert(loadstring(HOST.asset_text(path),path))()
+  local chunk=module_chunks[path]
+  if not chunk then
+    chunk=assert(loadstring(HOST.asset_text(path),path));module_chunks[path]=chunk
+  end
+  return chunk()
 end
 local function startup_phase(name)
   if HOST.startup_phase then HOST.startup_phase(name)end
@@ -20,6 +33,9 @@ PLAYER_VERIFY_TEXT_RESOURCE=resources.verify
 resources.preflight()
 startup_phase('preflight')
 local configuration=module('runtime/player_configuration.lua').make()
+-- The integer CPU raster remains the default. GPU blending is an explicit
+-- configuration choice until a device's SDL backend passes pixel acceptance.
+if HOST.render_backend then HOST.render_backend(configuration.environment.MAJIRO_RENDER_BACKEND or'cpu')end
 startup_phase('configuration')
 local opcodes=module('scripts/opcodes.lua')
 local names=module('scripts/syscall_names.lua')
@@ -28,11 +44,26 @@ local vm_encoding=patch_config.vm_encoding or'cp932'
 HOST.set_text_identity(identity,vm_encoding)
 local clock=0
 local last_flush=0
+local section_cache_limit=12
 local last_font_quality
 local submitted_frames=0
+local system
+local pending_presents={}
+local function complete_presents()
+  if not HOST.present_receipt then return end
+  local completed=HOST.present_receipt()
+  while pending_presents[1]and pending_presents[1].sequence<=completed do
+    local receipt=table.remove(pending_presents,1)
+    system.presented(receipt.generation)
+  end
+end
+local function record_present(generation)
+  if HOST.present_receipt then
+    pending_presents[#pending_presents+1]={sequence=submitted_frames,generation=generation}
+  else system.presented(generation)end
+end
 local last_present_reply
 local last_invalidation_state
-local system
 local vm
 local online
 local codec=module('runtime/majiro_codec.lua')
@@ -78,7 +109,7 @@ local options={
   audio_controls=configuration.audio_controls,
   license=HOST.license,
   platform=HOST.platform,
-  graphics_controls=configuration.graphics_controls,
+  graphics_controls=configuration.graphics_controls,pixel_checkpoint=true,
   dialog_controls=configuration.dialog_controls,
   config_files=configuration.config_files,config_lines=configuration.config_lines,
   environment=configuration.environment,resource_names=configuration.resource_names,
@@ -86,6 +117,12 @@ local options={
   modules=module,now=function()return clock end,
   asset=HOST.image_asset,media_asset=HOST.media_asset,
   graphics=HOST.graphics,audio=HOST.audio,movie=HOST.movie,dialog=HOST.dialog,
+  psp_movie=HOST.psp_movie,psp_dialog=HOST.dialog,
+  psp_display=HOST.psp_display,
+  psp_vtimer=HOST.psp_vtimer,
+  psp_data=HOST.psp_data,
+  psp_raster=HOST.psp_raster,
+  psp_trig=HOST.psp_trig,
   movie_position=HOST.movie_position,
   picture_key=HOST.picture_key,
   debug_output=HOST.debug_output,load_font=HOST.load_font,
@@ -102,7 +139,7 @@ local options={
   external_save=HOST.external_save,
   registry=persisted.registry,progress=persisted.progress,saved_settings=persisted.settings,
   preference_tokens=not persisted.persistent_globals and persisted.preference_tokens or nil,
-  store=store,set_clock=function(value)clock=value;HOST.set_clock(value)end,
+  store=store,storage=HOST.storage,set_clock=function(value)clock=value;HOST.set_clock(value)end,
   wait_for_present=function()return true end,
 }
 options.cursor=function(visible)
@@ -173,15 +210,38 @@ local function update_online()
 end
 update_online()
 system=module('runtime/majiro_syscalls.lua').new(options)
+local mjo_profile
+local function profile_instruction(owner,kind,row)
+  if online and online.before_instruction(owner,kind,row) then return true end
+  local frame=owner:frame()
+  local script=frame.script
+  local offset=frame.entry_offset
+  if offset==nil then
+    -- Older VM checkpoints do not store the function's entry offset.
+    offset=0
+    for _,fn in ipairs(script.functions)do
+      if fn[2]<=row[1] and fn[2]>offset then offset=fn[2] end
+    end
+    frame.entry_offset=offset
+  end
+  local counts=mjo_profile.functions[script.name]
+  if not counts then counts={};mjo_profile.functions[script.name]=counts end
+  local key=tostring(offset)
+  if counts[key] then counts[key]=counts[key]+1
+  elseif mjo_profile.entries<4096 then
+    counts[key]=1;mjo_profile.entries=mjo_profile.entries+1
+  else mjo_profile.overflow=mjo_profile.overflow+1 end
+  return false
+end
+local function update_instruction_hook()
+  vm.before_instruction=mjo_profile and profile_instruction or online and online.before_instruction or nil
+end
 vm=module('runtime/majiro_vm.lua').new{
   opcodes=opcodes,syscall=system.invoke,loader=function(name)
     return resources.apply(HOST.script(name))
   end,
   numeric_profile=configuration.numeric_profile,
   array_3d_legacy_stride=configuration.array_3d_legacy_stride,
-  before_instruction=function(owner,kind,row)
-    return online and online.before_instruction(owner,kind,row)or false
-  end,
   case_string_relations=configuration.case_string_relations,
   after_init=system.after_init,restart_on_return=true,
   persistent_globals=persisted.persistent_globals,persistent_changed=system.persistent_changed,
@@ -189,30 +249,38 @@ vm=module('runtime/majiro_vm.lua').new{
   wall_deadline=system.wall_deadline,string_ops=system.strings,text_ops=system.text,
   line_changed=system.line_changed,trace_limit=0,stats_enabled=false,
 }
+update_instruction_hook()
+local tick_serial=0
+local sprite_update_serial=-1
+local sprite_update_clock
+local function update_sprites_once()
+  if sprite_update_serial~=tick_serial or sprite_update_clock~=clock then
+    system.sprites.update();sprite_update_serial=tick_serial;sprite_update_clock=clock
+  end
+end
+local function publish_present(frontbuffer)
+  local reply=HOST.graphics(system.screen.present(frontbuffer,'screen',system.sprites.present_rows(frontbuffer)))
+  assert(type(reply)=='string'and reply:sub(1,2)=='OK','native scene composition failed')
+  submitted_frames=submitted_frames+1
+  record_present(system.state.present_requested)
+  return reply
+end
 options.native_present=function()
   if not system.state.frontbuffer then return end
-  local rows={}
-  system.sprites.update()
-  for _,id in ipairs(system.state.sprite_order)do
-    local sprite=system.state.sprites[id]
-    if sprite and sprite.destination==system.state.frontbuffer and sprite.anti<255
-      and(sprite.hidden or 0)==0 then
-      rows[#rows+1]=string.format('%d %d %d %d %d %.8g %.8g %.8g %.8g %.8g %d %d',
-        sprite.page,sprite.sx,sprite.sy,sprite.width,sprite.height,sprite.x,sprite.y,
-        sprite.xscale,sprite.yscale,sprite.rotate,sprite.anti,sprite.extended and 1 or 0)
-    end
-  end
-  local reply=HOST.graphics(system.screen.present(system.state.frontbuffer,'screen',table.concat(rows,'\n')))
-  assert(type(reply)=='string'and reply:sub(1,2)=='OK','native scene composition failed')
-  system.presented(system.state.present_requested)
+  update_sprites_once()
+  publish_present(system.state.frontbuffer)
 end
 vm:begin('start.mjo')
 startup_phase('ready')
 function PLAYER_SIZE()return configuration.width,configuration.height end
 function PLAYER_TICK(now,event)
+  tick_serial=tick_serial+1
+  complete_presents()
   clock=now
   update_online()
+  update_instruction_hook()
   system.poll(vm,event)
+  sprite_update_serial=tick_serial;sprite_update_clock=clock
   local requested=system.state.settings.font_quality
   if requested~=nil then
     local quality=requested==2 and(system.providers['$is_fast_mode'](vm,{})~=0 and 0 or 1)or requested
@@ -228,27 +296,16 @@ function PLAYER_TICK(now,event)
   local invalidation_changed=state.invalidate~=last_invalidation_state
   if state.frontbuffer and(state.dirty or invalidation_changed or
       (state.present_requested or 0)>(state.present_completed or 0)or bootstrap_frame)then
-    system.sprites.update()
-    local rows={}
-    for _,id in ipairs(state.sprite_order)do
-      local sprite=state.sprites[id]
-      if sprite and sprite.destination==state.frontbuffer and sprite.anti<255
-          and (sprite.hidden or 0)==0 then
-        rows[#rows+1]=string.format('%d %d %d %d %d %.8g %.8g %.8g %.8g %.8g %d %d',
-          sprite.page,sprite.sx,sprite.sy,sprite.width,sprite.height,sprite.x,sprite.y,
-          sprite.xscale,sprite.yscale,sprite.rotate,sprite.anti,sprite.extended and 1 or 0)
-      end
-    end
-    last_present_reply=HOST.graphics(system.screen.present(state.frontbuffer,'screen',table.concat(rows,'\n')))
-    assert(type(last_present_reply)=='string'and last_present_reply:sub(1,2)=='OK',
-      'frame composition failed: '..tostring(last_present_reply))
-    submitted_frames=submitted_frames+1
-    system.presented(state.present_requested)
+    update_sprites_once()
+    last_present_reply=publish_present(state.frontbuffer)
     state.dirty=false
   end
   last_invalidation_state=state.invalidate
   if state.persist_dirty and now-last_flush>=2000 then
     system.saves.flush(vm);last_flush=now
+  end
+  if vm.status=='waiting'and vm.section_script_count>section_cache_limit then
+    vm:trim_scripts(section_cache_limit,os.clock()+0.002)
   end
   return vm.status,vm.steps,state.reading_generation or 0,
     vm:frame()and vm:frame().script.name or '',
@@ -280,10 +337,147 @@ end
 function PLAYER_DEBUG()
   return codec.encode{status=vm.status,steps=vm.steps,problem=vm.problem,
     last_syscall=vm.last_syscall,trace=vm:trace_view(),opcode_counts=vm.opcode_counts,
-    syscall_counts=vm.syscall_counts,reading_generation=system.state.reading_generation}
+    syscall_counts=vm.syscall_counts,mjo_calls=vm.call_count,syscalls=vm.syscall_count,
+    reading_generation=system.state.reading_generation}
+end
+local runtime_jit_mode=jit_options_available and'area8192'or'default'
+local runtime_trace
+local runtime_trace_callback
+local function runtime_compiler_status()
+  -- Read diagnostics only on an explicit status request. In particular, do not
+  -- attach JIT tracing hooks to the instruction loop or change compiler/GC state.
+  local runtime={numeric_profile=vm.numeric_profile,compact_scripts=0,
+    execution_cache_scripts=0,materialized_scripts=0,cached_rows=0}
+  runtime.ffi_available=pcall(require,'ffi')
+  runtime.bit_available=pcall(require,'bit')
+  local jit_ok,jit_api=pcall(require,'jit')
+  if jit_ok then
+    runtime.jit_version=jit_api.version
+    local flags={jit_api.status()}
+    runtime.jit_enabled=table.remove(flags,1)
+    runtime.jit_flags=flags
+    local util_ok,util=pcall(require,'jit.util')
+    if util_ok then
+      runtime.jit_traces=0;runtime.jit_ir=0;runtime.jit_machine_bytes=0
+      for id=1,8192 do
+        local info=util.traceinfo(id)
+        if info then
+          runtime.jit_traces=runtime.jit_traces+1
+          runtime.jit_ir=runtime.jit_ir+(info.nins or 0)
+          local code=util.tracemc(id)
+          runtime.jit_machine_bytes=runtime.jit_machine_bytes+(code and #code or 0)
+        end
+      end
+    end
+  end
+  runtime.compiler_cache=runtime_jit_mode
+  return runtime
+end
+-- These operations are reachable only through the Android debug bridge. Trace
+-- instrumentation is detached by stop and is absent from ordinary gameplay.
+function PLAYER_RUNTIME_TRACE(mode)
+  assert(mode=='start'or mode=='stop','invalid trace diagnostic mode')
+  local jit_api=require('jit')
+  if runtime_trace_callback then jit_api.attach(runtime_trace_callback);runtime_trace_callback=nil end
+  if mode=='start'then
+    runtime_trace={start=0,stop=0,abort=0,flush=0,abort_sources={},abort_source_count=0,
+      overflow=0,started_ms=clock}
+    local util=require('jit.util')
+    local reasons={'error or hook','trace too short','trace too long','trace too deep',
+      'too many snapshots','blacklisted','retry recording','NYI bytecode',
+      'leaving loop in root trace','inner loop in root trace','loop unroll limit',
+      'bad argument type','JIT disabled for function','call unroll limit',
+      'down recursion','NYI fast function','NYI return to lower frame','nil or NaN key',
+      'missing metamethod','looping lookup','mixed sparse/dense table','symbol not cached',
+      'unsupported C conversion','unsupported C call','guard always fails','too many PHIs',
+      'persistent type instability','mcode allocation failed','machine code too long',
+      'mcode limit','too many spill slots','register allocation','unsupported IR',
+      'PHI shuffling','register coalescing'}
+    runtime_trace_callback=function(event,trace,func,pc,reason,detail)
+      if type(runtime_trace[event])=='number'then runtime_trace[event]=runtime_trace[event]+1 end
+      if event~='abort'then return end
+      local info=type(func)=='function'and util.funcinfo(func,pc)or{}
+      local message=type(reason)=='number'and reasons[reason+1]or tostring(reason)
+      local source=info.source or'?'
+      local line=info.currentline or info.linedefined or 0
+      local key=source..':'..line..' '..tostring(message)
+      local record=runtime_trace.abort_sources[key]
+      if record then record.count=record.count+1
+      elseif runtime_trace.abort_source_count<128 then
+        runtime_trace.abort_source_count=runtime_trace.abort_source_count+1
+        runtime_trace.abort_sources[key]={count=1,source=source,line=line,reason=message,
+          reason_id=type(reason)=='number'and reason or -1,detail=tostring(detail):sub(1,120)}
+      else runtime_trace.overflow=runtime_trace.overflow+1 end
+    end
+    jit_api.attach(runtime_trace_callback,'trace')
+  end
+  local report=runtime_trace or{start=0,stop=0,abort=0,flush=0}
+  report.active=runtime_trace_callback~=nil;report.elapsed_ms=clock-(report.started_ms or clock)
+  report.runtime=runtime_compiler_status()
+  return report
+end
+function PLAYER_RUNTIME_JIT(mode)
+  assert(mode=='default'or mode=='4096'or mode=='8192'or mode=='area8192'or mode=='off',
+    'invalid JIT diagnostic mode')
+  assert(not runtime_trace_callback,'stop trace diagnostic before changing JIT policy')
+  local jit_api=require('jit')
+  local limits={default={1000,2048,64},['4096']={4096,8192,64},
+    ['8192']={8192,16384,64},area8192={4096,8192,8192}}
+  if mode=='off'then jit_api.off()
+  else
+    local limit=limits[mode]
+    require('jit.opt').start('maxtrace='..limit[1],'maxmcode='..limit[2],
+      'sizemcode='..limit[3]);jit_api.on()
+  end
+  jit_api.flush();runtime_jit_mode=mode
+  return runtime_compiler_status()
+end
+local runtime_profile
+function PLAYER_RUNTIME_PROFILE(mode)
+  assert(mode=='start'or mode=='stop','invalid runtime profile mode')
+  local profile=require('jit.profile')
+  profile.stop()
+  if mode=='start'then
+    runtime_profile={samples=0,stacks={},stack_count=0,overflow=0,started_ms=clock}
+    profile.start('li5',function(thread,samples,vmstate)
+      runtime_profile.samples=runtime_profile.samples+samples
+      local key=vmstate..' '..profile.dumpstack(thread,'pl;',32)
+      if runtime_profile.stacks[key]then runtime_profile.stacks[key]=runtime_profile.stacks[key]+samples
+      elseif runtime_profile.stack_count<256 then
+        runtime_profile.stack_count=runtime_profile.stack_count+1
+        runtime_profile.stacks[key]=samples
+      else runtime_profile.overflow=runtime_profile.overflow+samples end
+    end)
+  end
+  local report=runtime_profile or{samples=0,stacks={}}
+  report.active=mode=='start';report.elapsed_ms=clock-(report.started_ms or clock)
+  return report
+end
+function PLAYER_MJO_PROFILE(mode)
+  assert(mode=='start'or mode=='stop','invalid MJO profile mode')
+  if mode=='start'then
+    mjo_profile={functions={},entries=0,overflow=0,started_steps=vm.steps,started_ms=clock}
+  end
+  local report=mjo_profile
+  if mode=='stop'then mjo_profile=nil end
+  update_instruction_hook()
+  if mode=='start' or not report then return {active=mjo_profile~=nil} end
+  report.active=false
+  report.steps=vm.steps-report.started_steps
+  report.elapsed_ms=clock-report.started_ms
+  return report
 end
 function PLAYER_STATUS()
   local state=system.state
+  local runtime=runtime_compiler_status()
+  for _,script in pairs(vm.scripts)do
+    if type(script.code)=='userdata'then runtime.compact_scripts=runtime.compact_scripts+1
+    else runtime.materialized_scripts=runtime.materialized_scripts+1 end
+    if script.execution_code then
+      runtime.execution_cache_scripts=runtime.execution_cache_scripts+1
+      for _ in pairs(script.execution_code)do runtime.cached_rows=runtime.cached_rows+1 end
+    end
+  end
   local frames={}
   for i,frame in ipairs(vm.frames)do
     local row=frame.script.code[frame.index]
@@ -297,16 +491,26 @@ function PLAYER_STATUS()
   local scripts={}
   for name in pairs(vm.scripts)do scripts[#scripts+1]=name end
   table.sort(scripts)
-  return{status=vm.status,steps=vm.steps,reading_wait=state.reading_wait or false,
+  local audio={}
+  for id,spec in pairs(state.media.channels)do
+    audio[id]={name=spec.name,resource=spec.resource,volume=spec.volume,
+      channel_volume=spec.channel_volume,loop=spec.loop,paused=spec.pause_requested}
+  end
+  return{status=vm.status,steps=vm.steps,reading_wait=state.reading_wait or false,runtime=runtime,save_identity=identity,
+    audio=audio,audio_settings={music=state.settings.musicvolume,voice=state.settings.voicevolume,sound=state.settings.soundvolume},
     ui_waiting=state.ui_waiting or false,reading_generation=state.reading_generation or 0,
     areas=areas,frames=frames,loaded_scripts=scripts,
     active_ui_script=state.active_ui_script,chapter_menu=state.chapter_menu_active or false,
     fast_mode=state.settings.fast_mode or false,auto_mode=state.settings.auto_mode or false,
-    opcode_counts=vm.opcode_counts,syscall_counts=vm.syscall_counts,
+    opcode_counts=vm.opcode_counts,syscall_counts=vm.syscall_counts,mjo_calls=vm.call_count,syscalls=vm.syscall_count,
     read_positions=state.progress.read,problem=vm.problem,
     translation=online and online.stats or nil,
     last_syscall=vm.last_syscall and{hash=vm.last_syscall.hash,opcode=vm.last_syscall.opcode}or nil,
     memory_kib=collectgarbage('count'),save_stats=system.saves.stats(),
     frontbuffer=state.frontbuffer,invalidate_depth=state.invalidate_depth,
     invalidation_enabled=state.invalidate,submitted_frames=submitted_frames,last_present_reply=last_present_reply}
+end
+function PLAYER_VARIABLE(hash)
+  local value=vm.globals[1][hash]
+  return type(value)=='number'and value or nil
 end

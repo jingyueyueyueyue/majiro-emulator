@@ -5,7 +5,6 @@
 #include <array>
 #include <cstring>
 #include <limits>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -124,7 +123,9 @@ Archive read_archive(const ReadAt& read, uint64_t total) {
     return archive;
 }
 
-ScriptSummary read_script(std::vector<uint8_t> data) {
+ScriptSummary read_script(const std::vector<uint8_t>& data,
+                          std::vector<uint32_t>* instruction_offsets,
+                          std::vector<uint8_t>* decoded_code) {
     require(data.size() >= 32, "truncated MJO header");
     bool encrypted = std::memcmp(data.data(), "MajiroObjX1.000", 16) == 0;
     require(encrypted || std::memcmp(data.data(), "MajiroObjV1.000", 16) == 0
@@ -134,20 +135,19 @@ ScriptSummary read_script(std::vector<uint8_t> data) {
     require(code_at <= data.size(), "truncated MJO function table");
     uint32_t size = u32(data.data() + code_at - 4);
     require(code_at + size == data.size(), "invalid MJO bytecode size");
-    std::vector<uint32_t> functions;
-    functions.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) functions.push_back(u32(data.data() + 32 + i * 8));
     std::vector<uint8_t> code(data.begin() + static_cast<size_t>(code_at), data.end());
     if (encrypted) {
         static const auto key = xor_key();
         for (size_t i = 0; i < code.size(); ++i) code[i] ^= key[i & 1023];
     }
     Cursor in(code);
-    std::set<uint32_t> boundaries;
+    std::vector<uint32_t> boundaries;
+    boundaries.reserve(code.size()/6);
+    std::vector<bool> valid_target(code.size());
     std::vector<int64_t> targets;
-    uint32_t instructions = 0;
     while (in.pos < code.size()) {
-        boundaries.insert(static_cast<uint32_t>(in.pos));
+        boundaries.push_back(static_cast<uint32_t>(in.pos));
+        valid_target[in.pos]=true;
         uint16_t opcode = in.word();
         auto definition = opcode_definition(opcode);
         require(definition != kOpcodes.end(), "unknown MJO opcode");
@@ -179,13 +179,19 @@ ScriptSummary read_script(std::vector<uint8_t> data) {
             default: throw std::runtime_error("unsupported opcode field definition");
             }
         }
-        ++instructions;
     }
-    if (main != 0xFFFFFFFFu) require(boundaries.count(main) != 0, "MJO main outside instruction boundary");
-    for (auto offset : functions) require(boundaries.count(offset) != 0, "invalid MJO function entry");
+    const auto contains = [&](uint32_t offset) {
+        return offset < valid_target.size() && valid_target[offset];
+    };
+    if (main != 0xFFFFFFFFu) require(contains(main), "MJO main outside instruction boundary");
+    for (uint32_t i = 0; i < count; ++i)
+        require(contains(u32(data.data() + 32 + size_t(i) * 8)), "invalid MJO function entry");
     for (auto target : targets)
         require(target >= 0 && target <= std::numeric_limits<uint32_t>::max()
-                && boundaries.count(static_cast<uint32_t>(target)) != 0, "invalid MJO branch target");
+                && contains(static_cast<uint32_t>(target)), "invalid MJO branch target");
+    const auto instructions = static_cast<uint32_t>(boundaries.size());
+    if (instruction_offsets) *instruction_offsets = std::move(boundaries);
+    if (decoded_code) *decoded_code = std::move(code);
     return {main, count, instructions, main != 0xFFFFFFFFu};
 }
 

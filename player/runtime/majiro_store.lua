@@ -87,6 +87,24 @@ function M.new(codec,host,identity,compatible_identities,policy)
     return index
   end
   function store:index_name()return index_name end
+  function store:external_index_deleted()
+    self.loaded_index={schema=1,identity=identity,slots={}}
+    self.index_object=nil
+    return codec.clone(self.loaded_index)
+  end
+  function store:plan_commit(index)
+    assert(index.identity==identity,'save plan source identity mismatch')
+    local encoded=codec.encode(index)
+    local parts,lengths={},{}
+    for at=1,#encoded,56000 do
+      local chunk=encoded:sub(at,at+55999)
+      parts[#parts+1]=digest(chunk);lengths[#lengths+1]=#chunk
+    end
+    -- Conservative new allocation: do not credit existing deduplicated chunks.
+    -- Each part and the atomic index replacement gets its real encoded size.
+    lengths[#lengths+1]=#codec.encode({bytes=#encoded,parts=parts})
+    return lengths
+  end
   function store:commit(index)
     assert(index.identity==identity,'save source identity mismatch')
     local object=self:put(codec.encode(index))

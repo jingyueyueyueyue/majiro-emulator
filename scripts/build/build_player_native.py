@@ -16,7 +16,7 @@ def build():
     receipt = ROOT / "reports/player_native_build.json"
     inputs={path.relative_to(ROOT).as_posix():sha256(path)for path in
             (source,ROOT/"player/core/screen_view.hpp",ROOT/"player/core/page_checkpoint.hpp",
-             ROOT/"player/core/pixel_blend.hpp",ROOT/"player/core/text_shadow.hpp")}
+             ROOT/"player/core/pixel_blend.hpp",ROOT/"player/core/text_shadow.hpp",ROOT/"player/core/psp_projected_quad.hpp",ROOT/"player/core/psp_runtime_data.hpp")}
     identity=hashlib.sha256(json.dumps(inputs,sort_keys=True).encode("utf-8")).hexdigest()[:16]
     output=ROOT/"resources/player/native"/("majiro_pixels_"+identity+".dll")
     manifest=ROOT/"player/runtime/player_native_library.lua"
@@ -44,7 +44,7 @@ def build():
     evidence = archive_dir("player_native_build")
     executable = evidence / "majiro_pixels.dll"
     compiler = Path(environment["VCTOOLSINSTALLDIR"]) / "bin/Hostx64/x64/cl.exe"
-    args = [str(compiler), "/nologo", "/LD", "/O2", "/EHsc", "/std:c++17", "/MT", "/utf-8",
+    args = [str(compiler), "/nologo", "/LD", "/O2", "/EHsc", "/std:c++17", "/MT", "/utf-8", "/fp:strict",
             str(source), "/Fo" + str(evidence / "majiro_pixels.obj"), "/Fe" + str(executable),
             "/link", "windowscodecs.lib", "ole32.lib", "uuid.lib","gdi32.lib","user32.lib","bcrypt.lib","comdlg32.lib",
             "/IMPLIB:" + str(evidence / "majiro_pixels.lib")]

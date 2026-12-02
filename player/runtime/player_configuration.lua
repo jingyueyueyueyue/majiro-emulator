@@ -91,6 +91,14 @@ function M.make()
   data.image_metadata=M.image_metadata(data.resource_names)
   data.width=assert(tonumber(data.environment.CLIENT_WIDTH),'game CLIENT_WIDTH missing')
   data.height=assert(tonumber(data.environment.CLIENT_HEIGHT),'game CLIENT_HEIGHT missing')
+  -- Generated standard MJO can state the numeric ABI it was compiled for.
+  -- This explicit game environment declaration is independent of the ARC
+  -- container generation; ordinary games keep the recognized engine profile.
+  local numeric=data.environment.MAJIRO_NUMERIC_PROFILE
+  if numeric then
+    assert(numeric=='sse32'or numeric=='x87','invalid MAJIRO_NUMERIC_PROFILE')
+    data.numeric_profile=numeric
+  end
   return data
 end
 return M

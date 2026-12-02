@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <optional>
+#include "gpu_display.hpp"
 
 namespace majiro::android_host {
 
@@ -115,8 +117,17 @@ class Presentation {
     bool has_frame_ = false, show_scene_ = false, show_movie_ = false;
     bool scene_available_ = false, video_available_ = false;
     SDL_FRect movie_rect_{};
+    std::optional<majiro::render::DisplayList> list_;
 public:
+    ResidentDisplay resident;
+    void software(){list_.reset();}
+    bool submit_list(SDL_Renderer* renderer,const majiro::render::DisplayList& list){
+        ++attempts;
+        if(!resident.draw(renderer,list,last_error)){++failures;return false;}
+        list_=list;has_frame_=true;++presented;return true;
+    }
     TextureCache screen, movie;
+    void (*cpu_present_timing)(uint64_t elapsed_us) = nullptr;
     uint64_t attempts = 0, presented = 0, failures = 0;
     uint64_t device_resets = 0, target_resets = 0, foregrounds = 0;
     std::string last_error, last_event;
@@ -130,13 +141,17 @@ public:
         } else if (type == SDL_EVENT_DID_ENTER_FOREGROUND) {
             ++foregrounds; last_event = "foreground";
         } else return false;
-        screen.invalidate(); movie.invalidate();
+        screen.invalidate(); movie.invalidate();resident.invalidate();has_frame_=false;
         return true;
     }
-    void reupload() { screen.changed(); movie.changed(); }
+    void reupload() { screen.changed(); movie.changed();has_frame_=false; }
     void redraw() { has_frame_ = false; }
     bool draw(SDL_Renderer* renderer, FrameView scene, FrameView video, bool show_scene,
               bool show_movie, const SDL_FRect& movie_rect) {
+        if(list_&&show_scene&&!show_movie){
+            if(has_frame_)return true;
+            return submit_list(renderer,*list_);
+        }
         ++attempts;
         const auto screen_uploads=screen.uploads,movie_uploads=movie.uploads;
         std::string error;
@@ -162,6 +177,7 @@ public:
                 &&movie_rect_.w==movie_rect.w&&movie_rect_.h==movie_rect.h));
         if(same_layout&&screen_uploads==screen.uploads&&movie_uploads==movie.uploads)
             return true;
+        if(show_scene&&scene.available()&&!check(SDL_SetTextureBlendMode(screen.get(),SDL_BLENDMODE_NONE),"screen blend"))return failed();
         if (!check(SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255), "SDL_SetRenderDrawColor")
             || !check(SDL_RenderClear(renderer), "SDL_RenderClear")) return failed();
         if (show_scene && scene.available()
@@ -171,14 +187,19 @@ public:
             && !check(SDL_RenderTexture(renderer, movie.get(), nullptr, &movie_rect), "SDL_RenderTexture(movie)"))
             return failed();
         // Do not publish a cleared/partial frame after any preceding failure.
-        if (!check(SDL_RenderPresent(renderer), "SDL_RenderPresent")) return failed();
+        const auto started_ns = cpu_present_timing ? SDL_GetTicksNS() : 0;
+        const bool presented_ok = SDL_RenderPresent(renderer);
+        if (cpu_present_timing) cpu_present_timing((SDL_GetTicksNS() - started_ns) / 1000);
+        if (!check(presented_ok, "SDL_RenderPresent")) return failed();
         has_frame_=true;show_scene_=show_scene;show_movie_=show_movie;
         scene_available_=scene.available();video_available_=video.available();movie_rect_=movie_rect;
         ++presented;
         return true;
     }
     void clear() {
+        list_.reset();resident.invalidate();
         screen.clear(); movie.clear();
+        cpu_present_timing = nullptr;
         has_frame_=false;
         attempts = presented = failures = device_resets = target_resets = foregrounds = 0;
         last_error.clear(); last_event.clear();
