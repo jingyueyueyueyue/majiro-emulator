@@ -9,13 +9,14 @@ bool gpu_enabled=false;
 uint64_t gpu_identity=0,gpu_revision=0;
 size_t gpu_source_bytes=0;
 std::map<int,DeferredPage> gpu_pages;
-using TextureKey=std::tuple<int,uint32_t,int>;
+using TextureKey=std::tuple<int,int,int>;
 std::map<TextureKey,majiro::render::Texture> gpu_sources;
 
 void gpu_invalidate(int page){
-    for(auto it=gpu_sources.begin();it!=gpu_sources.end();){
-        if(std::get<0>(it->first)==page){gpu_source_bytes-=it->second.rgba->size();it=gpu_sources.erase(it);}
-        else ++it;
+    auto it=gpu_sources.lower_bound({page,-1,0});
+    while(it!=gpu_sources.end()&&std::get<0>(it->first)==page){
+        gpu_source_bytes-=it->second.rgba->size();
+        it=gpu_sources.erase(it);
     }
 }
 void gpu_invalidate_write(int page){
@@ -25,8 +26,13 @@ void gpu_invalidate_write(int page){
 }
 void gpu_prune_sources(){
     for(auto it=gpu_sources.begin();it!=gpu_sources.end();){
-        if(!pages.count(std::get<0>(it->first))){gpu_source_bytes-=it->second.rgba->size();it=gpu_sources.erase(it);}
-        else ++it;
+        const int page=std::get<0>(it->first);
+        if(pages.count(page)){
+            it=gpu_sources.upper_bound({page,8191,4});
+        }else{
+            gpu_source_bytes-=it->second.rgba->size();
+            it=gpu_sources.erase(it);
+        }
     }
 }
 static void gpu_software_write(const std::string& operation,const std::string& request,
@@ -82,13 +88,29 @@ void gpu_prepare_write(int source){
     for(const auto& entry:gpu_pages)if(entry.second.sources.count(source))dependents.push_back(entry.first);
     for(int destination:dependents)gpu_materialize(destination);
 }
-majiro::render::Texture gpu_texture(int page,uint32_t=0xffffffffu,int=0){
+majiro::render::Texture gpu_texture(int page,int slot=-1,int scale=0){
     gpu_materialize(page);
-    const TextureKey key{page,0,0};
+    const TextureKey key{page,slot,scale};
     if(auto found=gpu_sources.find(key);found!=gpu_sources.end())return found->second;
     const auto& source=get(page);
-    auto bytes=std::make_shared<std::vector<uint8_t>>(source.rgba);
-    majiro::render::Texture texture{++gpu_identity,source.w,source.h,bytes};
+    auto bytes=std::make_shared<std::vector<uint8_t>>();
+    int width=source.w,height=source.h;
+    if(slot>=0){
+        // Glyph draws only read a single cell from each atlas. Keep immutable
+        // snapshots of those cells across frames, including the alpha atlas.
+        const int size=16*scale,sx=(slot%64)*size,sy=(slot/64)*size;
+        require(sx+size<=source.w&&sy+size<=source.h,"glyph atlas bounds");
+        width=height=size;
+        const size_t row_bytes=size_t(size)*4;
+        bytes->resize(row_bytes*size);
+        for(int y=0;y<size;++y){
+            const auto source_offset=(size_t(sy+y)*source.w+sx)*4;
+            std::memcpy(bytes->data()+size_t(y)*row_bytes,source.rgba.data()+source_offset,row_bytes);
+        }
+    }else{
+        *bytes=source.rgba;
+    }
+    majiro::render::Texture texture{++gpu_identity,width,height,bytes};
     constexpr size_t limit=96u*1024*1024;
     while(!gpu_sources.empty()&&gpu_source_bytes+bytes->size()>limit){
         gpu_source_bytes-=gpu_sources.begin()->second.rgba->size();gpu_sources.erase(gpu_sources.begin());
@@ -96,10 +118,10 @@ majiro::render::Texture gpu_texture(int page,uint32_t=0xffffffffu,int=0){
     if(bytes->size()<=limit){gpu_source_bytes+=bytes->size();gpu_sources.emplace(key,texture);}
     return texture;
 }
-majiro::render::Draw gpu_source(int page){
-    majiro::render::Draw draw;draw.texture=gpu_texture(page);
+majiro::render::Draw gpu_source(int page,int slot=-1,int scale=0){
+    majiro::render::Draw draw;draw.texture=gpu_texture(page,slot,scale);
     const auto& source=get(page);draw.source_alpha=source.alpha;draw.mode=source.drawmode;
-    if(source.antidata)draw.mask=gpu_texture(source.antidata);
+    if(source.antidata)draw.mask=gpu_texture(source.antidata,slot,scale);
     return draw;
 }
 void gpu_dependencies(DeferredPage& pending,int source){
@@ -253,16 +275,21 @@ std::optional<std::string> gpu_command(const std::string& request){
     if(operation=="glyph9"){
         int dest,white,black,slot,x,y,alpha,scale;uint32_t color;
         if(input>>dest>>white>>black>>slot>>x>>y>>color>>alpha>>scale&&dest!=white&&dest!=black&&
-           slot>=0&&slot<8192&&scale>=1&&scale<=4&&alpha>=0&&alpha<=255&&!get(dest).antidata){
+           slot>=0&&slot<8192&&scale>=1&&scale<=4&&alpha>=0&&alpha<=255&&
+           get(dest).depth==32&&!get(dest).antidata&&get(white).depth==32&&get(black).depth==32&&
+           x>=std::numeric_limits<int>::min()+scale&&x<=std::numeric_limits<int>::max()-scale&&
+           y>=std::numeric_limits<int>::min()+scale&&y<=std::numeric_limits<int>::max()-scale){
             const int size=16*scale,sx=slot%64*size,sy=slot/64*size;
             if(sx+size<=get(white).w&&sy+size<=get(white).h&&sx+size<=get(black).w&&sy+size<=get(black).h&&
                get(white).antidata!=dest&&get(black).antidata!=dest){
-                gpu_prepare_write(dest);auto white_draw=gpu_source(white),black_draw=gpu_source(black);
+                gpu_prepare_write(dest);
+                auto white_draw=gpu_source(white,slot,scale),black_draw=gpu_source(black,slot,scale);
                 white_draw.kind=majiro::render::Draw::glyph_foreground;black_draw.kind=majiro::render::Draw::glyph_outline;
                 white_draw.color=(color&0xffffff)|(uint32_t(alpha)<<24);black_draw.color=uint32_t(alpha)<<24;
                 constexpr int offsets[9][2]={{-1,-1},{0,-1},{1,-1},{-1,0},{1,0},{-1,1},{0,1},{1,1},{0,0}};
                 auto& pending=gpu_pending(dest);
-                for(int n=0;n<9;++n)gpu_rectangle(pending,n==8?white_draw:black_draw,sx,sy,size,size,x+offsets[n][0]*scale,y+offsets[n][1]*scale);
+                for(int n=0;n<9;++n)
+                    gpu_rectangle(pending,n==8?white_draw:black_draw,0,0,size,size,x+offsets[n][0]*scale,y+offsets[n][1]*scale);
                 gpu_dependencies(pending,white);gpu_dependencies(pending,black);
                 pending.replay.push_back(request);pending.list.revision=++gpu_revision;gpu_invalidate(dest);
                 if(pending.list.draws.size()>2048)gpu_materialize(dest);return "OK";
@@ -279,7 +306,24 @@ std::optional<std::string> gpu_command(const std::string& request){
             }
             const auto& s=get(source);const auto& d=get(dest);input>>std::ws;
             if(profile&&source!=dest&&s.depth==32&&d.depth==32&&!d.antidata&&s.antidata!=dest&&anti>=0&&anti<=255&&input.eof()){
-                gpu_prepare_write(dest);auto draw=gpu_source(source);draw.kind=operation=="copy"?majiro::render::Draw::copy:majiro::render::Draw::extcopy;draw.anti=anti;
+                const bool copies_all_channels=operation=="copy"||(anti==0&&!s.alpha&&!s.antidata);
+                gpu_prepare_write(dest);
+                auto draw=gpu_source(source);
+                draw.kind=copies_all_channels?majiro::render::Draw::copy:majiro::render::Draw::extcopy;
+                draw.anti=anti;
+                const int64_t offset_x=int64_t(sx)-x,offset_y=int64_t(sy)-y;
+                if(copies_all_channels&&x<=0&&y<=0&&offset_x>=0&&offset_y>=0&&
+                   int64_t(x)+w>=d.w&&int64_t(y)+h>=d.h&&offset_x+d.w<=s.w&&offset_y+d.h<=s.h){
+                    // A complete overwrite does not read the previous destination.
+                    DeferredPage replacement;
+                    replacement.list={d.w,d.h,0,++gpu_revision,{}};
+                    gpu_rectangle(replacement,std::move(draw),sx,sy,w,h,x,y);
+                    gpu_dependencies(replacement,source);
+                    replacement.replay.push_back(request);
+                    gpu_pages.insert_or_assign(dest,std::move(replacement));
+                    gpu_invalidate(dest);
+                    return "OK";
+                }
                 auto& pending=gpu_pending(dest);gpu_rectangle(pending,std::move(draw),sx,sy,w,h,x,y);
                 gpu_dependencies(pending,source);pending.replay.push_back(request);
                 pending.list.revision=++gpu_revision;gpu_invalidate(dest);

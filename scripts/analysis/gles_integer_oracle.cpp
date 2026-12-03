@@ -72,6 +72,46 @@ int main(){try{
     for(int n=0;n<64;++n){auto requests=setup;if(n%2)requests.push_back("antidata 2 6");requests.push_back("fill 1 0 0 37 29 255");
         requests.push_back("glyph9 1 2 3 0 "+std::to_string(n%41-3)+" "+std::to_string(n%31-3)+" "+std::to_string(random())+" "+std::to_string(n*4)+" 1");
         requests.push_back("present 1 screen");compare(requests);++exact_frames;}
+    majiro::Image atlas;atlas.width=70;atlas.height=69;
+    atlas.rgba.resize(atlas.width*atlas.height*4);atlas.indices.resize(atlas.width*atlas.height);
+    for(auto& value:atlas.rgba)value=uint8_t(random());
+    for(auto& value:atlas.indices)value=uint8_t(random());
+    images["atlas"]=std::move(atlas);
+    const std::string glyph_2x="glyph9 1 7 8 65 -4 -3 16448192 223 2";
+    const std::string second_glyph_2x="glyph9 1 7 8 64 13 10 16777215 240 2";
+    const std::string glyph_1x="glyph9 1 7 8 65 22 15 14079702 191 1";
+    auto atlas_requests=setup;
+    for(const auto* request:{"load 7 1 atlas","load 8 1 atlas","load8 9 1 atlas","antidata 7 9","antidata 8 9",
+                             "fill 1 0 0 37 29 255"})atlas_requests.emplace_back(request);
+    for(const auto& request:{glyph_2x,second_glyph_2x,glyph_1x,std::string("present 1 screen")})atlas_requests.push_back(request);
+    compare(atlas_requests);++exact_frames;
+    size_t glyph_draws=0;
+    for(const auto& draw:gpu_list.draws){
+        if(draw.kind!=Draw::glyph_foreground&&draw.kind!=Draw::glyph_outline)continue;
+        const int size=glyph_draws<18?32:16;
+        for(const auto& texture:{draw.texture,draw.mask}){
+            check(texture.width==size&&texture.height==size&&texture.rgba&&texture.rgba->size()==size_t(size*size*4),
+                  "glyph snapshot must contain exactly one cell");
+        }
+        ++glyph_draws;
+    }
+    check(glyph_draws==27,"clipped glyphs must retain all nine passes");
+    for(const auto& request:{std::string("fill 9 32 32 32 32 0"),std::string("fill 1 0 0 37 29 255"),glyph_2x,
+                             std::string("present 1 screen")})atlas_requests.push_back(request);
+    compare(atlas_requests);++exact_frames;
+    for(const auto* replacement:{"copy 10 1 1 37 29 11 -1 -1","extcopy 10 1 1 37 29 11 -1 -1 0"}){
+        auto requests=setup;
+        requests.emplace_back("load 10 0 1");
+        requests.emplace_back("create 11 35 27 0");
+        requests.emplace_back("fill 11 0 0 35 27 305419896");
+        requests.emplace_back("copy 3 0 0 10 10 11 0 0");
+        requests.emplace_back(replacement);
+        requests.emplace_back("present 11 screen");
+        compare(requests);++exact_frames;
+        check(gpu_list.draws.size()==1,"full overwrite kept obsolete destination draws");
+        requests.insert(requests.end()-1,"get 11 0 0");
+        compare(requests);++exact_frames;
+    }
     for(int n=0;n<20;++n){auto requests=setup;requests.push_back("presentview 1 2 0 0 screen\n"+row(2,0,0,37,29,3,1,0.7,0.9,0,n,0));
         requests.push_back("fill 1 0 0 37 29 33");requests.push_back("presentview 1 2 "+std::to_string(n-10)+" "+std::to_string(n-11)+" screen");
         compare(requests,false);++fallback_frames;}

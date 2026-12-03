@@ -2460,8 +2460,9 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
                 // recovery requests only between ticks, after worker join.
                 gpu_backend=false;majiro::pixels::display_lists(false);force_cpu_backend=false;
             }
+            const auto tick_clock_ms=SDL_GetTicks();
             lua_getglobal(lua, "PLAYER_TICK");
-            lua_pushnumber(lua, double(SDL_GetTicks() - began + clock_adjust));
+            lua_pushnumber(lua, double(tick_clock_ms - began + clock_adjust));
             lua_rawgeti(lua,LUA_REGISTRYINDEX,input_event_ref);
             number_field(lua, "x", x); number_field(lua, "y", y);
             number_field(lua, "buttons", buttons); number_field(lua, "held_buttons", held|(direct_pointer.active()?1:0));
@@ -2555,7 +2556,11 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             const int wake_limit=(movie_surface_active||movie_texture_mode)?8:250;
             const auto wait_began=SDL_GetPerformanceCounter();
             if(!frame_presenter.pending()){
-                event_wait->wait(std::max(0,std::min(wake_limit,next_wake)));
+                // Lua reports a delay from the clock sampled before the tick.
+                // Composition and swap can already have consumed that delay.
+                const auto elapsed_ms=SDL_GetTicks()-tick_clock_ms;
+                const auto delay_ms=Uint64(std::max(0,std::min(wake_limit,next_wake)));
+                event_wait->wait(elapsed_ms<delay_ms?int(delay_ms-elapsed_ms):0);
                 event_wait_us+=elapsed_us(wait_began);++event_wait_calls;
             }
         }
