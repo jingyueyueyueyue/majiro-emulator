@@ -43,7 +43,7 @@ int psp_display(lua_State* state) {
             // The explicit owner already completed decoder cleanup. Prevent a
             // detached stock movie slot from hiding its final retained scene.
             movie_surface_active=false;movie_sequence=-1;movie_rgba={};
-            presentation.movie.invalidate();
+            presentation.movie.invalidate();presentation.redraw();
         }
         lua_pushinteger(state,0);return 1;
     }

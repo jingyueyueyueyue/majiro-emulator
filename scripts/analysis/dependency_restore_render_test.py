@@ -105,7 +105,7 @@ int main(){
   auto original=larger;
   larger[34]^=77;
   require(p.screen.changed_frame(4,4,original,larger),"one changed row detected");
-  require(p.draw(&renderer,big,{},true,false,rect)&&fake::drawn==larger&&p.screen.uploaded_bytes==bytes+16,
+  require(p.draw(&renderer,big,{},true,false,rect)&&fake::drawn==larger&&p.screen.uploaded_bytes==bytes+4,
           "one changed row uploaded at its true offset");
   require(!p.screen.changed_frame(4,4,larger,larger)&&!p.screen.dirty(),"identical rows skip upload");
   original=larger;
@@ -115,7 +115,7 @@ int main(){
   larger[51]^=77;
   p.screen.changed_frame(4,4,original,larger);
   bytes=p.screen.uploaded_bytes;
-  require(p.draw(&renderer,big,{},true,false,rect)&&fake::drawn==larger&&p.screen.uploaded_bytes==bytes+48,
+  require(p.draw(&renderer,big,{},true,false,rect)&&fake::drawn==larger&&p.screen.uploaded_bytes==bytes+8,
           "multiple CPU frames before draw keep every changed row");
   original=larger;larger[15]^=39;
   p.screen.changed_frame(4,4,original,larger);fake::failure=fake::UPDATE;

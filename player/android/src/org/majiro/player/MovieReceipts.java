@@ -1,6 +1,7 @@
 package org.majiro.player;
 
 import java.util.HashMap;
+import java.nio.ByteBuffer;
 
 /** Target-host movie evidence, independent of the stock Majiro local movie slot.
  * Only actual decoder/GL callbacks publish frames, EOF and resource release.
@@ -10,14 +11,15 @@ final class MovieReceipts {
         final int generation;
         boolean ready,eof,stopRequested,released;
         String error="";
-        int[] frame;
+        MovieFrame frame;
+        int sequence,width,height;
         int leases;
         Receipt(int generation){this.generation=generation;}
     }
     private static final class Lease {
         final Receipt owner;
-        final int[] frame;
-        Lease(Receipt owner,int[] frame){this.owner=owner;this.frame=frame;}
+        final MovieFrame frame;
+        Lease(Receipt owner,MovieFrame frame){this.owner=owner;this.frame=frame.retain();}
     }
     private final HashMap<Integer,Receipt> receipts=new HashMap<Integer,Receipt>();
     private final HashMap<Integer,Lease> leases=new HashMap<Integer,Lease>();
@@ -47,45 +49,95 @@ final class MovieReceipts {
         receipt.released=true;
         // Acquired leases keep their own immutable snapshot. Release receipt
         // metadata retains the last real frame sequence and dimensions.
+        if(receipt.frame!=null){receipt.frame.release();receipt.frame=null;}
     }
     synchronized void publish(Receipt receipt,int[] frame) {
+        publish(receipt,frame,false);
+    }
+    /** Transfer a freshly packed frame. The producer must never mutate it again. */
+    synchronized void publishOwned(Receipt receipt,int[] frame) {
+        publish(receipt,frame,true);
+    }
+    private void publish(Receipt receipt,int[] frame,boolean owned) {
         receipt=require(receipt.generation);
         if(receipt.released||receipt.stopRequested)return;
         if(frame==null||frame.length<4||frame[0]<=0||frame[1]<=0||frame[2]<=0||
            (long)frame[0]*frame[1]+3!=frame.length)
             throw new IllegalArgumentException("movie frame geometry or sequence");
-        if(receipt.frame!=null&&frame[2]<=receipt.frame[2])
+        MovieFrame snapshot=MovieFrame.packedOwned(owned?frame:frame.clone());
+        try{publishRetained(receipt,snapshot);}finally{snapshot.release();}
+    }
+    /** The producer retains its own reference for the ordinary public movie API. */
+    synchronized void publishRetained(Receipt receipt,MovieFrame frame) {
+        receipt=require(receipt.generation);
+        if(receipt.released||receipt.stopRequested)return;
+        if(frame==null||frame.sequence<=receipt.sequence)
             throw new IllegalArgumentException("movie frame sequence did not advance");
-        receipt.frame=frame.clone();
+        frame.retain();
+        MovieFrame previous=receipt.frame;
+        receipt.frame=frame;receipt.sequence=frame.sequence;receipt.width=frame.width;receipt.height=frame.height;
+        if(previous!=null)previous.release();
+    }
+    /** A real shared GPU frame advances metadata without allocating CPU pixels. */
+    synchronized void publishMetadata(Receipt receipt,int width,int height,int sequence) {
+        receipt=require(receipt.generation);
+        if(receipt.released||receipt.stopRequested)return;
+        if(width<=0||height<=0||(long)width*height>16*1024*1024||sequence<=receipt.sequence)
+            throw new IllegalArgumentException("movie frame metadata");
+        MovieFrame previous=receipt.frame;receipt.frame=null;
+        receipt.width=width;receipt.height=height;receipt.sequence=sequence;
+        if(previous!=null)previous.release();
+    }
+    /** Publish the exact current frame only after an explicit CPU read request. */
+    synchronized void materializeRetained(Receipt receipt,MovieFrame frame) {
+        receipt=require(receipt.generation);
+        if(receipt.released||receipt.stopRequested)return;
+        if(frame==null||frame.width!=receipt.width||frame.height!=receipt.height||frame.sequence!=receipt.sequence)
+            throw new IllegalArgumentException("stale materialized movie frame");
+        frame.retain();MovieFrame previous=receipt.frame;receipt.frame=frame;
+        if(previous!=null)previous.release();
     }
     synchronized int[] status(int generation) {
         Receipt receipt=require(generation);
-        int[] frame=receipt.frame;
         return new int[]{receipt.generation,receipt.ready?1:0,receipt.eof?1:0,
             receipt.stopRequested?1:0,receipt.released?1:0,receipt.error.length()==0?0:1,
-            frame==null?0:frame[2],frame==null?0:frame[0],frame==null?0:frame[1],receipt.leases};
+            receipt.sequence,receipt.width,receipt.height,receipt.leases};
     }
     synchronized String error(int generation){return require(generation).error;}
     synchronized int acquire(int generation,int afterSequence) {
         if(afterSequence<0)throw new IllegalArgumentException("negative movie frame sequence");
         Receipt receipt=require(generation);
         if(receipt.error.length()!=0)throw new IllegalStateException(receipt.error);
-        if(receipt.released||receipt.stopRequested||receipt.frame==null||receipt.frame[2]<=afterSequence)return 0;
+        if(receipt.released||receipt.stopRequested||receipt.frame==null||receipt.sequence<=afterSequence)return 0;
         if(token==Integer.MAX_VALUE)throw new IllegalStateException("movie frame token exhausted");
         int next=++token;
         leases.put(next,new Lease(receipt,receipt.frame));++receipt.leases;
         return next;
     }
     synchronized int[] frame(int token) {
+        return frameReadOnly(token).clone();
+    }
+    /** Internal JNI view: the lease pins these bytes; GetIntArrayRegion only reads. */
+    synchronized int[] frameReadOnly(int token) {
         Lease lease=leases.get(token);
         if(lease==null)throw new IllegalArgumentException("unknown movie frame token: "+token);
-        return lease.frame.clone();
+        return lease.frame.arrayReadOnly();
+    }
+    synchronized int[] frameInfo(int token) {
+        Lease lease=leases.get(token);
+        if(lease==null)throw new IllegalArgumentException("unknown movie frame token: "+token);
+        return lease.frame.info();
+    }
+    synchronized ByteBuffer frameRgba(int token) {
+        Lease lease=leases.get(token);
+        if(lease==null)throw new IllegalArgumentException("unknown movie frame token: "+token);
+        return lease.frame.directReadOnly();
     }
     synchronized void release(int generation,int token) {
         Lease lease=leases.get(token);
         if(lease==null||lease.owner.generation!=generation)
             throw new IllegalArgumentException("stale movie frame release");
-        leases.remove(token);--lease.owner.leases;
+        leases.remove(token);--lease.owner.leases;lease.frame.release();
     }
     synchronized void forget(int generation) {
         Receipt receipt=require(generation);

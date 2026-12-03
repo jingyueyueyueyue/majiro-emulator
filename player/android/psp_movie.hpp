@@ -1,4 +1,5 @@
 #pragma once
+#include "movie_frame_copy.hpp"
 // Include within game_host.cpp's existing anonymous namespace, after movie_asset
 // and before host_functions. Uses its JNI/Lua/pixel helpers and movie_rgba.
 // Explicit target-host PSP extension; no stock Majiro syscall behavior is assumed.
@@ -64,20 +65,40 @@ int psp_movie(lua_State* state) {
         bool page_created=false;
         try {
             need(token>0&&!psp_movie_leases.count(token),"duplicate actual movie frame token");
-            auto array=static_cast<jintArray>(env->CallStaticObjectMethod(psp_movie_java(),
-                psp_movie_method("acquiredFrame","(I)[I"),jint(token)));checked_java();
-            need(array!=nullptr,"acquired movie frame unavailable");
-            const auto count=env->GetArrayLength(array);
-            if(count<3){env->DeleteLocalRef(array);throw std::runtime_error("movie lease frame header missing");}
-            jint head[3];env->GetIntArrayRegion(array,0,3,head);checked_java();
-            if(head[0]<=0||head[1]<=0||head[2]<=after||uint64_t(head[0])*head[1]>16u*1024*1024||
-               uint64_t(head[0])*head[1]+3!=uint64_t(count)) {
-                env->DeleteLocalRef(array);throw std::runtime_error("movie lease frame bounds");
-            }
+            auto info=static_cast<jintArray>(env->CallStaticObjectMethod(psp_movie_java(),
+                psp_movie_method("acquiredFrameInfo","(I)[I"),jint(token)));checked_java();
+            need(info!=nullptr,"acquired movie frame metadata unavailable");
+            if(env->GetArrayLength(info)!=4){env->DeleteLocalRef(info);throw std::runtime_error("movie lease frame header missing");}
+            jint head[4];env->GetIntArrayRegion(info,0,4,head);env->DeleteLocalRef(info);checked_java();
+            need(head[2]>after&&(head[3]==0||head[3]==1),"movie lease frame sequence or format");
+            const size_t bytes=movie_rgba_byte_size(head[0],head[1]);
             majiro::Image snapshot;snapshot.width=unsigned(head[0]);snapshot.height=unsigned(head[1]);
-            snapshot.rgba.resize(size_t(count-3)*4);
-            env->GetIntArrayRegion(array,3,count-3,reinterpret_cast<jint*>(snapshot.rgba.data()));
-            env->DeleteLocalRef(array);checked_java();
+            snapshot.rgba.resize(bytes);
+            if(head[3]==1) {
+                auto buffer=env->CallStaticObjectMethod(psp_movie_java(),
+                    psp_movie_method("acquiredFrameRgba","(I)Ljava/nio/ByteBuffer;"),jint(token));checked_java();
+                need(buffer!=nullptr,"acquired direct movie frame unavailable");
+                try {
+                    const auto capacity=env->GetDirectBufferCapacity(buffer);
+                    const auto* data=static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer));checked_java();
+                    need(capacity>=0,"acquired movie buffer is not direct");
+                    movie_copy_bottom_up_rgba(snapshot.rgba.data(),snapshot.rgba.size(),data,size_t(capacity),head[0],head[1]);
+                }catch(...){env->DeleteLocalRef(buffer);throw;}
+                env->DeleteLocalRef(buffer);
+            }else {
+                // A saturated/oversized pool retains the existing immutable
+                // heap snapshot path rather than overwriting any held lease.
+                auto array=static_cast<jintArray>(env->CallStaticObjectMethod(psp_movie_java(),
+                    psp_movie_method("acquiredFrameReadOnly","(I)[I"),jint(token)));checked_java();
+                need(array!=nullptr,"acquired fallback movie frame unavailable");
+                if(uint64_t(env->GetArrayLength(array))!=bytes/4+3){env->DeleteLocalRef(array);throw std::runtime_error("movie fallback frame bounds");}
+                jint packed_head[3];env->GetIntArrayRegion(array,0,3,packed_head);checked_java();
+                if(packed_head[0]!=head[0]||packed_head[1]!=head[1]||packed_head[2]!=head[2]) {
+                    env->DeleteLocalRef(array);throw std::runtime_error("movie fallback frame metadata changed");
+                }
+                env->GetIntArrayRegion(array,3,jsize(bytes/4),reinterpret_cast<jint*>(snapshot.rgba.data()));
+                env->DeleteLocalRef(array);checked_java();
+            }
             // The synchronous frame command copies the immutable snapshot to
             // a distinct page. Restore the stock presentation buffer before
             // returning; later decoder refreshes cannot change this page.

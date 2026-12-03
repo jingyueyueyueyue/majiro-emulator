@@ -40,7 +40,7 @@ def run():
       vm:select_thread(2);vm.waiting=nil;vm:select_thread(1)
       assert(SYSTEM.next_wake(vm)==1,'runnable background context overslept')
       vm:select_thread(2);vm.waiting={kind='yield'};vm:select_thread(1)
-      assert(SYSTEM.next_wake(vm)==1,'background yield overslept')
+      assert(SYSTEM.next_wake(vm)==0,'background yield lost its bounded immediate wake')
       vm.threads[2].finished=true
       assert(SYSTEM.next_wake(vm)==100,'idle main context busy polled')
       SYSTEM.providers['$time_accera'](vm,{2})

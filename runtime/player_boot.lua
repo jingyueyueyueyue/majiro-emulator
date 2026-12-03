@@ -12,6 +12,9 @@ local opcodes=module('scripts/opcodes.lua')
 local names=module('scripts/syscall_names.lua')
 local identity=configuration.identity
 local clock=0
+local budget_clock=HOST.monotonic_seconds or os.clock
+local tick_budget_seconds=0.010
+local tick_hard_budget_seconds=0.032
 local last_flush=0
 local last_font_quality
 local system
@@ -21,6 +24,7 @@ local store=module('runtime/majiro_store.lua').new(codec,HOST.storage,identity,{
 store.path=function(name)return 'save://'..name end
 local persisted=store:load_index().profile or {}
 local options={
+  stats_enabled=false,
   names=names,width=configuration.width,height=configuration.height,
   minmax_arguments=configuration.minmax_arguments,
   string_case=configuration.string_case,
@@ -70,6 +74,7 @@ if configuration.translation then
 end
 system=module('runtime/majiro_syscalls.lua').new(options)
 vm=module('runtime/majiro_vm.lua').new{
+  transaction_active=function()return system.state.invalidate==false end,
   opcodes=opcodes,syscall=system.invoke,loader=HOST.script,
   numeric_profile=configuration.numeric_profile,
   case_string_relations=configuration.case_string_relations,
@@ -89,7 +94,11 @@ function PLAYER_TICK(now,event)
     local quality=requested==2 and(system.providers['$is_fast_mode'](vm,{})~=0 and 0 or 1)or requested
     if quality~=last_font_quality then HOST.service('font_quality',tostring(quality));last_font_quality=quality end
   end
-  if not system.dialogs.active()then vm:run(30000)end
+  if not system.dialogs.active()then
+    local tick_started=budget_clock()
+    vm:run(30000,tick_started+tick_budget_seconds,budget_clock,
+      tick_started+tick_hard_budget_seconds)
+  end
   local state=system.state
   if state.frontbuffer and state.invalidate~=false then
     system.sprites.update()

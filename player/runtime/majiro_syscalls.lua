@@ -51,7 +51,10 @@ function M.new(options)
       local deadline=vm:next_deadline()
       if deadline then delay=math.min(delay,math.max(1,deadline-wall_now()))end
     end
-    for id,thread in pairs(vm.threads or{})do
+    local active=vm.active_thread_ids and vm:active_thread_ids()
+    for key,value in pairs(active or vm.threads or{})do
+      local id=active and value or key
+      local thread=vm.threads[id]
       if not thread.finished and #thread.frames>0 then
         local pending=thread.waiting
         if id==vm.thread_id then pending=vm.waiting end
@@ -86,8 +89,10 @@ function M.new(options)
   end end
   local providers={}
   local result_types={}
-  local resolved_providers={}
-  local resolved_names={}
+  -- Keep immutable labels and result types together; unnamed native
+  -- extensions must not format their hash again on every call. Providers
+  -- remain live so diagnostics and host hooks can replace or install one.
+  local resolved_calls={}
   local sprites,strings
   local function release_screen_snapshot(vm)
     if state.screen_snapshot then
@@ -175,16 +180,56 @@ function M.new(options)
     end
     return nil,true
   end
+  local function display_depends_on(target)
+    local front=state.frontbuffer
+    if not front then return false end
+    local target_page=state.pages[target]
+    local written_mask=target_page and target_page.antidata
+    local function matches(id)
+      local page=state.pages[id]
+      local mask=page and page.antidata
+      return target==id or target==mask or written_mask and(written_mask==id or written_mask==mask)
+    end
+    if matches(front)then return true end
+    for _,sprite in pairs(state.sprites or{})do
+      if sprite.destination==front and(sprite.hidden or 0)==0 and sprite.anti<255
+        and matches(sprite.page)then return true end
+    end
+    return false
+  end
   local function graphics(vm,request)
     if not options.graphics then vm:fail('page pixel provider missing') end
     local result=options.graphics(request)
     if type(result)~='string' or result:sub(1,2)~='OK' then
       vm:fail('page operation failed: '..tostring(result))
     end
-    if not request:match('^pixel ') and not request:match('^stats') and not request:match('^png ') then
-      state.dirty=true
+    local op=request:match('^(%S+)')
+    if op=='pixel'or op=='get'or op=='stats'or op=='perf'or op=='png'or op=='checkpoint_export'then return result end
+    local target
+    if op=='copy'or op=='extcopy'then
+      target=tonumber(request:match('^%S+%s+%S+%s+%S+%s+%S+%s+%S+%s+%S+%s+(%S+)'))
+    elseif op=='create'or op=='load'or op=='load8'or op=='release'or op=='paste'then
+      target=tonumber(request:match('^%S+%s+(%S+)'))
     end
+    -- Capturing a displayed frame into a private history/effect page changes
+    -- no displayed pixels. Unknown operations still invalidate conservatively.
+    if not target or display_depends_on(target)then state.dirty=true end
     return result
+  end
+  local function graphics_numbers(vm,operation,values)
+    if state.pixel_checkpoint and options.graphics_typed then
+      local result=options.graphics_typed(operation,unpack(values))
+      if type(result)~='string'or result:sub(1,2)~='OK'then
+        vm:fail('page operation failed: '..tostring(result))
+      end
+      local target=(operation=='copy'or operation=='extcopy')and values[6]or nil
+      if not target or display_depends_on(target)then state.dirty=true end
+      return result
+    end
+    -- Tools and legacy save journals retain the established text protocol.
+    local request={operation}
+    for _,value in ipairs(values)do request[#request+1]=string.format('%.0f',value)end
+    return graphics(vm,table.concat(request,' '))
   end
   define('$load_library',function(vm,args,wants)
     assert(#args==1,'load_library signature')
@@ -530,7 +575,7 @@ function M.new(options)
       state.expired_copy_calls=(state.expired_copy_calls or 0)+1
       return 0
     end
-    local request={extended and 'extcopy' or 'copy'}
+    local request={}
     local snapshot
     if args[1]==state.frontbuffer and state.screen_snapshot then
       snapshot=state.screen_snapshot
@@ -546,14 +591,14 @@ function M.new(options)
       local value=index==1 and(snapshot or args[index])or args[index]
       if value==nil then value=(index==7 and args[2]) or (index==8 and args[3]) or 0 end
       if type(value)~='number' or value%1~=0 then vm:fail('nonintegral grp_copy argument') end
-      request[#request+1]=string.format('%.0f',value)
+      request[#request+1]=value
     end
     if extended then
       local controls=options.graphics_controls or{}
-      request[#request+1]=tostring(controls.color_bytes or 4)
-      request[#request+1]=controls.indexed_extcopy==false and'0'or'1'
+      request[#request+1]=controls.color_bytes or 4
+      request[#request+1]=controls.indexed_extcopy==false and 0 or 1
     end
-    graphics(vm,table.concat(request,' '))
+    graphics_numbers(vm,extended and 'extcopy'or'copy',request)
     if snapshot and snapshot~=state.screen_snapshot then
       graphics(vm,'release '..snapshot);state.pages[snapshot]=nil
     end
@@ -626,12 +671,10 @@ function M.new(options)
   local function fill(vm,args,extended)
     assert(#args==(extended and 7 or 6),'grp_boxfill signature')
     if not state.pages[args[1]] then vm:fail('fill page missing') end
-    local request={extended and 'extfill' or 'fill'}
     for _,value in ipairs(args) do
       if type(value)~='number' or value%1~=0 then vm:fail('nonintegral fill argument') end
-      request[#request+1]=string.format('%.0f',value)
     end
-    graphics(vm,table.concat(request,' '));return 0
+    graphics_numbers(vm,extended and 'extfill'or'fill',args);return 0
   end
   define('$grp_boxfill',function(vm,args)return fill(vm,args,false)end)
   define('$grp_extboxfill',function(vm,args)return fill(vm,args,true)end)
@@ -1055,6 +1098,10 @@ function M.new(options)
   end)
   state.progress=options.progress or{pictures={},read={}}
   state.progress.lines=state.progress.lines or{}
+  -- Keep the on-disk readmark keys unchanged. Loaded script objects own a
+  -- transient integer-line lookup so repeated line opcodes do not rebuild a
+  -- SHA-256-prefixed string. Weak keys release this cache with trimmed scripts.
+  local line_keys=setmetatable({},{__mode='k'})
   local function line_changed(vm,frame)
     -- Original line handlers update read marks only for context ID zero.
     -- Portable context IDs start at one; independent and child threads alike
@@ -1066,9 +1113,18 @@ function M.new(options)
       if #vm.frames<=1 then state.current_line_read=false end
       return
     end
-    local key=(script.source_sha256 or script.name)..':'..frame.line
-    state.current_line_read=state.progress.lines[key]or false
-    state.progress.lines[key]=true;state.persist_dirty=true
+    local keys=line_keys[script]
+    if not keys then keys={};line_keys[script]=keys end
+    local key=keys[frame.line]
+    if not key then
+      key=(script.source_sha256 or script.name)..':'..frame.line
+      keys[frame.line]=key
+    end
+    -- Always consult the current persisted table: loading a checkpoint can
+    -- replace progress and merge readmarks while the script remains loaded.
+    local was_read=state.progress.lines[key]or false
+    state.current_line_read=was_read
+    if not was_read then state.progress.lines[key]=true;state.persist_dirty=true end
   end
   define(0xf6416e87,function(vm,args)assert(#args==0);return state.current_line_read and 1 or 0 end)
   state.progress.scripts=state.progress.scripts or{}
@@ -1284,31 +1340,26 @@ function M.new(options)
     end
   end
   local function invoke(vm,hash,args,wants_result)
-    local name=resolved_names[hash]
-    if name==nil then
-      name=state.names[hash]
-      resolved_names[hash]=name or false
-    elseif name==false then
-      name=nil
+    local call=resolved_calls[hash]
+    if not call then
+      local name=state.names[hash]
+      local label=name or string.format('%08x',hash)
+      local kind=result_types[hash] or ((label:sub(-1)=='%'or label=='$rand!')and 1 or false)
+      call={name=name or false,label=label,result_type=kind}
+      resolved_calls[hash]=call
     end
-    local provider=resolved_providers[hash]
-    if provider==nil then
-      provider=providers[hash] or (name and providers[name])
-      resolved_providers[hash]=provider or false
-    elseif provider==false then
-      provider=nil
-    end
+    local provider=providers[hash] or(call.name and providers[call.name])
     if not provider then
-      vm:fail(string.format('unimplemented syscall %08x %s argc=%d',hash,name or '?',#args))
+      vm:fail(string.format('unimplemented syscall %08x %s argc=%d',hash,call.name or '?',#args))
     end
-    name=name or string.format('%08x',hash)
+    local name=call.label
     if state.stats_enabled then state.calls[name]=(state.calls[name] or 0)+1 end
     local ok,value,deferred=pcall(provider,vm,args,wants_result)
     if not ok then
       if vm.status=='blocked' then error(value,0) end
       vm:fail('syscall '..name..': '..tostring(value))
     end
-    return value,deferred==true or nil,result_types[hash] or ((name:sub(-1)=='%'or name=='$rand!')and 1 or nil)
+    return value,deferred==true or nil,call.result_type or nil
   end
   options.native_rebuild_step=function(vm)return poll(vm,{buttons=0,held_buttons=0})end
   return {invoke=invoke,state=state,providers=providers,sprites=sprites,emit=emit,

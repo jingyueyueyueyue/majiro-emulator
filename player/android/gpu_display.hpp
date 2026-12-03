@@ -1,3 +1,20 @@
+#if defined(__ANDROID__) || defined(MAJIRO_GLES3_TEST)
+#pragma once
+#include "gles3_display.hpp"
+namespace majiro::android_host {
+class ResidentDisplay : public Gles3Display {
+public:
+    static constexpr size_t budget=majiro::render::IntegerDisplay::budget;
+    uint64_t& uploads=pixels.uploads;
+    uint64_t& uploaded_bytes=pixels.uploaded_bytes;
+    uint64_t& frames=pixels.frames;
+    uint64_t& draws=pixels.draws;
+    uint64_t& evictions=pixels.evictions;
+    size_t bytes()const{return pixels.bytes();}
+};
+}
+
+#else
 #pragma once
 #include "../core/display_list.hpp"
 #include <SDL3/SDL.h>
@@ -61,3 +78,5 @@ public:
     }
 };
 }
+
+#endif

@@ -29,7 +29,7 @@ fs::path root,project;
 std::string translation_mode;
 struct PatchLayer{std::string directory,kind,encoding;};
 std::vector<PatchLayer> patch_layers;
-struct Source{int descriptor;std::string name,scope;};
+struct Source{int descriptor;std::string name,scope;std::map<std::string,std::string> packaged_text_digests;};
 struct Entry{size_t archive;majiro::Member member;std::string name;};
 std::vector<Source> sources;
 std::vector<fs::path> descriptors;
@@ -237,6 +237,7 @@ int wmain(int argc,wchar_t** argv){
           if RES.text then
             for name,record in pairs(RES.text_data.scripts)do
               local source=HOST.script(name)
+              if source.materialize then source:materialize()end
               local before=codec.encode(source.code)
               local invalid=codec.clone(source);invalid.source_sha256=string.rep('f',64)
               assert(not pcall(RES.text.apply,invalid)and codec.encode(invalid.code)==before)

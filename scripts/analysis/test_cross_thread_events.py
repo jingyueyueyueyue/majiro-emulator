@@ -51,7 +51,12 @@ def main():
       local vm=mod.new{opcodes=ops,loader=function()return script end,
         syscall=function(vm,hash,args,wants)
           if hash==0x1234 or hash==0x1235 then
-            log[#log+1]={hash=hash,owner=vm.thread_id,args=vm:frame().args,types=vm:frame().arg_types}
+            -- Frame storage is returned to the VM pool when this callback
+            -- exits. Observe the payload while its argument slots are owned.
+            local frame=vm:frame()
+            local values,types={},{}
+            for i=1,#frame.args do values[i],types[i]=frame.args[i],frame.arg_types[i]end
+            log[#log+1]={hash=hash,owner=vm.thread_id,args=values,types=types}
             return 0
           end
           return system.invoke(vm,hash,args,wants)
@@ -69,7 +74,8 @@ def main():
     assert len(vm["threads"][2]["frames"]) == 2 and vm["threads"][2]["waiting"] is None
     vm["run"](vm, 512)
     assert len(log) == 1 and log[1]["owner"] == 2
-    assert list(log[1]["args"].values()) == [10, 20, 30, 40, 50]
+    assert [log[1]["args"][i] for i in range(1, 6)] == [10, 20, 30, 40, 50]
+    assert [log[1]["types"][i] for i in range(1, 6)] == [0, 0, 0, 0, 0]
     assert vm["threads"][2]["waiting"]["until_ms"] == 5000
     assert len(vm["threads"][2]["frames"]) == 1 and len(vm["threads"][2]["stack"]) == 0
     checks.append("cross-thread callback runs in target, sender returns immediately, target parent wait resumes without stack leak")

@@ -1,5 +1,8 @@
 package org.majiro.player;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -13,25 +16,59 @@ import java.util.TreeSet;
 /** Optional engine version/API hints. No executable hash or allowlist. */
 public final class EngineFeatures {
     private EngineFeatures(){}
-    private static boolean contains(byte[] source,byte[] value){
-        outer:for(int at=0;at<=source.length-value.length;++at){
+    private static boolean contains(byte[] source,int length,byte[] value){
+        outer:for(int at=0;at<=length-value.length;++at){
             for(int i=0;i<value.length;++i)if(source[at+i]!=value[i])continue outer;
             return true;
         }
         return false;
     }
     public static String[] from(byte[] source){
+        return from(source,source==null?0:source.length);
+    }
+    /** The caller owns/ closes its stream. Capacity beyond EOF is never parser input. */
+    public static String[] fromStream(InputStream source)throws IOException{
+        return readStream(source).features();
+    }
+    static EngineInput readStream(InputStream source)throws IOException{
+        if(source==null)throw new IOException("engine input stream unavailable");
+        final int limit=128*1024*1024;
+        EngineInput bytes=new EngineInput();
+        byte[] buffer=new byte[65536];
+        while(true){
+            int remaining=limit-bytes.size();
+            if(remaining==0){
+                if(source.read()!=-1)throw new IOException("engine fingerprint exceeds read limit");
+                break;
+            }
+            int count=source.read(buffer,0,Math.min(buffer.length,remaining));
+            if(count<0)break;
+            if(count==0){
+                int value=source.read();
+                if(value<0)break;
+                bytes.write(value);
+            }else bytes.write(buffer,0,count);
+        }
+        return bytes;
+    }
+    static final class EngineInput extends ByteArrayOutputStream{
+        EngineInput(){super(65536);}
+        String[] features(){return from(buf,count);}
+    }
+    static String[] from(byte[] source,int length){
+        if(length<0||(source==null?length!=0:length>source.length))
+            throw new IllegalArgumentException("engine input length");
         ArrayList<String> features=new ArrayList<String>();
-        if(source==null||!contains(source,"MajiroObj".getBytes(StandardCharsets.US_ASCII)))
+        if(source==null||!contains(source,length,"MajiroObj".getBytes(StandardCharsets.US_ASCII)))
             return new String[0];
-        PeCode code=PeCode.read(source);
+        PeCode code=PeCode.read(source,length,0);
         if(code==null||(code.helper(0x45815f6d)<0&&code.ambiguousHashes.isEmpty())){
             // Some launchers store an ordinary PE interpreter as a resource.
             // Inspect its code in place; no extraction or execution is needed.
             int candidates=0;
-            for(int at=2;at<source.length-64&&candidates<8;++at){
+            for(int at=2;at<length-64&&candidates<8;++at){
                 if(source[at]!='M'||source[at+1]!='Z')continue;
-                PeCode embedded=PeCode.read(source,at);
+                PeCode embedded=PeCode.read(source,length,at);
                 if(embedded==null)continue;
                 ++candidates;
                 if(embedded.hasString("MajiroObj")&&embedded.helper(0x45815f6d)>=0){code=embedded;break;}
@@ -148,35 +185,34 @@ public final class EngineFeatures {
             0x72db7abf,0x90d5298a,0xd4066e31,0x05ea6e4d,0x45ad5f4d};
         static {Arrays.sort(FEATURE_DISPATCH_IDS);}
         final byte[] data;
+        final int limit;
         final long base;
         final int[][] sections;
         final Map<Integer,Integer> selections=new HashMap<Integer,Integer>();
         final Set<Integer> ambiguousHashes=new HashSet<Integer>();
         Map<Integer,Set<Integer>> dispatchTargets;
-        PeCode(byte[] bytes,long imageBase,int[][] ranges){data=bytes;base=imageBase;sections=ranges;}
+        PeCode(byte[] bytes,int length,long imageBase,int[][] ranges){data=bytes;limit=length;base=imageBase;sections=ranges;}
+        // Callers bound header tables, sections or decoded instructions first.
         int i32(int at){return(data[at]&255)|(data[at+1]&255)<<8|(data[at+2]&255)<<16|(data[at+3]&255)<<24;}
-        int u16(int at){return(data[at]&255)|(data[at+1]&255)<<8;}
-        static PeCode read(byte[] bytes){
-            return read(bytes,0);
-        }
-        static PeCode read(byte[] bytes,int origin){
+        int u16(int at){if(at<0||at>limit-2)throw new IndexOutOfBoundsException("engine u16");return(data[at]&255)|(data[at+1]&255)<<8;}
+        static PeCode read(byte[] bytes,int length,int origin){
             try{
-                if(origin<0||origin>bytes.length-64||bytes[origin]!='M'||bytes[origin+1]!='Z')return null;
-                PeCode probe=new PeCode(bytes,0,new int[0][]);
+                if(origin<0||origin>length-64||bytes[origin]!='M'||bytes[origin+1]!='Z')return null;
+                PeCode probe=new PeCode(bytes,length,0,new int[0][]);
                 int relative=probe.i32(origin+60);
-                if(relative<64||relative>bytes.length-origin-96)return null;
+                if(relative<64||relative>length-origin-96)return null;
                 int pe=origin+relative;
                 if(probe.i32(pe)!=0x4550||probe.u16(pe+4)!=0x14c)return null;
                 int count=probe.u16(pe+6),optional=probe.u16(pe+20),start=pe+24+optional;
                 if(count<1||count>96||optional<96||probe.u16(pe+24)!=0x10b
-                        ||start<0||start>bytes.length-count*40)return null;
+                        ||start<0||start>length-count*40)return null;
                 int[][] sections=new int[count][];
                 long resource=optional>=120?Integer.toUnsignedLong(probe.i32(pe+136)):0;
                 long resourceSize=optional>=120?Integer.toUnsignedLong(probe.i32(pe+140)):0;
                 for(int i=0;i<count;++i){
                     int at=start+i*40,size=probe.i32(at+16),raw=probe.i32(at+20),rva=probe.i32(at+12);
                     int virtual=probe.i32(at+8);
-                    if(size<0||raw<0||raw>bytes.length-origin-size||rva<0||virtual<0
+                    if(size<0||raw<0||raw>length-origin-size||rva<0||virtual<0
                             ||(long)rva+Math.max(size,virtual)>0x100000000L)return null;
                     int flags=probe.i32(at+36);
                     if(bytes[at]=='.'&&bytes[at+1]=='t'&&bytes[at+2]=='e'
@@ -190,7 +226,7 @@ public final class EngineFeatures {
                     int codeSize=virtual==0?size:Math.min(size,virtual);
                     sections[i]=new int[]{origin+raw,size,rva,flags,Math.max(size,virtual),resources?1:0,codeSize};
                 }
-                return new PeCode(bytes,Integer.toUnsignedLong(probe.i32(pe+52)),sections);
+                return new PeCode(bytes,length,Integer.toUnsignedLong(probe.i32(pe+52)),sections);
             }catch(IndexOutOfBoundsException malformed){return null;}
         }
         boolean hasString(String text){
@@ -222,7 +258,7 @@ public final class EngineFeatures {
             long va=address(at);return va<0?-1:offset(va+size+displacement);
         }
         boolean matches(int at,byte[] value){
-            if(at<0||at>data.length-value.length)return false;
+            if(at<0||at>limit-value.length)return false;
             for(int i=0;i<value.length;++i)if(data[at+i]!=value[i])return false;
             return true;
         }
@@ -280,7 +316,7 @@ public final class EngineFeatures {
         int helper(int hash){
             int at=selected(hash);
             if(at<0)return -1;
-            for(int n=0;n<12&&at+5<=data.length;++n){
+            for(int n=0;n<12&&at+5<=limit;++n){
                 int op=data[at]&255,size=length(at);
                 if(size<=0||!executable(at+size-1))break;
                 if(op==0xe8){
@@ -325,7 +361,7 @@ public final class EngineFeatures {
         }
         int functionEnd(int at,int bound){
             if(at<0)return 0;
-            int end=Math.min(data.length,at+bound);
+            int end=Math.min(limit,at+bound);
             for(int[] s:sections)if(at>=s[0]&&at-s[0]<s[1])end=Math.min(end,s[0]+s[6]);
             for(int p=at;p<end;){
                 int size=length(p);
@@ -689,9 +725,9 @@ public final class EngineFeatures {
                         if(!((cmp==0x39||cmp==0x3b)||(cmp==0x83&&(mod>>3&7)==7))
                                 ||(mod&0xc7)!=5||i32(check+2)!=depth)continue;
                         int branch=check+(cmp==0x83?7:6),target=-1;
-                        if(branch+2<=data.length&&(data[branch]&255)==0x75)
+                        if(branch+2<=limit&&(data[branch]&255)==0x75)
                             target=relative(branch,2,data[branch+1]);
-                        else if(branch+6<=data.length&&(data[branch]&255)==0x0f&&(data[branch+1]&255)==0x85)
+                        else if(branch+6<=limit&&(data[branch]&255)==0x0f&&(data[branch+1]&255)==0x85)
                             target=relative(branch,6,i32(branch+2));
                         if(target>=appendEnd&&target<=at+512){
                             // Reject a byte-pattern coincidence that cannot
@@ -711,6 +747,7 @@ public final class EngineFeatures {
             return references>0?Boolean.valueOf(guarded==references):null;
         }
         int length(int at){
+            if(at<0||at>=limit)return 0;
             try{
                 int p=at,width=4;
                 while((data[p]&255)==0x66||(data[p]&255)==0xf2||(data[p]&255)==0xf3
@@ -718,6 +755,7 @@ public final class EngineFeatures {
                     if((data[p]&255)==0x66)width=2;
                     if(++p-at>4)return 0;
                 }
+                if(p>=limit)return 0;
                 int op=data[p++]&255,imm=0;boolean modrm=false;
                 if(op==0x0f){
                     int second=data[p++]&255;
@@ -747,7 +785,7 @@ public final class EngineFeatures {
                 else return 0;
                 if(modrm){
                     int m=data[p++]&255,mode=m>>6,rm=m&7;
-                    if(mode!=3&&rm==4){int sib=data[p++]&255;if(mode==0&&(sib&7)==5)p+=4;}
+                    if(mode!=3&&rm==4){if(p>=limit)return 0;int sib=data[p++]&255;if(mode==0&&(sib&7)==5)p+=4;}
                     if(mode==0&&rm==5)p+=4;
                     else if(mode==1)p+=1;
                     else if(mode==2)p+=4;
@@ -755,7 +793,7 @@ public final class EngineFeatures {
                     else if(op==0x6b||op==0x80||op==0x83||op==0xc0||op==0xc1||op==0xc6)imm=1;
                     else if((op==0xf6||op==0xf7)&&((m>>3)&7)<=1)imm=op==0xf6?1:width;
                 }
-                p+=imm;return p<=data.length&&p-at<=15?p-at:0;
+                p+=imm;return p<=limit&&p-at<=15?p-at:0;
             }catch(IndexOutOfBoundsException malformed){return 0;}
         }
     }

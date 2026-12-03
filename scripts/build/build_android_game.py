@@ -1,4 +1,4 @@
-"""Build the shared VM's Android SDL3 host from pinned source dependencies."""
+"""Build the Android SDL3 host and record source path/size/mtime snapshots."""
 from __future__ import annotations
 from pathlib import Path
 import subprocess
@@ -6,8 +6,13 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "convert"))
 from generate_portable_pixels import generate
-from port_common import ROOT, archive_dir, atomic_bytes, read_json, sha256, timestamp, write_json
+from port_common import ROOT, archive_dir, atomic_bytes, read_json, timestamp, write_json
 from build_android_luajit import build as build_luajit
+
+
+def file_metadata(path):
+    status=Path(path).stat()
+    return {"size":status.st_size,"mtime_ns":status.st_mtime_ns}
 
 
 def native_inputs():
@@ -21,7 +26,7 @@ def native_inputs():
         "scripts/convert/generate_portable_pixels.py","scripts/build/build_android_game.py","scripts/build/build_android_luajit.py",
         "resources/player/android/arm64-v8a/libluajit.a",
         "references/majiro-py/opcodes.py","references/player/SDL3/arm64-v8a/libSDL3.so"))
-    return {path.relative_to(ROOT).as_posix():sha256(path)for path in sorted(paths)}
+    return {path.relative_to(ROOT).as_posix():file_metadata(path)for path in sorted(paths)}
 
 
 def main():
@@ -59,7 +64,7 @@ def main():
         str(clangxx), *common, "-std=c++20", "-shared", "-static-libstdc++", "-DMAJIRO_DEBUG_BRIDGE",
         "-I" + str(evidence), "-I" + str(ROOT / "player/core"), "-I" + str(lua_root),
         "-I" + str(sdl / "include"), *map(str, sources), str(library),
-        "-L" + str(sdl / "arm64-v8a"), "-lSDL3", "-llog", "-landroid", "-ldl", "-lm",
+        "-L" + str(sdl / "arm64-v8a"), "-lSDL3", "-lEGL", "-lGLESv3", "-lz", "-llog", "-landroid", "-ldl", "-lm",
         "-Wl,-z,max-page-size=16384", "-Wl,--no-undefined", "-o", str(binary),
     ]
     result = subprocess.run(command, capture_output=True, cwd=evidence)
@@ -71,16 +76,13 @@ def main():
     atomic_bytes(destination, binary.read_bytes())
     record = {
         "status": "cross_compiled", "timestamp": timestamp(), "library": str(destination),
-        "sha256": sha256(destination), "sdl_sha256": sha256(sdl / "arm64-v8a/libSDL3.so"),
-        "runtime_sha256": {p.name: sha256(p) for p in (ROOT / "player/runtime").glob("*.lua")},
-        "source_sha256": {str(p.relative_to(ROOT)): sha256(p) for p in sources if p != generated},
-        "pixel_source_sha256": sha256(ROOT / "player/native/majiro_pixels.cpp"),
-        "screen_view_sha256":sha256(ROOT/"player/core/screen_view.hpp"),
-        "input_sha256":inputs,
+        "library_metadata":file_metadata(destination),
+        "input_snapshot":inputs,
+        "input_tracking":"relative path, size and modification time in nanoseconds",
         "device_verified": False, "full_gameplay_verified": False,
         "build_evidence": str(evidence),
         "lua_engine": "LuaJIT 2.1 ARM64 GC64",
-        "lua_library_sha256": sha256(library),
+        "lua_library_metadata": file_metadata(library),
     }
     if inputs!=native_inputs():
         raise RuntimeError("Android native inputs changed during compilation; rebuild before packaging")

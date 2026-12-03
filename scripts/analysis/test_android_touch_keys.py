@@ -61,7 +61,7 @@ public class SharedPreferences{
  private OnClickListener click;private OnTouchListener touch;
  public void setOnClickListener(OnClickListener listener){click=listener;}
  public void setOnTouchListener(OnTouchListener listener){touch=listener;}
- public void addOnLayoutChangeListener(OnLayoutChangeListener listener){}
+ public OnLayoutChangeListener layoutListener;public void addOnLayoutChangeListener(OnLayoutChangeListener listener){layoutListener=listener;}
  public boolean performClick(){if(click==null)return false;click.onClick(this);return true;}
  public boolean dispatchTouchEvent(MotionEvent event){return touch!=null&&touch.onTouch(this,event);}
  public Object getParent(){return parent;}
@@ -158,6 +158,51 @@ public class SharedPreferences{
 }
 
 
+UI_STUBS.update({
+"android/content/res/Configuration.java":"package android.content.res;public class Configuration{public int orientation=2;}",
+"android/graphics/Rect.java":"package android.graphics;public class Rect{public Rect(int l,int t,int r,int b){}}",
+"android/graphics/Paint.java":"""package android.graphics;public class Paint{
+ public static final int ANTI_ALIAS_FLAG=1;public static class Align{public static final Align CENTER=new Align();}
+ public Paint(int flags){}public void setColor(int value){}public void setAlpha(int value){}
+ public void setTextAlign(Align align){}public void setTextSize(float size){}
+ public float ascent(){return -12;}public float descent(){return 4;}
+}""",
+"android/graphics/Canvas.java":"""package android.graphics;public class Canvas{
+ public void drawCircle(float x,float y,float radius,Paint paint){}
+ public void drawText(String value,float x,float y,Paint paint){}
+}""",
+"android/view/WindowInsets.java":"""package android.view;public class WindowInsets{
+ public int getSystemWindowInsetLeft(){return 0;}public int getSystemWindowInsetTop(){return 0;}
+ public int getSystemWindowInsetRight(){return 0;}public int getSystemWindowInsetBottom(){return 0;}
+}""",
+})
+UI_STUBS["android/content/SharedPreferences.java"]=UI_STUBS["android/content/SharedPreferences.java"].replace(
+    "public Editor edit()", "public String getString(String key,String fallback){return values.containsKey(key)?(String)values.get(key):fallback;}public Editor edit()"
+).replace("public void apply()", "public Editor putString(String key,String value){values.put(key,value);return this;}public Editor putInt(String key,int value){values.put(key,value);return this;}public void apply()")
+UI_STUBS["android/content/res/Resources.java"]=UI_STUBS["android/content/res/Resources.java"].replace(
+    "public android.util.DisplayMetrics", "public Configuration getConfiguration(){return new Configuration();}public android.util.DisplayMetrics")
+UI_STUBS["android/util/DisplayMetrics.java"]=UI_STUBS["android/util/DisplayMetrics.java"].replace(
+    "public int widthPixels", "public float density=1;public int widthPixels")
+UI_STUBS["android/view/MotionEvent.java"]=UI_STUBS["android/view/MotionEvent.java"].replace(
+    "public int getActionMasked()", "public int getPointerCount(){return ids.length;}public int getActionMasked()")
+UI_STUBS["android/view/View.java"]=UI_STUBS["android/view/View.java"].replace(
+    "public static final int VISIBLE", """public View(){}public View(Object owner){}
+ public android.content.res.Resources getResources(){return new android.content.res.Resources();}
+ public interface OnApplyWindowInsetsListener{WindowInsets onApplyWindowInsets(View view,WindowInsets insets);}
+ public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener listener){}
+ public void setSystemGestureExclusionRects(java.util.List<android.graphics.Rect> areas){}
+ public int invalidations;public void invalidate(){invalidations++;}protected void onDraw(android.graphics.Canvas canvas){}
+ protected void onSizeChanged(int w,int h,int oldw,int oldh){}protected void onDetachedFromWindow(){}
+ public boolean onTouchEvent(MotionEvent event){return false;}
+ public static final int VISIBLE"""
+).replace("return touch!=null&&touch.onTouch(this,event);", "return visibility==VISIBLE&&(touch!=null?touch.onTouch(this,event):onTouchEvent(event));"
+).replace("public Object getParent(){return parent;}", "public ViewGroup getParent(){return (ViewGroup)parent;}")
+UI_STUBS["android/view/ViewGroup.java"]=UI_STUBS["android/view/ViewGroup.java"].replace(
+    "public void setMotionEventSplittingEnabled", "public void requestDisallowInterceptTouchEvent(boolean value){}public void setMotionEventSplittingEnabled"
+).replace("public void removeView", "public void addView(View view,int index,LayoutParams params){addView(view,params);}public void removeView"
+).replace("view.parent=this;view.setLayoutParams(params);", "view.parent=this;if(params.width==-1)view.width=width;if(params.height==-1)view.height=height;view.setLayoutParams(params);")
+
+
 HARNESS = r"""package org.majiro.player;
 import android.app.*;
 import android.os.Bundle;
@@ -183,101 +228,133 @@ public class TouchKeysTest {
   if(root instanceof ViewGroup)for(View child:((ViewGroup)root).children){View found=find(child,label);if(found!=null)return found;}
   return null;
  }
- static View key(GameActivity game,String label){
-  View found=find(game.content,label);check(found!=null,"touch key exists "+label);return found;
+ static VirtualGamepadView panel(View root){
+  if(root instanceof VirtualGamepadView)return (VirtualGamepadView)root;
+  if(root instanceof ViewGroup)for(View child:((ViewGroup)root).children){VirtualGamepadView found=panel(child);if(found!=null)return found;}
+  return null;
+ }
+ static void drawer(GameActivity game){
+  View ball=find(game.content,"游戏设置，拖动可移动，点击展开");
+  check(ball!=null,"settings handle exists");ball.performClick();
+ }
+ static void row(String title){View found=find(Dialog.latest.content,title);check(found!=null,"settings row "+title);found.performClick();}
+ static GameActivity launch(){
+  GameActivity game=new GameActivity();game.onCreate(new Bundle());game.onResume();game.onWindowFocusChanged(true);return game;
+ }
+ static TouchInputRouter.Control control(VirtualGamepadView pad,String id){
+  for(TouchInputRouter.Control c:pad.router.controls)if(id.equals(c.id))return c;
+  throw new AssertionError("missing control "+id);
  }
  static MotionEvent event(int action,int id,float x,float y){
   return new MotionEvent(action,0,new int[]{id},new float[]{x},new float[]{y});
  }
- static void touch(View key,int action,int id){check(key.dispatchTouchEvent(event(action,id,5,5)),"touch consumed");}
- static void enable(GameActivity game){
-  key(game,"游戏设置，拖动可移动，点击展开").performClick();
-  View row=find(Dialog.latest.content,"显示触屏按键（方向／空格／Ctrl）");
-  check(row!=null,"settings exposes touch-panel toggle");row.performClick();
+ static void touch(VirtualGamepadView pad,int action,int id,String name){
+  TouchInputRouter.Control c=control(pad,name);
+  check(pad.dispatchTouchEvent(event(action,id,c.x,c.y)),"touch consumed "+name);
  }
- static GameActivity launch(){
-  GameActivity game=new GameActivity();game.onCreate(new Bundle());game.onResume();game.onWindowFocusChanged(true);return game;
+ static void position(VirtualGamepadView pad,int action,int id,float x,float y){
+  check(pad.dispatchTouchEvent(event(action,id,x,y)),"position touch consumed");
+ }
+ static void configure(GameActivity game,String preset){
+  game.getSharedPreferences("game-overlay",0).edit().putString("landscape-preset",preset).apply();
+  panel(game.content).configure(preset,1,.55f,false);
  }
  public static void main(String[] args)throws Exception{
-  GameActivity game=launch();
-  check(find(game.content,"方向键上")==null,"touch panel starts optional");
-  enable(game);expect();
-  String[] labels={"方向键上","回车键，确认","空格键","按住 Ctrl 快进，松开停止","方向键左","方向键下","方向键右","Shift 键，按住生效",
-    "PSP L，按住可组合方向键","PSP R，按住可组合方向键","PSP 三角","PSP 方块","PSP 圆圈","PSP 叉","PSP START","PSP SELECT"};
-  int[] keys={19,66,62,113,21,20,22,59,45,51,47,29,54,52,61,67};
-  for(int i=0;i<labels.length;i++){
-   View control=key(game,labels[i]);
-   touch(control,0,1);check(control.isPressed(),"pressed visual follows down");expect("down:"+keys[i]);
-   touch(control,1,1);check(!control.isPressed(),"pressed visual clears on release");expect("up:"+keys[i]);
-   control.performClick();expect("down:"+keys[i],"up:"+keys[i]);
-   touch(control,0,2);touch(control,3,2);expect("down:"+keys[i],"up:"+keys[i]);
-   check(!control.isPressed(),"cancel clears pressed visual");
+  GameActivity game=launch();check(panel(game.content)==null,"touch panel starts optional");
+  drawer(game);row("显示触屏按键（PSP）");expect();
+  VirtualGamepadView pad=panel(game.content);check(pad!=null,"real gamepad view attached");
+  check(pad.router.controls.length==6,"default reader preset retains six controls");
+  check(!pad.dispatchTouchEvent(event(0,100,640,200)),"empty canvas passes to SDL touch");
+  int[] noopInvalidations=new int[3],prematureReleases=new int[2];
+  touch(pad,0,81,"reader2");expect("down:51");
+  int invalidations=pad.invalidations;
+  for(int n=0;n<500;n++)pad.configure("reader_bar",1,.55f,false);
+  noopInvalidations[0]=pad.invalidations-invalidations;prematureReleases[0]=SDLActivity.keyEvents.size();
+  pad.releaseAll();SDLActivity.keyEvents.clear();
+  touch(pad,0,82,"reader2");expect("down:51");
+  View layer=game.content.children.get(0);invalidations=pad.invalidations;
+  for(int n=0;n<500;n++)layer.layoutListener.onLayoutChange(layer,0,0,1280,720,0,0,1280,720);
+  noopInvalidations[1]=pad.invalidations-invalidations;prematureReleases[1]=SDLActivity.keyEvents.size();
+  pad.releaseAll();SDLActivity.keyEvents.clear();
+  touch(pad,0,83,"reader2");expect("down:51");invalidations=pad.invalidations;
+  for(int n=0;n<500;n++)touch(pad,2,83,"reader2");
+  noopInvalidations[2]=pad.invalidations-invalidations;pad.releaseAll();SDLActivity.keyEvents.clear();
+  System.out.println("Input optimization metrics: {\"events_per_case\":500,\"unchanged_config_invalidations\":"+noopInvalidations[0]+
+   ",\"unchanged_layout_invalidations\":"+noopInvalidations[1]+",\"unchanged_move_invalidations\":"+noopInvalidations[2]+
+   ",\"configure_premature_key_releases\":"+prematureReleases[0]+",\"layout_premature_key_releases\":"+prematureReleases[1]+"}");
+  String[] reader={"reader0","reader1","reader2","reader3","reader4"};
+  int[] readerKeys={47,67,51,52,29};
+  for(int n=0;n<reader.length;n++){
+   touch(pad,0,1,reader[n]);expect("down:"+readerKeys[n]);
+   touch(pad,2,1,reader[n]);expect();touch(pad,1,1,reader[n]);expect("up:"+readerKeys[n]);
+   touch(pad,0,2,reader[n]);touch(pad,3,2,reader[n]);expect("down:"+readerKeys[n],"up:"+readerKeys[n]);
+   check(pad.router.activePointers()==0,"cancel clears pointer ownership");
   }
-  View pspL=key(game,labels[8]),pspDown=key(game,labels[5]);
-  touch(pspL,0,11);touch(pspDown,0,12);expect("down:45","down:20");
-  touch(pspL,2,11);touch(pspDown,2,12);expect();
-  touch(pspL,1,11);expect("up:45");touch(pspDown,1,12);expect("up:20");
-  touch(pspL,0,11);touch(pspDown,0,12);expect("down:45","down:20");
-  game.onWindowFocusChanged(false);released(45,20);
-  game.onWindowFocusChanged(true);touch(pspL,2,11);touch(pspDown,1,12);touch(pspL,1,11);expect();
-  View ctrl=key(game,labels[3]),space=key(game,labels[2]),shift=key(game,labels[7]),left=key(game,labels[4]);
-  touch(ctrl,0,1);touch(ctrl,2,1);touch(ctrl,2,1);expect("down:113");
-  touch(space,0,2);touch(space,1,2);expect("down:62","up:62");
-  touch(ctrl,1,1);expect("up:113");
-  touch(ctrl,0,3);touch(shift,0,4);expect("down:113","down:59");
-  touch(ctrl,3,3);expect("up:113");touch(shift,1,4);expect("up:59");
-  touch(ctrl,0,5);
-  ctrl.dispatchTouchEvent(event(2,5,-1,5));expect("down:113","up:113");
-  touch(ctrl,2,5);touch(ctrl,1,5);expect();
-  touch(ctrl,0,5);ctrl.dispatchTouchEvent(event(2,99,5,5));expect("down:113","up:113");
-  touch(ctrl,1,99);expect();
-  touch(ctrl,0,5);
-  ctrl.dispatchTouchEvent(new MotionEvent(5,1,new int[]{5,6},new float[]{5,5},new float[]{5,5}));
-  ctrl.dispatchTouchEvent(new MotionEvent(6,1,new int[]{5,6},new float[]{5,5},new float[]{5,5}));
-  expect("down:113");touch(ctrl,1,5);expect("up:113");
-  touch(ctrl,0,5);
-  ctrl.dispatchTouchEvent(new MotionEvent(6,0,new int[]{5,6},new float[]{5,5},new float[]{5,5}));
-  expect("down:113","up:113");touch(ctrl,1,6);expect();
+  touch(pad,0,1,"l");touch(pad,1,1,"l");expect("down:45");
+  check((pad.router.rawHeld()&TouchInputRouter.L)!=0,"L remains latched after up");
+  touch(pad,0,2,"l");touch(pad,1,2,"l");expect("up:45");
+  touch(pad,0,1,"reader2");TouchInputRouter.Control r=control(pad,"reader2");
+  position(pad,2,1,r.x-r.radius*2,r.y);expect("down:51","up:51");
+  touch(pad,2,1,"reader2");touch(pad,1,1,"reader2");expect();
 
-  game.dispatchKeyEvent(new KeyEvent(0,113,7,257,0,0,false));touch(ctrl,0,1);expect("down:113");
-  touch(ctrl,1,1);expect();
-  game.dispatchKeyEvent(new KeyEvent(1,113,7,257,0,0,false));expect("up:113");
-  touch(ctrl,0,1);game.dispatchKeyEvent(new KeyEvent(0,113,7,257,0,0,false));expect("down:113");
-  game.dispatchKeyEvent(new KeyEvent(1,113,7,257,0,0,false));expect();touch(ctrl,1,1);expect("up:113");
-  game.dispatchKeyEvent(new KeyEvent(0,113,7,257,0,0,false));touch(ctrl,0,1);expect("down:113");
-  game.inputManager.listener.onInputDeviceRemoved(7);expect();touch(ctrl,1,1);expect("up:113");
-  game.dispatchKeyEvent(new KeyEvent(0,113,7,257,0,0,false));touch(ctrl,0,1);expect("down:113");
-  key(game,"收起").performClick();expect();
-  game.dispatchKeyEvent(new KeyEvent(1,113,7,257,0,0,false));expect("up:113");enable(game);
+  configure(game,"psp_handheld");expect();
+  String[] names={"triangle","circle","cross","square","r","select","start"};
+  int[] keys={47,54,52,29,51,67,61};
+  for(int n=0;n<names.length;n++){
+   touch(pad,0,1,names[n]);expect("down:"+keys[n]);
+   touch(pad,2,1,names[n]);expect();touch(pad,1,1,names[n]);expect("up:"+keys[n]);
+   touch(pad,0,2,names[n]);touch(pad,3,2,names[n]);expect("down:"+keys[n],"up:"+keys[n]);
+  }
+  TouchInputRouter.Control d=control(pad,"dpad");
+  float[][] offsets={{0,-.8f},{.8f,0},{0,.8f},{-.8f,0}};int[] dirs={19,22,20,21};
+  for(int n=0;n<dirs.length;n++){
+   position(pad,0,3,d.x+d.radius*offsets[n][0],d.y+d.radius*offsets[n][1]);expect("down:"+dirs[n]);
+   position(pad,1,3,d.x+d.radius*offsets[n][0],d.y+d.radius*offsets[n][1]);expect("up:"+dirs[n]);
+  }
+  position(pad,0,3,d.x-d.radius*.6f,d.y-d.radius*.6f);expect("down:19","down:21");
+  position(pad,2,3,d.x+d.radius*.8f,d.y);expect("up:19","up:21","down:22");
+  position(pad,1,3,d.x,d.y);expect("up:22");
+  touch(pad,0,11,"l");touch(pad,1,11,"l");expect("down:45");
+  position(pad,0,12,d.x,d.y+d.radius*.8f);expect("down:20");
+  check((pad.router.rawHeld()&(TouchInputRouter.L|TouchInputRouter.DOWN))==(TouchInputRouter.L|TouchInputRouter.DOWN),"latched L plus held Down");
+  game.onWindowFocusChanged(false);released(45,20);check(pad.router.activePointers()==0&&pad.router.rawHeld()==0,"focus clears all contacts and latch");
+  game.onWindowFocusChanged(true);position(pad,2,12,d.x,d.y+d.radius*.8f);position(pad,1,12,d.x,d.y);expect();
 
-  touch(ctrl,0,1);touch(shift,0,2);touch(space,0,3);expect("down:113","down:59","down:62");
-  game.onWindowFocusChanged(false);released(113,59,62);
-  check(!ctrl.isPressed()&&!shift.isPressed()&&!space.isPressed(),"focus loss clears touch ownership");
-  game.onWindowFocusChanged(true);touch(ctrl,2,1);touch(ctrl,1,1);expect();
-  touch(ctrl,0,1);touch(shift,0,2);expect("down:113","down:59");
-  game.onPause();released(113,59);game.onResume();touch(ctrl,2,1);touch(ctrl,1,1);expect();
-  touch(ctrl,0,1);expect("down:113");
-  key(game,"游戏设置，拖动可移动，点击展开").performClick();expect("up:113");
-  check(!ctrl.isPressed(),"opening drawer cancels held touchscreen Ctrl");
-  touch(ctrl,0,2);check(!ctrl.isPressed(),"blocked touch cannot retain pressed state");touch(ctrl,1,2);expect();
-  find(Dialog.latest.content,"返回游戏").performClick();touch(ctrl,2,2);touch(ctrl,1,2);expect();
+  TouchInputRouter.Control tri=control(pad,"triangle"),cross=control(pad,"cross");
+  touch(pad,0,5,"triangle");
+  pad.dispatchTouchEvent(new MotionEvent(5,1,new int[]{5,6},new float[]{tri.x,cross.x},new float[]{tri.y,cross.y}));
+  expect("down:47","down:52");
+  pad.dispatchTouchEvent(new MotionEvent(6,0,new int[]{5,6},new float[]{tri.x,cross.x},new float[]{tri.y,cross.y}));expect("up:47");
+  touch(pad,1,6,"cross");expect("up:52");
+  game.dispatchKeyEvent(new KeyEvent(0,51,7,257,0,0,false));touch(pad,0,1,"r");expect("down:51");
+  touch(pad,1,1,"r");expect();game.dispatchKeyEvent(new KeyEvent(1,51,7,257,0,0,false));expect("up:51");
+  touch(pad,0,1,"r");game.dispatchKeyEvent(new KeyEvent(0,51,7,257,0,0,false));expect("down:51");
+  game.inputManager.listener.onInputDeviceRemoved(7);expect();touch(pad,1,1,"r");expect("up:51");
 
-  touch(ctrl,0,1);expect("down:113");key(game,"收起").performClick();expect("up:113");
-  check(!ctrl.isPressed(),"hiding panel releases keys");
-  touch(ctrl,0,2);touch(ctrl,1,2);ctrl.performClick();expect();
-  enable(game);touch(left,0,3);touch(left,1,3);expect("down:21","up:21");
-  touch(ctrl,0,1);touch(space,0,2);expect("down:113","down:62");game.requestExit();released(113,62);
-  touch(ctrl,0,3);touch(ctrl,1,3);expect();AlertDialog.latest.cancel();
-  touch(ctrl,2,3);touch(ctrl,1,3);expect();
-  touch(ctrl,0,4);expect("down:113");game.requestExit();expect("up:113");
-  AlertDialog.latest.confirm();touch(ctrl,0,5);touch(ctrl,1,5);expect();
-  game.onDestroy();expect();
+  touch(pad,0,1,"r");touch(pad,0,2,"triangle");expect("down:51","down:47");
+  game.onPause();released(51,47);game.onResume();touch(pad,2,1,"r");touch(pad,1,1,"r");expect();
+  touch(pad,0,1,"r");expect("down:51");drawer(game);expect("up:51");
+  touch(pad,0,2,"r");touch(pad,1,2,"r");expect();row("返回游戏");
+  touch(pad,0,1,"r");expect("down:51");drawer(game);expect("up:51");row("隐藏触屏按键");
+  check(pad.getVisibility()==View.GONE&&pad.router.rawHeld()==0,"hiding releases controls");
+  check(!pad.dispatchTouchEvent(event(0,1,r.x,r.y)),"hidden view cannot receive contacts");expect();
+  drawer(game);row("显示触屏按键（PSP）");expect();
+  configure(game,"canvas_only");check(pad.router.controls.length==0,"canvas-only creates no hit regions");
+  check(!pad.dispatchTouchEvent(event(0,1,50,50)),"canvas-only passes all touch through");
+  configure(game,"psp_handheld");
+  pad.configure("psp_handheld",1,.55f,true);touch(pad,0,1,"circle");touch(pad,1,1,"circle");expect("down:52","up:52");
+  pad.configure("psp_handheld",1,.55f,false);
+  touch(pad,0,1,"r");touch(pad,0,2,"triangle");expect("down:51","down:47");game.requestExit();released(51,47);
+  touch(pad,0,3,"r");touch(pad,1,3,"r");expect();AlertDialog.latest.cancel();
+  touch(pad,0,4,"r");expect("down:51");game.requestExit();expect("up:51");
+  AlertDialog.latest.confirm();touch(pad,0,5,"r");touch(pad,1,5,"r");expect();game.onDestroy();expect();
   check(game.content.children.isEmpty(),"overlay layer detached");
-  check(GameBridge.keys==0&&GameBridge.commands==0,"touch holds use SDL rather than one-shot bridge");
-  check(GameTouchKeys.consume()==0,"hold path does not leak into old eight-key protocol");
-  GameActivity restored=launch();check(find(restored.content,"方向键上")!=null,"panel preference restored");
-  View restoredCtrl=key(restored,labels[3]);touch(restoredCtrl,0,1);expect("down:113");
-  restored.onDestroy();expect("up:113");restoredCtrl.performClick();expect();
+  check(GameBridge.keys==0&&GameBridge.commands==0,"held controls use SDL key ownership rather than one-shot bridge");
+  check(GameTouchKeys.consume()==0,"touch holds do not leak into obsolete protocol");
+  GameActivity restored=launch();VirtualGamepadView other=panel(restored.content);
+  check(other!=null&&other.getVisibility()==View.VISIBLE,"panel preference restored");
+  check(control(other,"r")!=null,"preset preference restored");
+  touch(other,0,1,"r");expect("down:51");restored.onDestroy();expect("up:51");
   System.out.println("Touch controls checks: "+checks);
  }
 }"""
@@ -288,6 +365,7 @@ def main() -> None:
     parser.add_argument("--java", type=Path, help="JDK home; default uses the project toolchain report")
     parser.add_argument("--sdk", type=Path, help="Android SDK root")
     parser.add_argument("--sdl-jar", type=Path, help="Existing SDL3 Java classes jar")
+    parser.add_argument("--before", action="store_true", help="Run the identical workload against archived overlay sources before this optimization")
     args = parser.parse_args()
     stubs = stubs_from(ROOT / "scripts/analysis/test_android_exit_lifecycle.py")
     stubs.pop("org/majiro/player/ExitLifecycleTest.java")
@@ -302,7 +380,8 @@ def main() -> None:
 """)
     stubs["android/app/Activity.java"] = activity
     stubs["android/app/AlertDialog.java"] = stubs["android/app/AlertDialog.java"].replace(
-        "public AlertDialog create(){return d;}", "public AlertDialog create(){return d;}public AlertDialog show(){d.show();return d;}")
+        "public AlertDialog create(){return d;}",
+        "public Builder setItems(String[] labels,android.content.DialogInterface.OnClickListener selected){return this;}public AlertDialog create(){return d;}public AlertDialog show(){d.show();return d;}")
     stubs["org/majiro/player/GameBridge.java"] = stubs["org/majiro/player/GameBridge.java"].replace(
         "public static void requestOriginalMenu()", """public static String translationMode(){return "original";}
  public static boolean applyTextMode(String mode){return true;}
@@ -317,7 +396,15 @@ def main() -> None:
         path.write_text(text, encoding="utf8")
         files.append(path)
     production = [ROOT / "player/android/src/org/majiro/player" / name for name in (
-        "GameActivity.java", "GameSettingsOverlay.java", "GameTouchKeys.java", "GameWindowCommands.java")]
+        "GameActivity.java", "GameSettingsOverlay.java", "GameTouchKeys.java", "GameWindowCommands.java",
+        "VirtualGamepadView.java", "TouchInputRouter.java")]
+    if args.before:
+        before_dir=ROOT/"archive/2026-12/20261203_render_followup/input_before"
+        before_dir.mkdir(parents=True,exist_ok=True)
+        for name in ("GameSettingsOverlay.java","VirtualGamepadView.java"):
+            original=ROOT/"archive/2026-12/20261203_render_followup"/("20261203_"+name[:-5]+".before.java")
+            target=before_dir/name;target.write_bytes(original.read_bytes())
+        production=[before_dir/path.name if (before_dir/path.name).exists() else path for path in production]
     files.extend(production)
     tools = ({"java": str(args.java), "sdk": str(args.sdk)} if args.java and args.sdk else
              read_json(ROOT / "reports/android_toolchain.json"))
@@ -351,21 +438,23 @@ def main() -> None:
     ])
     report = {
         "status": "passed", "timestamp": timestamp(),
+        "comparison_side": "before" if args.before else "after",
+        "optimization_metrics": __import__("json").loads(re.search(r"Input optimization metrics: (\{.*\})",results["jvm"])[1]),
         "jvm_checks": int(re.search(r"checks: (\d+)", results["jvm"])[1]),
         "android_sdk_api_compile": "passed", "new_jni_protocol": False,
         "scope": "Real GameActivity and GameSettingsOverlay UI handlers with deterministic multi-pointer events; targeted Android/SDL API compilation.",
-        "touch_keys": ["Up", "Enter", "Space", "Ctrl", "Left", "Down", "Right", "Shift",
-                       "PSP L", "PSP R", "Triangle", "Square", "Circle", "Cross", "Start", "Select"],
-        "psp_combination": "L+Down: true independent down/hold/up; focus loss releases both",
-        "release_cases": ["up", "cancel", "slide outside", "missing pointer", "primary pointer up",
+        "touch_keys": ["Up", "Left", "Down", "Right", "PSP L latch", "PSP R", "Triangle", "Square", "Circle", "Cross", "Start", "Select"],
+        "psp_combination": "Latched L+Down: independent pointer ownership; focus loss releases both",
+        "presets": ["reader_bar", "psp_handheld", "canvas_only"],
+        "release_cases": ["up", "cancel", "slide outside", "primary pointer up",
                           "hide", "focus loss", "pause", "drawer", "exit confirmation", "destroy"],
-        "source_sha256": {path.relative_to(ROOT).as_posix(): sha256(path) for path in
-                          [*production, ROOT / "scripts/analysis/test_android_exit_lifecycle.py", Path(__file__)]},
         "evidence": str(folder.relative_to(ROOT)), "device_accessed": False, "apk_built": False,
         "limitations": ["Real Android hit testing, multitouch delivery across overlay and SDL surface, button geometry and game pacing require unified tablet acceptance."],
     }
-    write_json(ROOT / "reports/android_touch_keys_tests.json", report)
+    write_json(ROOT / ("reports/android_touch_keys_before.json" if args.before else "reports/android_touch_keys_tests.json"), report)
     write_json(folder / (folder.name[:8] + "_android_touch_keys_tests.json"), report)
+    for generated in folder.rglob("*.class"):
+        generated.unlink()
     print(f"Touch controls: passed; {report['jvm_checks']} JVM checks; Android API compile passed; no APK")
 
 

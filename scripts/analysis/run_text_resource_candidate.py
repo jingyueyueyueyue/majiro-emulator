@@ -55,7 +55,7 @@ def native_build(formal, folder):
         ("int storage(lua_State* state)", "int dialog("),
     ]
     declarations = (
-        "void verify_text_resource(const std::string&,const std::vector<uint8_t>&,const majiro::TextSource&);\n"
+        "void verify_text_resource(const std::string&,const std::vector<uint8_t>&,const majiro::TextSource&,const std::string* = nullptr);\n"
         "std::string decode_source(const std::vector<uint8_t>&,const majiro::TextSource&);\n"
     )
     selected = declarations + "\n".join(host[host.index(a):host.index(b, host.index(a))] for a, b in spans)
@@ -172,7 +172,9 @@ def synthetic_checks(binary, folder, real_plans):
     online_test = r"""
       local T=module('runtime/majiro_translation.lua')
       local json=module('runtime/majiro_json.lua');local codec=module('runtime/majiro_codec.lua')
-      local source=HOST.script('start.mjo');local before=codec.encode(source)
+      local source=HOST.script('start.mjo')
+      if source.materialize then source:materialize()end
+      local before=codec.encode(codec.clone(source))
       local submitted={}
       local api=T.new{mode='online',game=RES.identity('source'),json=json,
         hash=function(value)return HOST.storage('sha256\n'..value):sub(4)end,
@@ -188,7 +190,7 @@ def synthetic_checks(binary, folder, real_plans):
       assert(#submitted==1 and submitted[1].text==source.code[1][3])
       assert(submitted[1].id:match('^dialogue%-v3%-original:'))
       assert(api.display(vm,source.code[1][3])=='display translated')
-      assert(codec.encode(source)==before)
+      assert(codec.encode(codec.clone(source))==before)
       source.text_origin='cp936'
       assert(not pcall(api.scan,source,1,2,vm))
       local data=module('runtime/majiro_text_resources.lua')

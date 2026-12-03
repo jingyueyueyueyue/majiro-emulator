@@ -61,13 +61,11 @@ def main():
 #include <fstream>
 #include <cassert>
 #include <iostream>
+#include <memory>
+#include <string>
 extern "C" {
 #include "lua.h"
-void lua_createtable(lua_State*,int,int){}
-void lua_pushnumber(lua_State*,lua_Number){}
-void lua_pushlstring(lua_State*,const char*,size_t){}
-void lua_rawseti(lua_State*,int,int){}
-void lua_setfield(lua_State*,int,const char*){}
+#include "lauxlib.h"
 }
 int main(int argc,char**argv){
     for(unsigned value=0;value<=65535;++value){
@@ -92,26 +90,55 @@ int main(int argc,char**argv){
     auto decode=[&](const std::vector<uint8_t>& bytes){
         ++decodes;return std::string(bytes.begin(),bytes.end());
     };
-    majiro::push_script(nullptr,"fixture",script,std::string(64,'a'),decode);
+    std::unique_ptr<lua_State,decltype(&lua_close)> state(luaL_newstate(),lua_close);
+    assert(state);
+    auto* lua=state.get();
+    auto first_row=[&]{
+        lua_getfield(lua,-1,"code");
+        assert(lua_isuserdata(lua,-1));
+        lua_pushinteger(lua,1);lua_gettable(lua,-2);
+        assert(lua_istable(lua,-1));
+        lua_rawgeti(lua,-1,3);
+        assert(std::string(lua_tostring(lua,-1))=="abc");
+        lua_pop(lua,3);
+    };
+    majiro::push_script(lua,"fixture",script,std::string(64,'a'),decode);
+    assert(decodes==0); // CompactCode decodes lazily on first row access.
+    first_row();assert(decodes==1);
+    first_row();assert(decodes==1); // The cached row is reused.
+    lua_pop(lua,1);
+    majiro::push_script(lua,"fixture",script,std::string(64,'a'),decode);
     assert(decodes==1);
-    majiro::push_script(nullptr,"fixture",script,std::string(64,'a'),decode);
-    assert(decodes==2); // decoding cache is scoped to one load/source.
-    std::cout<<"{\"opcode_values\":65536,\"ascii_cases\":29,\"string_decode_checks\":2}";
+    first_row();assert(decodes==2); // A load/source owns its own row cache.
+    first_row();assert(decodes==2);
+    lua_pop(lua,1);
+    std::cout<<"{\"opcode_values\":65536,\"ascii_cases\":29,\"string_decode_checks\":6}";
 }
 ''',encoding="utf8")
     env=msvc_environment()
     compiler=Path(env["VCTOOLSINSTALLDIR"])/"bin/Hostx64/x64/cl.exe"
     executable=folder/"startup_checks.exe"
-    for label,command in (
+    # Exercise the actual Lua C API and CompactCode userdata. Compile the pinned
+    # Lua sources into this disposable test only; keep no desktop Lua cache.
+    lua_root=ROOT/"references/player/lua/src"
+    lua_sources=sorted(path for path in lua_root.glob("*.c")
+                       if path.name not in {"lua.c","luac.c","print.c"})
+    assert lua_sources,"pinned Lua sources unavailable"
+    try:
+      for label,command in (
         ("compile",[str(compiler),"/nologo","/O2","/EHsc","/std:c++20","/utf-8",
                     "/I"+str(generated),"/I"+str(ROOT/"player/core"),
-                    "/I"+str(ROOT/"references/player/lua/src"),str(source),
+                    "/I"+str(lua_root),str(source),
                     str(ROOT/"player/core/lua_script.cpp"),str(ROOT/"player/core/majiro_core.cpp"),
+                    *map(str,lua_sources),
                     "/Fo"+str(folder)+os.sep,"/Fe"+str(executable)]),
         ("run",[str(executable),str(folder/"repeated.mjo")])):
         result=subprocess.run(command,cwd=folder,env=env,capture_output=True,timeout=60)
         (folder/(label+".txt")).write_bytes(result.stdout+result.stderr)
         if result.returncode:raise RuntimeError(label+" failed: "+str(folder/(label+".txt")))
+    finally:
+        for path in (*folder.glob("*.obj"),executable):
+            path.unlink(missing_ok=True)
     report=json.loads(result.stdout)
     workspace=next((parent for parent in ROOT.parents if (parent/"recovered").is_dir()),ROOT.parent)
     baseline=workspace/"archive/2026-11/20261117_startup_baseline_majiro_probe.exe"

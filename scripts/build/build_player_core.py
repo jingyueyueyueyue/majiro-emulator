@@ -31,7 +31,7 @@ def msvc_environment():
 
 
 def core_inputs():
-    paths={*(ROOT/"player/core").glob("*.cpp"),*(ROOT/"player/core").glob("*.hpp"),
+    paths={*(ROOT/"player/core").glob("*.cpp"),*(ROOT/"player/core").glob("*.hpp"),*(ROOT/"player/core").glob("*.inc"),
            ROOT/"player/android/native_bridge.cpp",ROOT/"references/majiro-py/opcodes.py",
            ROOT/"scripts/build/build_player_core.py"}
     return {path.relative_to(ROOT).as_posix():sha256(path)for path in sorted(paths)}

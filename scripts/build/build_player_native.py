@@ -16,7 +16,9 @@ def build():
     receipt = ROOT / "reports/player_native_build.json"
     inputs={path.relative_to(ROOT).as_posix():sha256(path)for path in
             (source,ROOT/"player/core/screen_view.hpp",ROOT/"player/core/page_checkpoint.hpp",
-             ROOT/"player/core/pixel_blend.hpp",ROOT/"player/core/text_shadow.hpp",ROOT/"player/core/psp_projected_quad.hpp",ROOT/"player/core/psp_runtime_data.hpp")}
+             ROOT/"player/core/pixel_blend.hpp",ROOT/"player/core/text_shadow.hpp",ROOT/"player/core/psp_projected_quad.hpp",ROOT/"player/core/psp_runtime_data.hpp",
+             ROOT/"player/core/pixel_command.hpp",ROOT/"player/core/screen_present.hpp",ROOT/"player/core/pixel_effects.hpp",ROOT/"player/core/portable_pixels.hpp",
+             ROOT/"player/core/standard_platform_clock.hpp",ROOT/"player/core/display_list.hpp",ROOT/"player/core/majiro_image.hpp")}
     identity=hashlib.sha256(json.dumps(inputs,sort_keys=True).encode("utf-8")).hexdigest()[:16]
     output=ROOT/"resources/player/native"/("majiro_pixels_"+identity+".dll")
     manifest=ROOT/"player/runtime/player_native_library.lua"
@@ -52,6 +54,8 @@ def build():
     (evidence / "20261108_compile.txt").write_bytes(result.stdout + result.stderr)
     if result.returncode:
         raise RuntimeError(f"native compilation failed: {evidence}")
+    if any(not (ROOT/name).is_file() or sha256(ROOT/name)!=value for name,value in inputs.items()):
+        raise RuntimeError(f"native inputs changed during compilation: {evidence}")
     try:
         atomic_bytes(output, executable.read_bytes())
     finally:

@@ -59,10 +59,19 @@ public:
         if(stop_)throw std::runtime_error("owner executor stopped");
         owner_tasks_.push_back(std::move(task));changed_.notify_all();
     }
-    void run(std::function<void()> work){
+    void run(std::function<void()> work,std::function<void()> parallel_owner={}){
         std::unique_lock lock(mutex_);
         if(!is_owner()||!done_)throw std::runtime_error("overlapping logic tick");
         done_=false;failure_=nullptr;run_us=wait_us=0;work_=std::move(work);changed_.notify_all();
+        // The owner presents the previous immutable submission while this
+        // worker computes the next tick. Service dependent owner calls below.
+        if(parallel_owner){
+            lock.unlock();
+            try{parallel_owner();}catch(...){
+                lock.lock();if(!failure_)failure_=std::current_exception();lock.unlock();
+            }
+            lock.lock();
+        }
         while(!done_||!owner_tasks_.empty()){
             changed_.wait(lock,[&]{return done_||!owner_tasks_.empty();});
             if(owner_tasks_.empty())continue;

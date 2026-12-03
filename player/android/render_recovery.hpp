@@ -1,6 +1,7 @@
 #pragma once
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
@@ -9,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <optional>
+#include <utility>
 #include "gpu_display.hpp"
 
 namespace majiro::android_host {
@@ -30,8 +32,34 @@ class TextureCache {
     SDL_Texture* texture_ = nullptr;
     int width_ = 0, height_ = 0;
     bool dirty_ = true;
-    // A zero row count means a pending upload must restore the entire texture.
-    SDL_Rect rows_{};
+    // Zero regions means a pending upload must restore the entire texture.
+    // Bound driver calls and storage even for fragmented CPU effects.
+    std::array<SDL_Rect, 16> regions_{};
+    size_t region_count_ = 0;
+    void add_region(SDL_Rect area) {
+        if (dirty_ && !region_count_) return;
+        if (region_count_) {
+            auto& previous = regions_[region_count_ - 1];
+            if (previous.y + previous.h == area.y && previous.x == area.x && previous.w == area.w) {
+                previous.h += area.h;
+                dirty_ = true;
+                return;
+            }
+        }
+        if (region_count_ == regions_.size()) {
+            int left = area.x, top = area.y, right = area.x + area.w, bottom = area.y + area.h;
+            for (size_t i = 0; i < region_count_; ++i) {
+                left = std::min(left, regions_[i].x); top = std::min(top, regions_[i].y);
+                right = std::max(right, regions_[i].x + regions_[i].w);
+                bottom = std::max(bottom, regions_[i].y + regions_[i].h);
+            }
+            regions_[0] = {left, top, right - left, bottom - top};
+            region_count_ = 1; dirty_ = true;
+            return;
+        }
+        regions_[region_count_++] = area;
+        dirty_ = true;
+    }
 public:
     uint64_t uploads = 0, creations = 0, uploaded_bytes = 0;
     TextureCache() = default;
@@ -39,7 +67,8 @@ public:
     TextureCache& operator=(const TextureCache&) = delete;
     SDL_Texture* get() const { return texture_; }
     bool dirty() const { return dirty_; }
-    void changed() { dirty_ = true; rows_ = {}; }
+    void consumed() { dirty_ = false; region_count_ = 0; }
+    void changed() { dirty_ = true; region_count_ = 0; }
     bool changed_frame(int width, int height, const std::vector<uint8_t>& previous,
                        const std::vector<uint8_t>& next) {
         validate_rgba(width, height, next);
@@ -55,13 +84,64 @@ public:
         if (top == bottom) return false;
         while (bottom > top + 1 && same_row(bottom - 1)) --bottom;
         if (!texture_ || width != width_ || height != height_) changed();
-        else if (!dirty_ || rows_.h) {
-            if (dirty_) {
-                top = std::min(top, rows_.y);
-                bottom = std::max(bottom, rows_.y + rows_.h);
+        else if (!dirty_ || region_count_) {
+            if (!dirty_) region_count_ = 0;
+            // A broad effect should keep the inexpensive old band upload.
+            // Inspect three rows before paying for sparse-region discovery.
+            const auto span = [&](int y) {
+                const auto offset = size_t(y) * pitch;
+                int left = 0, right = width;
+                while (left + 64 <= right && std::memcmp(previous.data() + offset + size_t(left) * 4,
+                        next.data() + offset + size_t(left) * 4, 256) == 0) left += 64;
+                while (left < right && std::memcmp(previous.data() + offset + size_t(left) * 4,
+                        next.data() + offset + size_t(left) * 4, 4) == 0) ++left;
+                while (right - 64 >= left && std::memcmp(previous.data() + offset + size_t(right - 64) * 4,
+                        next.data() + offset + size_t(right - 64) * 4, 256) == 0) right -= 64;
+                while (right > left && std::memcmp(previous.data() + offset + size_t(right - 1) * 4,
+                        next.data() + offset + size_t(right - 1) * 4, 4) == 0) --right;
+                return std::pair<int,int>{left, right};
+            };
+            bool broad = bottom - top >= 3;
+            for (int sample = 1; broad && sample <= 3; ++sample) {
+                const int y = top + (bottom - top - 1) * sample / 4;
+                if (same_row(y)) { broad = false; break; }
+                const auto bounds = span(y);
+                broad = (bounds.second - bounds.first) * 4 >= width * 3;
             }
-            rows_ = {0, top, width, bottom - top};
-            dirty_ = true;
+            if (broad) add_region({0, top, width, bottom - top});
+            else {
+            int prior_changed_rows = 32;
+            for (int band = top; band < bottom; band += 32) {
+                const int band_end = std::min(band + 32, bottom);
+                // Large untouched gaps between UI panels are one bulk compare.
+                // Sparse one-row effects retain the cheaper row scan instead
+                // of repeatedly reading half a band to locate one pixel.
+                const auto offset = size_t(band) * pitch;
+                if (prior_changed_rows >= 8 && std::memcmp(previous.data() + offset,
+                    next.data() + offset, size_t(band_end - band) * pitch) == 0) continue;
+                int left = width, right = 0, first = bottom, last = top;
+                int changed_rows = 0;
+                for (int y = band; y < band_end; ++y) {
+                    if (same_row(y)) continue;
+                    ++changed_rows;
+                    const auto offset = size_t(y) * pitch;
+                    // Once a band has bounds, only changes outside those bounds
+                    // can enlarge its upload. Bulk prefix/suffix comparisons
+                    // avoid rediscovering the same glyph/sprite edge per row.
+                    if (right <= left ||
+                        (left && std::memcmp(previous.data() + offset, next.data() + offset, size_t(left) * 4) != 0) ||
+                        (right < width && std::memcmp(previous.data() + offset + size_t(right) * 4,
+                            next.data() + offset + size_t(right) * 4, size_t(width - right) * 4) != 0)) {
+                        const auto bounds = span(y);
+                        left = std::min(left, bounds.first); right = std::max(right, bounds.second);
+                    }
+                    first = std::min(first, y); last = y + 1;
+                }
+                prior_changed_rows = changed_rows;
+                if (right > left) add_region({left, first, right - left, last - first});
+                if (dirty_ && !region_count_) break;
+            }
+            }
         }
         return true;
     }
@@ -95,13 +175,17 @@ public:
             changed();
         }
         if (dirty_) {
-            const auto* region = rows_.h ? &rows_ : nullptr;
-            const auto* pixels = bytes.data() + size_t(rows_.y) * width * 4;
-            if (!SDL_UpdateTexture(texture_, region, pixels, width * 4))
-                return failed("SDL_UpdateTexture");
-            ++uploads;
-            uploaded_bytes += uint64_t(width) * (region ? region->h : height) * 4;
+            const auto count = region_count_ ? region_count_ : 1;
+            for (size_t i = 0; i < count; ++i) {
+                const auto* region = region_count_ ? &regions_[i] : nullptr;
+                const auto* pixels = bytes.data() + (region ? (size_t(region->y) * width + region->x) * 4 : 0);
+                if (!SDL_UpdateTexture(texture_, region, pixels, width * 4))
+                    return failed("SDL_UpdateTexture");
+                ++uploads;
+                uploaded_bytes += region ? uint64_t(region->w) * region->h * 4 : uint64_t(width) * height * 4;
+            }
             dirty_ = false;
+            region_count_ = 0;
         }
         return true;
     }
@@ -118,13 +202,25 @@ class Presentation {
     bool scene_available_ = false, video_available_ = false;
     SDL_FRect movie_rect_{};
     std::optional<majiro::render::DisplayList> list_;
+    std::vector<uint8_t> list_pixels_;
+    bool list_cpu_fallback_ = false, list_on_screen_ = false;
+    uint64_t software_revision_ = 0;
+    bool native_failed_ = false;
 public:
     ResidentDisplay resident;
-    void software(){list_.reset();}
+    bool native_available()const{return !native_failed_;}
+    void software(){list_.reset();list_pixels_.clear();list_cpu_fallback_=false;list_on_screen_=false;++software_revision_;}
+    void retain_list(const majiro::render::DisplayList& list){
+        list_=list;list_pixels_.clear();list_cpu_fallback_=false;list_on_screen_=false;has_frame_=false;++software_revision_;
+    }
+    void fallback_list(){list_cpu_fallback_=true;list_on_screen_=false;has_frame_=false;}
     bool submit_list(SDL_Renderer* renderer,const majiro::render::DisplayList& list){
+        // Retain CPU-owned sources before touching EGL. Recovery can rebuild
+        // the exact scene even if the context has already been lost.
+        if(!list_||&list!=&*list_)retain_list(list);
         ++attempts;
-        if(!resident.draw(renderer,list,last_error)){++failures;return false;}
-        list_=list;has_frame_=true;++presented;return true;
+        if(native_failed_||!resident.draw(renderer,*list_,last_error)){++failures;list_cpu_fallback_=true;return false;}
+        has_frame_=true;list_on_screen_=true;++presented;return true;
     }
     TextureCache screen, movie;
     void (*cpu_present_timing)(uint64_t elapsed_us) = nullptr;
@@ -142,16 +238,48 @@ public:
             ++foregrounds; last_event = "foreground";
         } else return false;
         screen.invalidate(); movie.invalidate();resident.invalidate();has_frame_=false;
+        native_failed_=false;
+        list_cpu_fallback_=true;
         return true;
     }
     void reupload() { screen.changed(); movie.changed();has_frame_=false; }
     void redraw() { has_frame_ = false; }
+    // Shared video draws through the same resident owner outside draw(). Its
+    // successful swap replaces the prior pure-list/layout receipt.
+    void external_presented() { has_frame_=false;list_on_screen_=false; }
     bool draw(SDL_Renderer* renderer, FrameView scene, FrameView video, bool show_scene,
               bool show_movie, const SDL_FRect& movie_rect) {
-        if(list_&&show_scene&&!show_movie){
-            if(has_frame_)return true;
-            return submit_list(renderer,*list_);
+        if(list_&&show_scene&&!show_movie&&!list_cpu_fallback_){
+            if(has_frame_&&list_on_screen_)return true;
+            if(submit_list(renderer,*list_))return true;
         }
+        if(list_&&show_scene){
+            if(list_pixels_.empty()){
+                list_pixels_=majiro::render::materialize(*list_);
+                screen.changed();
+            }
+            scene={list_->width,list_->height,&list_pixels_};
+        }
+#if defined(__ANDROID__) || defined(MAJIRO_GLES3_TEST)
+        const bool native_layout=has_frame_&&!list_on_screen_&&show_scene_==show_scene&&show_movie_==show_movie
+            &&scene_available_==scene.available()&&video_available_==video.available()
+            &&(!show_movie||(movie_rect_.x==movie_rect.x&&movie_rect_.y==movie_rect.y
+                &&movie_rect_.w==movie_rect.w&&movie_rect_.h==movie_rect.h));
+        if(!native_failed_){
+            if(native_layout&&!screen.dirty()&&!movie.dirty())return true;
+            ++attempts;
+            const auto revision=(uint64_t(1)<<63)|software_revision_;
+            if(resident.draw_cpu(renderer,scene.width,scene.height,show_scene&&scene.available()?scene.rgba:nullptr,
+                revision,show_movie&&video.available()?video.rgba:nullptr,video.width,video.height,movie_rect,last_error)){
+                has_frame_=true;list_on_screen_=false;show_scene_=show_scene;show_movie_=show_movie;
+                scene_available_=scene.available();video_available_=video.available();movie_rect_=movie_rect;
+                screen.consumed();movie.consumed();++presented;return true;
+            }
+            // A permanent transition to SDL after a GLES failure prevents
+            // successive frames from alternating the window's swap owner.
+            native_failed_=true;++failures;screen.changed();movie.changed();
+        }
+#endif
         ++attempts;
         const auto screen_uploads=screen.uploads,movie_uploads=movie.uploads;
         std::string error;
@@ -171,7 +299,7 @@ public:
         if (show_movie && video.available()
             && !movie.upload(renderer, video.width, video.height, *video.rgba, "movie", error))
             return failed();
-        const bool same_layout=has_frame_&&show_scene_==show_scene&&show_movie_==show_movie
+        const bool same_layout=has_frame_&&!list_on_screen_&&show_scene_==show_scene&&show_movie_==show_movie
             &&scene_available_==scene.available()&&video_available_==video.available()
             &&(!show_movie||(movie_rect_.x==movie_rect.x&&movie_rect_.y==movie_rect.y
                 &&movie_rect_.w==movie_rect.w&&movie_rect_.h==movie_rect.h));
@@ -191,16 +319,17 @@ public:
         const bool presented_ok = SDL_RenderPresent(renderer);
         if (cpu_present_timing) cpu_present_timing((SDL_GetTicksNS() - started_ns) / 1000);
         if (!check(presented_ok, "SDL_RenderPresent")) return failed();
-        has_frame_=true;show_scene_=show_scene;show_movie_=show_movie;
+        has_frame_=true;list_on_screen_=false;show_scene_=show_scene;show_movie_=show_movie;
         scene_available_=scene.available();video_available_=video.available();movie_rect_=movie_rect;
         ++presented;
         return true;
     }
     void clear() {
-        list_.reset();resident.invalidate();
+        software();resident.invalidate();
         screen.clear(); movie.clear();
         cpu_present_timing = nullptr;
         has_frame_=false;
+        native_failed_=false;software_revision_=0;
         attempts = presented = failures = device_resets = target_resets = foregrounds = 0;
         last_error.clear(); last_event.clear();
     }

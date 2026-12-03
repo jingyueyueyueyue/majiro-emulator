@@ -28,6 +28,9 @@ def main():
       return function(tick_source,helper_source)
         local prefix=[[
           local clock,last_font_quality,last_present_reply=0,nil,nil
+          local budget_clock=function()return 0 end
+          local tick_budget_seconds=0.010
+          local tick_hard_budget_seconds=0.032
           local submitted_frames,last_flush=0,0
           local section_cache_limit=12
           local online=nil
@@ -35,7 +38,10 @@ def main():
           local complete_presents=function()end
           local update_instruction_hook=function()end
           local record_present=function()end
-          local vm={status='waiting',steps=0,section_script_count=0,run=function()end,frame=function()end}
+          local vm={status='waiting',steps=0,section_script_count=0,
+            run=function(self,budget,deadline,clock)
+              assert(budget==30000 and deadline==0.010 and clock()==0,'tick time budget missing')
+            end,frame=function()end}
           local present_cache={ids={},entries={}}
           local system={state=STATE,poll=function()end,
             dialogs={active=function()return false end},sprites={update=function()end,

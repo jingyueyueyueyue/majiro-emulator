@@ -22,9 +22,8 @@ import java.util.concurrent.TimeUnit;
 import tv.danmaku.ijk.media.player.IjkMediaPlayer;
 import tv.danmaku.ijk.media.player.IMediaPlayer;
 
-/** IJK -> external texture -> EGL RGBA readback on one private GL thread.
- * The immutable published pixels enter the same Majiro pages as ordinary
- * images, allowing grp_copy/sprites to sample a real decoded movie frame.
+/** IJK -> external texture -> shared GPU frames on one private GL thread.
+ * Explicit pixel reads retain the ordinary immutable RGBA page contract.
  */
 public final class MovieTextures {
     private static final MediaSessionOwner<Session> sessions=new MediaSessionOwner<Session>();
@@ -82,7 +81,19 @@ public final class MovieTextures {
         Session current=sessions.current();
         if (current == null) return null;
         current.check();
-        return current.pixels;
+        return current.snapshot();
+    }
+    public static int[] cpuFrame() throws Exception {
+        Session current=sessions.current();
+        if(current==null)return null;
+        current.check();
+        return current.snapshot(true);
+    }
+    public static int[] sharedFrame() {
+        Session current=sessions.current();
+        if(current==null)return new int[5];
+        int[] info=receipts.status(current.receipt.generation);
+        return new int[]{info[0],info[7],info[8],info[6],current.sharedMode?1:0};
     }
     public static void volume(int value) {
         Session current=sessions.current();
@@ -119,8 +130,18 @@ public final class MovieTextures {
             if(!sessions.stop(matched))throw new IllegalStateException("movie generation changed before stop");
         }else matched.close();
     }
-    public static int acquireFrame(int generation,int afterSequence){return receipts.acquire(generation,afterSequence);}
+    public static int acquireFrame(int generation,int afterSequence){
+        Session current=sessions.current();
+        if(current!=null&&current.receipt.generation==generation&&current.sharedContextOwned)
+            try{current.ensurePixels();}catch(Exception failure){throw new IllegalStateException("movie frame materialization",failure);}
+        return receipts.acquire(generation,afterSequence);
+    }
     public static int[] acquiredFrame(int token){return receipts.frame(token);}
+    // Only the native lease importer calls this private view, and it performs
+    // a read-only GetIntArrayRegion while the matching lease remains live.
+    private static int[] acquiredFrameReadOnly(int token){return receipts.frameReadOnly(token);}
+    private static int[] acquiredFrameInfo(int token){return receipts.frameInfo(token);}
+    private static ByteBuffer acquiredFrameRgba(int token){return receipts.frameRgba(token);}
     public static void releaseFrame(int generation,int token){receipts.release(generation,token);}
     public static void forgetReceipt(int generation){receipts.forget(generation);}
 
@@ -142,9 +163,14 @@ public final class MovieTextures {
         EGLSurface pbuffer = EGL14.EGL_NO_SURFACE;
         EGLConfig config;
         int textureId, program, sequence, gain;
+        int framebuffer,cpuTexture,cpuWidth,cpuHeight;
+        VideoSharedTexture shared;
+        volatile boolean sharedMode;
+        boolean sharedContextOwned;
         int positionAttribute,textureAttribute,transformUniform,samplerUniform;
         volatile int width, height;
-        volatile int[] pixels;
+        volatile MovieFrame pixels;
+        final MovieFramePool framePool=new MovieFramePool(3,32L*1024*1024);
         volatile boolean closed, finished, suspended;
         volatile String error;
         long end,initialPosition;
@@ -209,7 +235,7 @@ public final class MovieTextures {
                         @Override public void onCompletion(IMediaPlayer completed) {
                             if(closed || owner!=player)return;
                             try{
-                                if(pixels==null){fail("movie decoder completed without a frame");return;}
+                                if(sequence==0){fail("movie decoder completed without a frame");return;}
                                 if(repeat)seekStart();else {finished=true;receipts.eof(receipt);}
                             }catch(RuntimeException failure){fail("movie completion: "+failure);}
                         }
@@ -231,7 +257,7 @@ public final class MovieTextures {
             }
             if(closed)return;
             check();
-            if(pixels==null)throw new IOException("movie decoder produced no RGBA frame");
+            if(sequence==0)throw new IOException("movie decoder produced no frame");
         }
         final Runnable rangePoll = new Runnable() { @Override public void run() {
             if(closed || finished || error!=null)return;
@@ -272,6 +298,14 @@ public final class MovieTextures {
             return value;
         }
         void initializeGl() throws Exception {
+            shared=new VideoSharedTexture(receipt.generation);
+            sharedMode=sharedContextOwned=shared.open();
+            if(sharedContextOwned){
+                display=EGL14.eglGetCurrentDisplay();glContext=EGL14.eglGetCurrentContext();
+                pbuffer=EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW);
+                int[] framebuffers=new int[1];GLES20.glGenFramebuffers(1,framebuffers,0);framebuffer=framebuffers[0];
+                if(framebuffer==0)throw new IOException("movie shared framebuffer allocation");
+            }else{
             display=EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
             int[] version=new int[2];
             if(!EGL14.eglInitialize(display,version,0,version,1))throw new IOException("movie EGL initialize");
@@ -285,6 +319,7 @@ public final class MovieTextures {
             glContext=EGL14.eglCreateContext(display,config,EGL14.EGL_NO_CONTEXT,
                 new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION,2,EGL14.EGL_NONE},0);
             createPbuffer(1,1);
+            }
             int[] names=new int[1];GLES20.glGenTextures(1,names,0);textureId=names[0];
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,textureId);
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,GLES20.GL_TEXTURE_MIN_FILTER,GLES20.GL_LINEAR);
@@ -327,13 +362,107 @@ public final class MovieTextures {
             if(width<=0 || height<=0 || (long)width*height>16*1024*1024)
                 throw new IOException("invalid or oversized decoded movie dimensions");
             if(this.width==width && this.height==height)return;
-            createPbuffer(width,height);this.width=width;this.height=height;
-            rgba=ByteBuffer.allocateDirect(width*height*4).order(ByteOrder.nativeOrder());
+            if(!sharedContextOwned)createPbuffer(width,height);
+            this.width=width;this.height=height;
             texture.setDefaultBufferSize(width,height);
+        }
+        int[] snapshot() throws Exception {
+            return snapshot(false);
+        }
+        int[] snapshot(boolean forceCpu) throws Exception {
+            if(!sharedContextOwned){synchronized(this){return closed||pixels==null?null:pixels.copyArray();}}
+            if(Thread.currentThread()==thread){
+                if(forceCpu)sharedMode=false;
+                if(pixels==null&&sequence>0&&!closed)materializeFrame();
+                synchronized(this){return closed||pixels==null?null:pixels.copyArray();}
+            }
+            final CountDownLatch completed=new CountDownLatch(1);
+            final Exception[] failure={null};final int[][] result={null};
+            Handler owner=handler;if(owner==null)return null;
+            if(!owner.post(()->{
+                try{
+                    // Disable and materialize on the same GL owner. The next
+                    // decoder callback must keep publishing real CPU pixels.
+                    if(forceCpu)sharedMode=false;
+                    if(!closed&&pixels==null&&sequence>0)materializeFrame();
+                    synchronized(this){if(!closed&&pixels!=null)result[0]=pixels.copyArray();}
+                }catch(Exception error){failure[0]=error;}
+                finally{completed.countDown();}
+            })){if(closed)return null;throw new IOException("movie snapshot owner closed");}
+            if(!completed.await(5000,TimeUnit.MILLISECONDS))throw new IOException("movie snapshot query timed out");
+            if(failure[0]!=null)throw failure[0];check();return result[0];
+        }
+        void ensurePixels() throws Exception {
+            if(!sharedContextOwned)return;
+            synchronized(this){if(pixels!=null||closed)return;}
+            if(Thread.currentThread()==thread){materializeFrame();return;}
+            final CountDownLatch completed=new CountDownLatch(1);
+            final Exception[] failure={null};
+            Handler owner=handler;if(owner==null)return;
+            if(!owner.post(()->{
+                try{if(!closed&&pixels==null&&sequence>0)materializeFrame();}
+                catch(Exception error){failure[0]=error;}
+                finally{completed.countDown();}
+            }))throw new IOException("movie pixel owner closed");
+            if(!completed.await(5000,TimeUnit.MILLISECONDS))throw new IOException("movie pixel query timed out");
+            if(failure[0]!=null)throw failure[0];
+            check();
+        }
+        void releaseCurrentFrame() {
+            MovieFrame previous;
+            synchronized(this){previous=pixels;pixels=null;}
+            if(previous!=null)previous.release();
+            rgba=null;framePool.close();
         }
         void captureFrame() throws IOException {
             if(width==0 || height==0)resize(player.getVideoWidth(),player.getVideoHeight());
+            if(sequence==Integer.MAX_VALUE)throw new IOException("movie frame sequence exhausted");
+            if(sharedMode&&!shared.valid())sharedMode=false;
+            if(sharedMode){
+                int output=shared.writable(width,height);
+                // Keep the old OES image and sequence when every slot is held.
+                // SurfaceTexture's next callback will latch the newest image.
+                if(output==0)return;
+                texture.updateTexImage();texture.getTransformMatrix(transform);
+                bindOutput(output);drawCurrentFrame();
+                if(GLES20.glGetError()!=GLES20.GL_NO_ERROR)throw new IOException("movie shared GPU draw failed");
+                shared.publish(output,sequence+1);
+                MovieFrame previous;
+                synchronized(this){previous=pixels;pixels=null;++sequence;}
+                if(previous!=null)previous.release();
+                receipts.publishMetadata(receipt,width,height,sequence);firstFrame.countDown();
+                return;
+            }
+            if(!EGL14.eglMakeCurrent(display,pbuffer,pbuffer,glContext))
+                throw new IOException("movie fallback EGL context unavailable");
             texture.updateTexImage();texture.getTransformMatrix(transform);
+            if(sharedContextOwned)bindCpuOutput();
+            drawCurrentFrame();readPixels(sequence+1,false);firstFrame.countDown();
+        }
+        void bindOutput(int output)throws IOException {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER,framebuffer);
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER,GLES20.GL_COLOR_ATTACHMENT0,GLES20.GL_TEXTURE_2D,output,0);
+            if(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)!=GLES20.GL_FRAMEBUFFER_COMPLETE)
+                throw new IOException("movie shared framebuffer incomplete");
+        }
+        void bindCpuOutput()throws IOException {
+            if(cpuTexture==0){int[] names=new int[1];GLES20.glGenTextures(1,names,0);cpuTexture=names[0];}
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D,cpuTexture);
+            if(cpuWidth!=width||cpuHeight!=height){
+                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D,0,GLES20.GL_RGBA,width,height,0,GLES20.GL_RGBA,GLES20.GL_UNSIGNED_BYTE,null);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_MIN_FILTER,GLES20.GL_NEAREST);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_MAG_FILTER,GLES20.GL_NEAREST);
+                cpuWidth=width;cpuHeight=height;
+            }
+            bindOutput(cpuTexture);
+        }
+        void materializeFrame()throws IOException {
+            if(sequence<=0||closed)return;
+            if(!EGL14.eglMakeCurrent(display,pbuffer,pbuffer,glContext))
+                throw new IOException("movie pixel EGL context unavailable");
+            bindCpuOutput();drawCurrentFrame();readPixels(sequence,true);
+        }
+        void drawCurrentFrame(){
             GLES20.glViewport(0,0,width,height);GLES20.glUseProgram(program);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,textureId);
@@ -344,11 +473,27 @@ public final class MovieTextures {
             GLES20.glUniformMatrix4fv(transformUniform,1,false,transform,0);
             GLES20.glUniform1i(samplerUniform,0);
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP,0,4);
-            rgba.position(0);GLES20.glReadPixels(0,0,width,height,GLES20.GL_RGBA,GLES20.GL_UNSIGNED_BYTE,rgba);
-            if(GLES20.glGetError()!=GLES20.GL_NO_ERROR)throw new IOException("movie GL readback failed");
-            if(sequence==Integer.MAX_VALUE)throw new IOException("movie frame sequence exhausted");
-            pixels=MovieFramePixels.pack(rgba,width,height,++sequence);
-            receipts.publish(receipt,pixels);firstFrame.countDown();
+        }
+        void readPixels(int frameSequence,boolean materialized)throws IOException {
+            MovieFrame next=framePool.acquire(width,height,frameSequence);
+            try {
+                ByteBuffer target;
+                if(next!=null)target=next.writableBuffer();
+                else {
+                    int bytes=MovieFrame.byteSize(width,height);
+                    if(rgba==null||rgba.capacity()<bytes)rgba=ByteBuffer.allocateDirect(bytes);
+                    target=rgba;target.clear();target.limit(bytes);
+                }
+                GLES20.glReadPixels(0,0,width,height,GLES20.GL_RGBA,GLES20.GL_UNSIGNED_BYTE,target);
+                if(GLES20.glGetError()!=GLES20.GL_NO_ERROR)throw new IOException("movie GL readback failed");
+                if(next!=null)next.seal();
+                else next=MovieFrame.packedOwned(MovieFramePixels.pack(target,width,height,frameSequence));
+                if(materialized)receipts.materializeRetained(receipt,next);else receipts.publishRetained(receipt,next);
+                MovieFrame previous;
+                synchronized(this){previous=pixels;pixels=next;next=null;sequence=frameSequence;}
+                if(previous!=null)previous.release();
+                firstFrame.countDown();
+            } finally {if(next!=null)next.release();}
         }
         @Override public boolean isClosed(){return closed;}
         @Override public boolean awaitClosed(long timeoutMs) throws InterruptedException {
@@ -367,7 +512,7 @@ public final class MovieTextures {
             synchronized(this) {
                 if(closed)return;
                 closed=true;finished=true;firstFrame.countDown();owner=handler;
-                if(owner==null){receipts.released(receipt);released.countDown();return;}
+                if(owner==null){releaseCurrentFrame();receipts.released(receipt);released.countDown();return;}
             }
             if(!owner.post(new Runnable(){@Override public void run(){
                 try {
@@ -381,11 +526,16 @@ public final class MovieTextures {
                     try{if(texture!=null)texture.release();}catch(RuntimeException failure){cleanupFailure("movie texture release failed",failure);}
                     finally{texture=null;}
                     if(display!=EGL14.EGL_NO_DISPLAY){
+                        try{if(framebuffer!=0)GLES20.glDeleteFramebuffers(1,new int[]{framebuffer},0);}
+                        catch(RuntimeException failure){cleanupFailure("movie framebuffer release failed",failure);}
+                        try{if(cpuTexture!=0)GLES20.glDeleteTextures(1,new int[]{cpuTexture},0);}
+                        catch(RuntimeException failure){cleanupFailure("movie CPU texture release failed",failure);}
                         try{if(program!=0)GLES20.glDeleteProgram(program);}
                         catch(RuntimeException failure){cleanupFailure("movie GL program release failed",failure);}
                         try{if(textureId!=0)GLES20.glDeleteTextures(1,new int[]{textureId},0);}
                         catch(RuntimeException failure){cleanupFailure("movie GL texture release failed",failure);}
                         if(GLES20.glGetError()!=GLES20.GL_NO_ERROR)cleanupFailure("movie GL resource release failed",null);
+                        if(sharedContextOwned){shared.close();sharedMode=false;}else{
                         if(!EGL14.eglMakeCurrent(display,EGL14.EGL_NO_SURFACE,EGL14.EGL_NO_SURFACE,EGL14.EGL_NO_CONTEXT))
                             cleanupFailure("movie EGL detach failed",null);
                         if(pbuffer!=EGL14.EGL_NO_SURFACE&&!EGL14.eglDestroySurface(display,pbuffer))
@@ -395,13 +545,14 @@ public final class MovieTextures {
                         // SDL may own contexts on this same EGLDisplay.
                         // Release only this session's surface/context/thread.
                         if(!EGL14.eglReleaseThread())cleanupFailure("movie EGL thread release failed",null);
+                        }
                         display=EGL14.EGL_NO_DISPLAY;
                         glContext=EGL14.EGL_NO_CONTEXT;pbuffer=EGL14.EGL_NO_SURFACE;
                         program=0;textureId=0;
                     }
                 } catch(Throwable failure){cleanupFailure("movie cleanup failed",failure);}
                 finally {
-                    pixels=null;
+                    try{releaseCurrentFrame();}catch(Throwable failure){cleanupFailure("movie frame release failed",failure);}
                     try{if(!thread.quitSafely())cleanupFailure("movie GL thread quit rejected",null);}
                     catch(Throwable failure){cleanupFailure("movie GL thread quit failed",failure);}
                     receipts.released(receipt);released.countDown();

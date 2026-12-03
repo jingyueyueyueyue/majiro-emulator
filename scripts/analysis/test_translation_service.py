@@ -122,7 +122,8 @@ def main():
         (evidence/(name+".txt")).write_bytes(result.stdout+result.stderr)
         if result.returncode:raise RuntimeError(name+" failed: "+str(evidence/(name+".txt")))
         return result
-    run("compile",[str(java/"javac.exe"),"-encoding","UTF-8","-cp",str(jar),"-d",str(classes),str(production),*map(str,paths)])
+    run("compile",[str(java/"javac.exe"),"-encoding","UTF-8","-cp",str(jar),"-d",str(classes),str(production),
+        str(production.with_name("TranslationCacheKeys.java")),*map(str,paths)])
     import os
     output=run("run",[str(java/"java.exe"),"-cp",os.pathsep.join(map(str,(classes,jar))),"org.majiro.player.TranslationFixture",str(evidence/"data")])
     report=json.loads(output.stdout.decode("utf8").strip())
@@ -130,6 +131,7 @@ def main():
         external_api_called=False,tablet_accessed=False,real_credentials_used=False,
         boundaries=["Android Keystore and UI compiled separately; HTTP/cache/queue class is unchanged production source"])
     write_json(ROOT/"reports/translation_service_tests.json",report)
+    for generated in classes.rglob("*.class"):generated.unlink()
     print(json.dumps(report,ensure_ascii=False))
     return 0
 

@@ -31,9 +31,9 @@ final class GameSettingsOverlay {
     private float downX,downY,startX,startY,fraction=.35f;
     private Dialog drawer;
     private TextView status;
-    private LinearLayout touchPanel;
+    private VirtualGamepadView touchPanel;
     private boolean touchKeysEnabled;
-    private final ArrayList<TouchKey> touchKeys=new ArrayList<>();
+
     private final Runnable update=new Runnable(){
         @Override public void run(){
             if(closed||drawer==null)return;
@@ -59,6 +59,7 @@ final class GameSettingsOverlay {
         layer.addView(ball,new FrameLayout.LayoutParams(size,size));
         activity.addContentView(layer,new ViewGroup.LayoutParams(-1,-1));
         layer.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            if(r-l==or-ol&&b-t==ob-ot)return;
             if(!dragging)snap(false);fitTouchPanel();
         });
         ball.setOnClickListener(v->show());
@@ -66,111 +67,30 @@ final class GameSettingsOverlay {
         layer.post(()->snap(false));
         setTouchKeysVisible(preferences.getBoolean("touch-keys",false));
     }
-    private final class TouchKey implements View.OnTouchListener,View.OnClickListener {
-        final TextView view;
-        final int key;
-        int pointer=-1;
-        long downTime;
-        boolean touchClick;
-        TouchKey(TextView view,int key){this.view=view;this.key=key;}
-        void release(boolean cancelled){
-            if(pointer<0)return;
-            pointer=-1;view.setPressed(false);
-            activity.sendTouchKey(key,false,cancelled,downTime);
-        }
-        @Override public boolean onTouch(View owner,MotionEvent event){
-            switch(event.getActionMasked()){
-                case MotionEvent.ACTION_DOWN:
-                    if(closed||!touchKeysEnabled)return true;
-                    release(true);
-                    pointer=event.getPointerId(event.getActionIndex());
-                    downTime=event.getDownTime();view.setPressed(true);
-                    if(!activity.sendTouchKey(key,true,false,downTime)){
-                        pointer=-1;view.setPressed(false);
-                    }
-                    return true;
-                case MotionEvent.ACTION_MOVE:
-                    int index=event.findPointerIndex(pointer);
-                    if(pointer>=0&&(index<0||event.getX(index)<0||event.getY(index)<0||
-                       event.getX(index)>=view.getWidth()||event.getY(index)>=view.getHeight()))release(true);
-                    return true;
-                case MotionEvent.ACTION_POINTER_UP:
-                    if(event.getPointerId(event.getActionIndex())==pointer)release(false);
-                    return true;
-                case MotionEvent.ACTION_UP:
-                    boolean clicked=pointer>=0;
-                    release(false);
-                    if(clicked){
-                        touchClick=true;
-                        try{view.performClick();}finally{touchClick=false;}
-                    }
-                    return true;
-                case MotionEvent.ACTION_CANCEL:release(true);return true;
-                default:return true;
-            }
-        }
-        @Override public void onClick(View owner){
-            if(touchClick||pointer>=0||closed||!touchKeysEnabled)return;
-            long now=SystemClock.uptimeMillis();
-            activity.sendTouchKey(key,true,false,now);
-            activity.sendTouchKey(key,false,false,now);
-        }
-    }
-    private void touchKey(LinearLayout parent,String label,String description,int key){
-        Ui.Colors colors=Ui.colors(activity);
-        TextView button=Ui.text(activity,label,14,colors.ink,true);
-        button.setGravity(Gravity.CENTER);button.setMinHeight(Ui.dp(activity,48));
-        button.setPadding(Ui.dp(activity,4),Ui.dp(activity,4),Ui.dp(activity,4),Ui.dp(activity,4));
-        button.setBackground(Ui.ripple(activity,colors,colors.surface,10,true));
-        button.setContentDescription(description);button.setFocusable(true);
-        TouchKey control=new TouchKey(button,key);touchKeys.add(control);
-        button.setOnTouchListener(control);button.setOnClickListener(control);
-        LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(0,-2,1);
-        params.setMargins(Ui.dp(activity,2),Ui.dp(activity,2),Ui.dp(activity,2),Ui.dp(activity,2));
-        parent.addView(button,params);
-    }
     private void createTouchPanel(){
-        Ui.Colors colors=Ui.colors(activity);
-        touchPanel=new LinearLayout(activity);touchPanel.setOrientation(LinearLayout.VERTICAL);
-        touchPanel.setPadding(Ui.dp(activity,6),Ui.dp(activity,4),Ui.dp(activity,6),Ui.dp(activity,6));
-        touchPanel.setBackground(Ui.outlined(activity,colors,colors.surface,14));
-        touchPanel.setAlpha(.9f);touchPanel.setElevation(Ui.dp(activity,8));
-        touchPanel.setClickable(true);touchPanel.setMotionEventSplittingEnabled(true);
-        LinearLayout header=new LinearLayout(activity);header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title=Ui.text(activity,"触屏按键",12,colors.muted,true);
-        title.setPadding(Ui.dp(activity,6),0,0,0);header.addView(title,new LinearLayout.LayoutParams(0,-2,1));
-        TextView hide=Ui.button(activity,"收起",colors,false);
-        hide.setOnClickListener(v->setTouchKeysVisible(false));header.addView(hide);
-        touchPanel.addView(header);
-        LinearLayout top=new LinearLayout(activity),bottom=new LinearLayout(activity);
-        LinearLayout psp=new LinearLayout(activity),pspSystem=new LinearLayout(activity);
-        touchKey(top,"↑","方向键上",KeyEvent.KEYCODE_DPAD_UP);
-        touchKey(top,"回车","回车键，确认",KeyEvent.KEYCODE_ENTER);
-        touchKey(top,"空格","空格键",KeyEvent.KEYCODE_SPACE);
-        touchKey(top,"Ctrl\n按住快进","按住 Ctrl 快进，松开停止",KeyEvent.KEYCODE_CTRL_LEFT);
-        touchKey(bottom,"←","方向键左",KeyEvent.KEYCODE_DPAD_LEFT);
-        touchKey(bottom,"↓","方向键下",KeyEvent.KEYCODE_DPAD_DOWN);
-        touchKey(bottom,"→","方向键右",KeyEvent.KEYCODE_DPAD_RIGHT);
-        touchKey(bottom,"Shift","Shift 键，按住生效",KeyEvent.KEYCODE_SHIFT_LEFT);
-        touchKey(psp,"L","PSP L，按住可组合方向键",KeyEvent.KEYCODE_Q);
-        touchKey(psp,"R","PSP R，按住可组合方向键",KeyEvent.KEYCODE_W);
-        touchKey(psp,"△","PSP 三角",KeyEvent.KEYCODE_S);
-        touchKey(psp,"□","PSP 方块",KeyEvent.KEYCODE_A);
-        touchKey(pspSystem,"○","PSP 圆圈",KeyEvent.KEYCODE_Z);
-        touchKey(pspSystem,"×","PSP 叉",KeyEvent.KEYCODE_X);
-        touchKey(pspSystem,"START","PSP START",KeyEvent.KEYCODE_TAB);
-        touchKey(pspSystem,"SELECT","PSP SELECT",KeyEvent.KEYCODE_DEL);
-        touchPanel.addView(top);touchPanel.addView(bottom);
-        touchPanel.addView(psp);touchPanel.addView(pspSystem);
-        FrameLayout.LayoutParams params=new FrameLayout.LayoutParams(Ui.dp(activity,336),-2,Gravity.BOTTOM|Gravity.LEFT);
-        params.setMargins(Ui.dp(activity,8),Ui.dp(activity,8),Ui.dp(activity,8),Ui.dp(activity,8));
-        layer.addView(touchPanel,params);fitTouchPanel();
+        touchPanel=new VirtualGamepadView(activity);
+        layer.addView(touchPanel,0,new FrameLayout.LayoutParams(-1,-1));
+        fitTouchPanel();
+    }
+    private String profileKey(){
+        return activity.getResources().getConfiguration().orientation==2?"landscape-":"portrait-";
     }
     private void fitTouchPanel(){
-        if(touchPanel==null||layer.getWidth()<=0)return;
-        int width=Math.min(Ui.dp(activity,336),Math.max(1,layer.getWidth()-Ui.dp(activity,16)));
-        ViewGroup.LayoutParams params=touchPanel.getLayoutParams();
-        if(params.width!=width){params.width=width;touchPanel.setLayoutParams(params);}
+        if(touchPanel==null)return;
+        String key=profileKey();
+        touchPanel.configure(preferences.getString(key+"preset","reader_bar"),
+            preferences.getFloat(key+"scale",1),preferences.getFloat(key+"opacity",.55f),
+            preferences.getBoolean("swap-confirm-cancel",false));
+    }
+    private void configureTouchPanel(){
+        String key=profileKey();
+        String[] labels={"轻量阅读条","PSP 掌机布局","仅画面直触"};
+        String[] values={"reader_bar","psp_handheld","canvas_only"};
+        new android.app.AlertDialog.Builder(activity).setTitle("触屏布局")
+            .setItems(labels,(dialog,index)->{
+                preferences.edit().putInt("touch-profile-version",1).putString(key+"preset",values[index]).apply();
+                fitTouchPanel();setTouchKeysVisible(true);
+            }).show();
     }
     private void setTouchKeysVisible(boolean visible){
         if(closed)return;
@@ -182,7 +102,7 @@ final class GameSettingsOverlay {
             preferences.edit().putBoolean("touch-keys",visible).apply();
     }
     void releaseTouchKeys(){
-        for(TouchKey key:touchKeys)key.release(true);
+        if(touchPanel!=null)touchPanel.releaseAll();
     }
     private boolean touch(MotionEvent event){
         switch(event.getActionMasked()){
@@ -249,8 +169,23 @@ final class GameSettingsOverlay {
         TextView title=Ui.text(activity,"游戏设置",23,colors.ink,true);Ui.heading(title);panel.addView(title);
         status=Ui.text(activity,"",14,colors.muted,false);
         status.setPadding(0,Ui.dp(activity,12),0,Ui.dp(activity,8));panel.addView(status);
-        row(panel,touchKeysEnabled?"隐藏触屏按键":"显示触屏按键（方向／空格／Ctrl）",()->{
+        row(panel,touchKeysEnabled?"隐藏触屏按键":"显示触屏按键（PSP）",()->{
             dismiss();setTouchKeysVisible(!touchKeysEnabled);
+        });
+        row(panel,"触屏布局：阅读条／掌机／画面直触",()->{dismiss();configureTouchPanel();});
+        row(panel,"按键尺寸：紧凑／标准／大",()->{
+            String key=profileKey();float value=preferences.getFloat(key+"scale",1);
+            preferences.edit().putFloat(key+"scale",value<.9f?1:value<1.2f?1.4f:.8f).apply();
+            fitTouchPanel();dismiss();
+        });
+        row(panel,"按键透明度：低／中／高",()->{
+            String key=profileKey();float value=preferences.getFloat(key+"opacity",.55f);
+            preferences.edit().putFloat(key+"opacity",value<.4f?.55f:value<.7f?.85f:.25f).apply();
+            fitTouchPanel();dismiss();
+        });
+        row(panel,"交换确认／取消按键",()->{
+            preferences.edit().putBoolean("swap-confirm-cancel",!preferences.getBoolean("swap-confirm-cancel",false)).apply();
+            fitTouchPanel();dismiss();
         });
         row(panel,"文本与翻译设置",()->TranslationSettingsDialog.show(activity,worker,this::changed));
         row(panel,"开启／关闭在线翻译",()->{

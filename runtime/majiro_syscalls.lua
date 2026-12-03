@@ -2,6 +2,7 @@
 local M={}
 function M.new(options)
   local state={files={},next_file=1,events={},settings={},calls={},names=options.names,
+    stats_enabled=options.stats_enabled~=false,
     pages={},next_page=1,invalidate_depth=0,invalidate=true,present_requested=0,present_completed=0,
     graphics_journal={},preference_bindings={}}
   -- Majiro caches a virtual timer per tick. time_accera scales that
@@ -926,6 +927,9 @@ function M.new(options)
   end)
   state.progress=options.progress or{pictures={},read={}}
   state.progress.lines=state.progress.lines or{}
+  -- Cache only the legacy string keys, never read status, so checkpoint
+  -- restoration and profile replacement remain visible to the callback.
+  local line_keys=setmetatable({},{__mode='k'})
   local function line_changed(vm,frame)
     local t=vm.threads[vm.thread_id]
     if t and t.parent then return end
@@ -935,9 +939,16 @@ function M.new(options)
       if #vm.frames<=1 then state.current_line_read=false end
       return
     end
-    local key=(script.source_sha256 or script.name)..':'..frame.line
-    state.current_line_read=state.progress.lines[key]or false
-    state.progress.lines[key]=true;state.persist_dirty=true
+    local keys=line_keys[script]
+    if not keys then keys={};line_keys[script]=keys end
+    local key=keys[frame.line]
+    if not key then
+      key=(script.source_sha256 or script.name)..':'..frame.line
+      keys[frame.line]=key
+    end
+    local was_read=state.progress.lines[key]or false
+    state.current_line_read=was_read
+    if not was_read then state.progress.lines[key]=true;state.persist_dirty=true end
   end
   define(0xf6416e87,function(vm,args)assert(#args==0);return state.current_line_read and 1 or 0 end)
   state.progress.scripts=state.progress.scripts or{}
@@ -1145,7 +1156,7 @@ function M.new(options)
       vm:fail(string.format('unimplemented syscall %08x %s argc=%d',hash,name or '?',#args))
     end
     name=name or string.format('%08x',hash)
-    state.calls[name]=(state.calls[name] or 0)+1
+    if state.stats_enabled then state.calls[name]=(state.calls[name] or 0)+1 end
     local ok,value,deferred=pcall(provider,vm,args,wants_result)
     if not ok then
       if vm.status=='blocked' then error(value,0) end

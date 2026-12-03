@@ -33,9 +33,9 @@ PLAYER_VERIFY_TEXT_RESOURCE=resources.verify
 resources.preflight()
 startup_phase('preflight')
 local configuration=module('runtime/player_configuration.lua').make()
--- The integer CPU raster remains the default. GPU blending is an explicit
--- configuration choice until a device's SDL backend passes pixel acceptance.
-if HOST.render_backend then HOST.render_backend(configuration.environment.MAJIRO_RENDER_BACKEND or'cpu')end
+-- The host selects the resident GPU backend when supported and falls back to
+-- CPU composition; MAJIRO_RENDER_BACKEND remains an explicit override.
+if HOST.render_backend then HOST.render_backend(configuration.environment.MAJIRO_RENDER_BACKEND or'auto')end
 startup_phase('configuration')
 local opcodes=module('scripts/opcodes.lua')
 local names=module('scripts/syscall_names.lua')
@@ -43,6 +43,11 @@ local identity=resources.identity(configuration.identity)
 local vm_encoding=patch_config.vm_encoding or'cp932'
 HOST.set_text_identity(identity,vm_encoding)
 local clock=0
+-- The host clock is monotonic wall time, independent of Majiro's cached and
+-- scaled game timer. Older hosts retain the CPU-time budget as a fallback.
+local budget_clock=HOST.monotonic_seconds or os.clock
+local tick_budget_seconds=0.010
+local tick_hard_budget_seconds=0.032
 local last_flush=0
 local section_cache_limit=12
 local last_font_quality
@@ -93,6 +98,7 @@ if store.foreign_identity and HOST.debug_output then
   HOST.debug_output('Previous script-set save index preserved; using separate current index','',0)
 end
 local options={
+  stats_enabled=false,
   names=names,width=configuration.width,height=configuration.height,
   minmax_arguments=configuration.minmax_arguments,
   string_case=configuration.string_case,
@@ -116,7 +122,7 @@ local options={
   image_metadata=configuration.image_metadata,movies=configuration.movies,
   modules=module,now=function()return clock end,
   asset=HOST.image_asset,media_asset=HOST.media_asset,
-  graphics=HOST.graphics,audio=HOST.audio,movie=HOST.movie,dialog=HOST.dialog,
+  graphics=HOST.graphics,graphics_typed=HOST.graphics_typed,audio=HOST.audio,movie=HOST.movie,dialog=HOST.dialog,
   psp_movie=HOST.psp_movie,psp_dialog=HOST.dialog,
   psp_display=HOST.psp_display,
   psp_vtimer=HOST.psp_vtimer,
@@ -237,6 +243,8 @@ local function update_instruction_hook()
   vm.before_instruction=mjo_profile and profile_instruction or online and online.before_instruction or nil
 end
 vm=module('runtime/majiro_vm.lua').new{
+  native_run=configuration.environment.MAJIRO_NATIVE_VM~='lua'and HOST.native_vm_run or nil,
+  transaction_active=function()return system.state.invalidate==false end,
   opcodes=opcodes,syscall=system.invoke,loader=function(name)
     return resources.apply(HOST.script(name))
   end,
@@ -258,7 +266,22 @@ local function update_sprites_once()
     system.sprites.update();sprite_update_serial=tick_serial;sprite_update_clock=clock
   end
 end
-local function publish_present(frontbuffer)
+local function publish_present(frontbuffer,allow_initial)
+  local state=system.state
+  -- Every caller, including native save reconstruction, must preserve the
+  -- last complete scene while a source picture transaction is still open.
+  -- Only the very first input-ready bootstrap may explicitly publish once.
+  if state.invalidate==false and not(allow_initial and submitted_frames==0 and state.ui_waiting)then
+    state.dirty=true
+    return
+  end
+  if vm and vm.host_budget_exhausted and
+      (state.present_requested or 0)<=(state.present_completed or 0)and
+      not(allow_initial and submitted_frames==0 and state.ui_waiting)then
+    state.dirty=true
+    return
+  end
+  update_sprites_once()
   local reply=HOST.graphics(system.screen.present(frontbuffer,'screen',system.sprites.present_rows(frontbuffer)))
   assert(type(reply)=='string'and reply:sub(1,2)=='OK','native scene composition failed')
   submitted_frames=submitted_frames+1
@@ -267,8 +290,7 @@ local function publish_present(frontbuffer)
 end
 options.native_present=function()
   if not system.state.frontbuffer then return end
-  update_sprites_once()
-  publish_present(system.state.frontbuffer)
+  return publish_present(system.state.frontbuffer)
 end
 vm:begin('start.mjo')
 startup_phase('ready')
@@ -286,18 +308,28 @@ function PLAYER_TICK(now,event)
     local quality=requested==2 and(system.providers['$is_fast_mode'](vm,{})~=0 and 0 or 1)or requested
     if quality~=last_font_quality then HOST.service('font_quality',tostring(quality));last_font_quality=quality end
   end
-  if not system.dialogs.active()then vm:run(30000)end
+  if not system.dialogs.active()then
+    local tick_started=budget_clock()
+    vm:run(30000,tick_started+tick_budget_seconds,budget_clock,
+      tick_started+tick_hard_budget_seconds)
+  end
   local state=system.state
   if online then pcall(online.poll,vm,state)end
   -- Source initialization can reach an input menu while redraw is suspended.
   -- A fresh host has no previous frame to preserve in that case. Publish the
   -- first input-ready scene without changing the source's nested draw counter.
   local bootstrap_frame=submitted_frames==0 and state.ui_waiting
-  local invalidation_changed=state.invalidate~=last_invalidation_state
-  if state.frontbuffer and(state.dirty or invalidation_changed or
-      (state.present_requested or 0)>(state.present_completed or 0)or bootstrap_frame)then
-    update_sprites_once()
-    last_present_reply=publish_present(state.frontbuffer)
+  local invalidation_enabled=last_invalidation_state==false and state.invalidate==true
+  local source_present_pending=(state.present_requested or 0)>(state.present_completed or 0)
+  -- A host time/instruction slice is not a source presentation boundary.
+  -- Button/console rebuilds may leave invalidation enabled while replacing
+  -- several sprites. Preserve their dirty state until a source wait/commit.
+  local source_boundary=not vm.host_budget_exhausted or source_present_pending or bootstrap_frame
+  -- A budget slice may stop inside a nested picture transaction. Retain its
+  -- dirty flag and the previously presented scene until the source commits.
+  if state.frontbuffer and source_boundary and(state.invalidate~=false or bootstrap_frame)and(state.dirty or invalidation_enabled or
+      source_present_pending or bootstrap_frame)then
+    last_present_reply=publish_present(state.frontbuffer,bootstrap_frame)
     state.dirty=false
   end
   last_invalidation_state=state.invalidate
@@ -496,7 +528,8 @@ function PLAYER_STATUS()
     audio[id]={name=spec.name,resource=spec.resource,volume=spec.volume,
       channel_volume=spec.channel_volume,loop=spec.loop,paused=spec.pause_requested}
   end
-  return{status=vm.status,steps=vm.steps,reading_wait=state.reading_wait or false,runtime=runtime,save_identity=identity,
+  return{status=vm.status,steps=vm.steps,native_steps=vm.native_steps or 0,native_batches=vm.native_batches or 0,
+    reading_wait=state.reading_wait or false,runtime=runtime,save_identity=identity,
     audio=audio,audio_settings={music=state.settings.musicvolume,voice=state.settings.voicevolume,sound=state.settings.soundvolume},
     ui_waiting=state.ui_waiting or false,reading_generation=state.reading_generation or 0,
     areas=areas,frames=frames,loaded_scripts=scripts,

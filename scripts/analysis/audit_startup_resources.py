@@ -600,6 +600,11 @@ class Startup:
             "script_file_write":lambda name,text:self.writes.update({name:text}),
             "external_save":lambda *args:"CANCEL","set_clock":lambda value:setattr(self,"clock",value)}
         for name,value in callbacks.items():host[name]=value
+        # This replay advances a synthetic game clock at explicit tick
+        # boundaries. Python metadata I/O must not consume the native host's
+        # wall-time slice and advance source timers before an instruction runs.
+        # The dedicated P0 suite tests a moving wall clock and deadline yields.
+        host["monotonic_seconds"]=self.lua.eval("function()return 0 end")
         # Lupa's UTF-8 Python string boundary cannot carry arbitrary MJO/bin
         # bytes. Hash and decode binary strings through hex, preserving bytes.
         host["storage"]=self.lua.eval("""function(hash,other)return function(request)

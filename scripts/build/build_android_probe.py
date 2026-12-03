@@ -124,16 +124,11 @@ def main():
     missing=sorted(expected-actual)
     if missing:raise RuntimeError("compiled Java/JNI descriptor mismatch: "+repr(missing))
     game=read_json(ROOT/"reports/android_game_build.json")
-    from build_android_game import native_inputs
-    if game.get("input_sha256")!=native_inputs():
+    from build_android_game import native_inputs, file_metadata
+    if game.get("input_snapshot")!=native_inputs():
         raise RuntimeError("native source/header/adapter inputs changed; run build_android_game.py before packaging")
-    compiled_native=next((value for name,value in game["source_sha256"].items()
-        if Path(name).as_posix()=="player/android/game_host.cpp"),None)
-    if compiled_native!=sha256(native_source)or sha256(Path(game["library"]))!=game["sha256"]:
+    if game.get("library_metadata")!=file_metadata(Path(game["library"])):
         raise RuntimeError("native game bridge changed; run build_android_game.py before packaging")
-    if(game.get("pixel_source_sha256")!=sha256(ROOT/"player/native/majiro_pixels.cpp")
-       or game.get("screen_view_sha256")!=sha256(ROOT/"player/core/screen_view.hpp")):
-        raise RuntimeError("shared presentation core changed; run build_android_game.py before packaging")
     jni_evidence=[{"method":name,"descriptor":signature}for name,signature in sorted(expected)]
     write_json(folder/(folder.name[:8]+"_jni_bridge.json"),{
         "status":"passed","methods":jni_evidence,"cpp_sha256":sha256(native_source),
@@ -228,7 +223,7 @@ def main():
             "java_source_sha256":java_inputs,"binary_asset_sha256":binary_inputs,
             "runtime_source_sha256":{target:hashlib.sha256(raw).hexdigest()
                 for target,(path,raw)in sorted(source_assets.items())},
-            "native_game_source_sha256":game["input_sha256"],
+            "native_game_input_snapshot":game["input_snapshot"],
             "native_parser_source_sha256":native["input_sha256"],
             "device_verified":False}
         provenance_raw=json.dumps(build_provenance,ensure_ascii=True,sort_keys=True).encode("utf8")
@@ -267,7 +262,9 @@ def main():
         raise RuntimeError("Java inputs changed during packaging; rebuild before using this APK")
     if resource_inputs!={path.relative_to(source).as_posix():sha256(path)for path in(source/"res").rglob("*")if path.is_file()}or manifest_hash!=sha256(source/"AndroidManifest.xml"):
         raise RuntimeError("Android manifest/resources changed during packaging")
-    if game.get("input_sha256")!=native_inputs()or native.get("input_sha256")!=core_inputs():
+    if(game.get("input_snapshot")!=native_inputs()
+            or game.get("library_metadata")!=file_metadata(Path(game["library"]))
+            or native.get("input_sha256")!=core_inputs()):
         raise RuntimeError("native inputs changed during packaging; rebuild before using this APK")
     runtime_assets=[{"asset":target,"source":path.relative_to(ROOT).as_posix(),
         "sha256":hashlib.sha256(raw).hexdigest()}for target,(path,raw)in sorted(source_assets.items())]
@@ -286,7 +283,8 @@ def main():
         "native_library_sha256": native["android_library_sha256"],
         "page_alignment": 16384, "device_verified": False, "playable": False,
         "purpose": "Android SAF diagnostics and SDL3 shared-VM execution host under validation",
-        "game_host_sha256": game["sha256"],
+        "game_host_library_metadata":game["library_metadata"],
+        "native_game_input_snapshot":game["input_snapshot"],
         "jni_bridge_signatures":jni_evidence,
         "jni_bridge_class_sha256":sha256(classes/"org/majiro/player/GameBridge.class"),
         "jni_parser_signatures":parser_signatures,

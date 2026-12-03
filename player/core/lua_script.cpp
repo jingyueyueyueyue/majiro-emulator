@@ -8,6 +8,7 @@ extern "C" {
 }
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -232,7 +233,9 @@ int compact_materialize(lua_State* lua) {
         lua_pushnil(lua);lua_setfield(lua,1,"positions");return 0;
     }catch(const std::exception& error){return luaL_error(lua,"materialize bytecode: %s",error.what());}
 }
+#include "native_vm.inc"
 }
+int native_vm_run(lua_State* lua) { return compact_vm_run(lua); }
 void push_script(lua_State* lua, const std::string& name, const std::vector<uint8_t>& data,
                  const std::string& sha256,
                  const std::function<std::string(const std::vector<uint8_t>&)>& decode) {

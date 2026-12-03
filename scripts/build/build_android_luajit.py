@@ -1,4 +1,4 @@
-"""Build pinned LuaJIT 2.1 for Android ARM64 with GC64 and a static ABI."""
+"""Build pinned ARM64 GC64 LuaJIT; reuse only a matching metadata receipt."""
 from __future__ import annotations
 import os
 from pathlib import Path
@@ -7,9 +7,14 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "convert"))
-from port_common import ROOT, archive_dir, atomic_bytes, read_json, sha256, write_json
+from port_common import ROOT, archive_dir, atomic_bytes, read_json, write_json
 
 REVISION = "b82d612fe6d4d9901e63cb9fb9d7ddd201b03180"
+
+
+def file_metadata(path):
+    status=Path(path).stat()
+    return {"size":status.st_size,"mtime_ns":status.st_mtime_ns}
 
 
 def build():
@@ -22,13 +27,15 @@ def build():
         raise ValueError("LuaJIT revision differs from the pinned build input")
     sdk = Path(read_json(ROOT / "reports/android_toolchain.json")["sdk"])
     compiler = sdk / "ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin"
-    inputs = {p.relative_to(source).as_posix(): sha256(p) for p in source.rglob("*")
+    inputs = {p.relative_to(source).as_posix(): file_metadata(p) for p in source.rglob("*")
               if p.is_file() and ".git" not in p.relative_to(source).parts}
+    build_script=file_metadata(Path(__file__))
     receipt = ROOT / "reports/android_luajit_build.json"
     target = ROOT / "resources/player/android/arm64-v8a/libluajit.a"
     if receipt.is_file() and target.is_file():
         old = read_json(receipt)
-        if old["input_sha256"] == inputs and old["sha256"] == sha256(target):
+        if (old.get("input_snapshot")==inputs and old.get("library_metadata")==file_metadata(target)
+                and old.get("build_script_metadata")==build_script and old.get("revision")==REVISION and old.get("gc64") is True):
             return source / "src", target
     evidence = archive_dir("android_luajit_build")
     work = evidence / "source"
@@ -48,8 +55,13 @@ def build():
     if result.returncode:
         raise RuntimeError("LuaJIT build failed: " + str(evidence / "build.log"))
     atomic_bytes(target, (work / "src/libluajit.a").read_bytes())
+    final_inputs={p.relative_to(source).as_posix():file_metadata(p) for p in source.rglob("*")
+                  if p.is_file() and ".git" not in p.relative_to(source).parts}
+    if final_inputs!=inputs or file_metadata(Path(__file__))!=build_script:
+        raise RuntimeError("LuaJIT source inputs changed during compilation")
     write_json(receipt, {"status": "cross_compiled", "revision": REVISION, "gc64": True,
-                        "sha256": sha256(target), "input_sha256": inputs,
+                        "library_metadata":file_metadata(target), "input_snapshot":inputs,
+                        "build_script_metadata":build_script,
                         "library": str(target), "evidence": str(evidence), "device_verified": False})
     return source / "src", target
 

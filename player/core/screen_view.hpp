@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
+#include <functional>
 
 namespace majiro::screen {
 // These are emulated client pixels. SDL/other hosts apply the final device
@@ -12,6 +13,7 @@ enum class Kind { modern = 0, fixed = 1, legacy = 2 };
 class Frame {
     int width_ = 0, height_ = 0;
     std::vector<uint8_t> pixels_;
+    std::function<std::vector<uint8_t>()> pending_;
     void black(int64_t left, int64_t top, int64_t right, int64_t bottom) {
         left = std::max<int64_t>(0, left); top = std::max<int64_t>(0, top);
         right = std::min<int64_t>(width_, right); bottom = std::min<int64_t>(height_, bottom);
@@ -23,7 +25,8 @@ class Frame {
             }
     }
 public:
-    void reset() { width_ = height_ = 0; std::vector<uint8_t>().swap(pixels_); }
+    void reset() { width_ = height_ = 0; std::vector<uint8_t>().swap(pixels_);pending_={}; }
+    void defer(int width,int height,std::function<std::vector<uint8_t>()> pending){width_=width;height_=height;pending_=std::move(pending);}
     const std::vector<uint8_t>& compose(std::vector<uint8_t>& source, int width, int height,
                                        int32_t home_x, int32_t home_y, Kind kind) {
         if (width <= 0 || height <= 0 || source.size() != size_t(width) * height * 4)
@@ -32,10 +35,11 @@ public:
             throw std::runtime_error("unknown screen view profile");
         if (home_x == 0 && home_y == 0) {
             // Retain the unzoomed client for the next legacy border operation.
-            pixels_.swap(source);
+            pending_={};pixels_.swap(source);
             width_ = width; height_ = height;
             return pixels_;
         }
+        if(pending_){pixels_=pending_();pending_={};}
         if (width_ != width || height_ != height) {
             width_ = width; height_ = height;
             pixels_.assign(source.size(), 0);

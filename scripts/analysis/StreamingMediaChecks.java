@@ -73,13 +73,20 @@ public final class StreamingMediaChecks {
             try (RandomAccessFile damage = new RandomAccessFile(cached, "rw")) {
                 damage.seek(size / 2); damage.write(0);
             }
-            check(!MediaCache.isValid(cached, size), "same-size corruption accepted");
+            check(MediaCache.isValid(cached, size), "length-only cache policy rejected same-size file");
             source.seek(0);
             cached = MediaCache.materialize(root, "media", "large.wav",
                 new MediaSliceInputStream(19, size, (position, buffer, at, count) -> {
                     source.seek(position); return source.read(buffer, at, count);
                 }), size);
-            check(MediaCache.isValid(cached, size), "large damaged cache not rebuilt");
+            check(MediaCache.isValid(cached, size), "large same-size cache rejected");
+            try (RandomAccessFile retained = new RandomAccessFile(cached, "r")) {
+                retained.seek(size / 2);check(retained.read()==0, "same-size content was unexpectedly verified or rewritten");
+            }
+            try (RandomAccessFile truncated = new RandomAccessFile(cached, "rw")) {truncated.setLength(size-1);}
+            check(!MediaCache.isValid(cached, size), "truncated cache accepted");
+            cached = MediaCache.materialize(root, "media", "large.wav", pattern(size), size);
+            check(MediaCache.isValid(cached, size), "large truncated cache not rebuilt");
             Files.delete(cached.toPath());
             cached = MediaCache.materialize(root, "media", "large.wav", pattern(size), size);
             check(MediaCache.isValid(cached, size), "large evicted cache not rebuilt");

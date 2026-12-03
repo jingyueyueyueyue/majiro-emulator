@@ -46,7 +46,10 @@ def main():
               "archives_scanned": archives, "large_audio": large,
               "source_sha256": {str(p.relative_to(ROOT)): sha256(p) for p in sources},
               "device_accessed": False, "evidence": str(folder.relative_to(ROOT)),
-              "scope": "real production Java streaming/cache/range with 24 MiB heap, 96 MiB resource, corruption, eviction and failures; real ARC large-audio inventory"}
+              "scope": "real production Java streaming/cache/range with 24 MiB heap, 96 MiB resource, length-only cache policy, truncation/eviction and failures; real ARC large-audio inventory",
+              "same_length_corruption_checked": False,
+              "runtime_cache_checksum_validation": False,
+              "content_addressed_filename_compatibility": True}
     write_json(ROOT / "reports/streaming_media_tests.json", report)
     write_json(folder / "report.json", report)
     # Keep receipts and logs; synthetic large fixtures are rebuildable scratch.
@@ -54,6 +57,8 @@ def main():
     scratch = (folder / "files").resolve()
     assert scratch.is_relative_to((ROOT / "archive").resolve())
     shutil.rmtree(scratch)
+    for compiled in folder.rglob("*.class"):
+        compiled.unlink()
     print(json.dumps({"status": "passed", "physical": physical, "large_audio_members": len(large),
                       "evidence": report["evidence"]}))
     return 0

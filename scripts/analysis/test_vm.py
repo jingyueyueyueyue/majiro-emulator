@@ -46,7 +46,7 @@ class VMTests(unittest.TestCase):
         ''')
         self.assertEqual(table_value(got),[91,123,91])
 
-    def test_yield_surrenders_one_tick_and_preserves_other_threads(self):
+    def test_repeated_yield_waits_for_tick_and_rotates_other_threads(self):
         got=self.lua.execute('''
           local v=VM_MODULE.new{opcodes=OPCODES,loader=function()
             return{name='yield.mjo',main=0,functions={{99,0}},
@@ -54,11 +54,28 @@ class VMTests(unittest.TestCase):
             syscall=function(vm)vm.waiting={kind='yield'};return 0 end}
           v:begin('yield.mjo');v:spawn(99,{},false)
           local before=v.steps;assert(v:run(30000)=='waiting')
-          assert(v.steps-before==2 and v.threads[1].waiting and v.threads[2].waiting)
+          assert(v.steps-before==6 and v.threads[1].waiting and v.threads[2].waiting)
           before=v.steps;v:run(30000)
           return{v.steps-before,v.threads[1].frames[1].index,v.threads[2].frames[1].index}
         ''')
-        self.assertEqual(table_value(got),[4,2,2])
+        self.assertEqual(table_value(got),[8,2,2])
+
+    def test_distinct_yield_sites_continue_until_real_wait(self):
+        got=self.lua.execute('''
+          local calls={}
+          local v=VM_MODULE.new{opcodes=OPCODES,loader=function()
+            return{name='prepare.mjo',main=0,functions={},code={
+              {0,0x835,1,0},{8,0x835,2,0},{16,0x835,3,0},{24,0x835,4,0}}}end,
+            syscall=function(vm,hash)
+              calls[#calls+1]=hash
+              vm.waiting={kind=hash==4 and 'time' or 'yield'}
+              return 0
+            end}
+          v:begin('prepare.mjo');v:run(30000)
+          assert(v.waiting.kind=='time' and not v.host_budget_exhausted)
+          return calls
+        ''')
+        self.assertEqual(table_value(got),[1,2,3,4])
 
     def test_section_eviction_lazy_resolution_and_checkpoint(self):
         got=self.lua.execute('''

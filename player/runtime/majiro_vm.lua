@@ -197,6 +197,8 @@ function M.new(options)
   local vm=setmetatable({
     dispatch=dispatch,
     loader=options.loader,opcodes=options.opcodes,syscall=options.syscall,
+    native_run=options.native_run,
+    transaction_active=options.transaction_active,
     after_init=options.after_init,
     restart_on_return=options.restart_on_return,
     persistent_changed=options.persistent_changed,
@@ -261,11 +263,51 @@ function VM:select_thread(id)
   self.frames,self.stack,self.globals[2],self.waiting=t.frames,t.stack,t.globals,t.waiting
   t.stack_types=t.stack_types or {};self.stack_types=t.stack_types
 end
+function VM:active_thread_ids()
+  -- Keep the public thread records and checkpoint order intact. Only the
+  -- derived traversal excludes completed contexts; long sessions can retain
+  -- thousands of historical IDs without rescanning them on every host tick.
+  if not self.active_thread_order then
+    self.active_thread_order={};self.active_thread_members={};self.thread_positions={}
+    for position,id in ipairs(self.thread_order)do
+      self.thread_positions[id]=position
+      if not self.threads[id].finished then
+        self.active_thread_order[#self.active_thread_order+1]=id
+        self.active_thread_members[id]=true
+      end
+    end
+    self.active_threads_dirty=nil;self.active_threads_reordered=nil
+  elseif self.active_threads_dirty then
+    local order,members={},{}
+    for _,id in ipairs(self.active_thread_order)do
+      if not self.threads[id].finished then order[#order+1]=id;members[id]=true end
+    end
+    if self.active_threads_reordered then
+      local positions=self.thread_positions
+      table.sort(order,function(a,b)return positions[a]<positions[b]end)
+    end
+    self.active_thread_order,self.active_thread_members=order,members
+    self.active_threads_dirty=nil;self.active_threads_reordered=nil
+  end
+  return self.active_thread_order
+end
 function VM:each_thread(callback)
   local original=self.thread_id
-  for _,id in ipairs(self.thread_order)do
+  local order=self:active_thread_ids()
+  local index=1
+  while index<=#order do
+    local id=order[index]
     local t=self.threads[id]
     if not t.finished then self:select_thread(id);callback(t);self:save_thread() end
+    local current=self:active_thread_ids()
+    if current~=order then
+      -- A callback may finish, spawn or reactivate a context. Continue after
+      -- the same historical position, exactly as the public order did.
+      order=current;index=1
+      while index<=#order and self.thread_positions[order[index]]<=self.thread_positions[id]do
+        index=index+1
+      end
+    else index=index+1 end
   end
   self:select_thread(original)
 end
@@ -311,7 +353,8 @@ function VM:trim_scripts(limit,deadline)
     end
     visit(action.done);visit(action.waiting)
   end
-  for _,thread in pairs(self.threads)do
+  for _,id in ipairs(self:active_thread_ids())do
+    local thread=self.threads[id]
     if expired()then return self.section_script_count end
     if not thread.finished then
       for _,frame in ipairs(thread.frames)do
@@ -342,8 +385,11 @@ function VM:spawn(hash,args,child)
   if not fn then self:fail(string.format('thread function missing %08x',unsigned(hash))) end
   local parent=self.thread_id
   local id=self.next_thread;self.next_thread=id+1
+  local active=self:active_thread_ids()
   self.threads[id]={id=id,frames={},stack={},stack_types={},globals={},owner=child and parent or nil}
   self.thread_order[#self.thread_order+1]=id
+  self.thread_positions[id]=#self.thread_order
+  active[#active+1]=id;self.active_thread_members[id]=true
   self:select_thread(id);self:enter(fn.script,fn.offset,args,false);self:save_thread()
   self:select_thread(parent)
   return id
@@ -375,7 +421,8 @@ function VM:terminate(id)
   if not t or t.finished then return end
   t.terminate_requested=true
   if id==self.thread_id then self.waiting=nil else t.waiting=nil end
-  for _,child in pairs(self.threads)do
+  for _,child_id in ipairs(self:active_thread_ids())do
+    local child=self.threads[child_id]
     if child.owner==id then self:terminate(child.id)end
   end
 end
@@ -383,12 +430,14 @@ function VM:unwind()
   local thread=self.threads[self.thread_id]
   if thread.unwind_depth and #self.frames>=thread.unwind_depth then
     self:step()
-    if #self.frames<thread.unwind_depth then thread.unwind_depth=nil end
+    if thread.unwind_depth and #self.frames<thread.unwind_depth then thread.unwind_depth=nil end
     return
   end
   thread.unwind_depth=nil
   local frame=self:frame()
-  if not frame then self.threads[self.thread_id].finished=true;return end
+  if not frame then
+    self.threads[self.thread_id].finished=true;self.active_threads_dirty=true;return
+  end
   frame.on_return=nil;frame.wants_result=false
   if frame.cancel_cleanup then self:step();return end
   self:truncate_stack(frame.stack_base)
@@ -399,7 +448,8 @@ end
 function VM:next_deadline()
   self:save_thread()
   local next_time
-  for _,t in pairs(self.threads)do
+  for _,id in ipairs(self:active_thread_ids())do
+    local t=self.threads[id]
     if not t.finished and t.waiting and(t.waiting.kind=='time'or t.waiting.kind=='movie'or t.waiting.kind=='audio')then
       local deadline=t.waiting.until_ms
       if self.wall_deadline and t.waiting.kind=='time'then deadline=self.wall_deadline(deadline)end
@@ -443,9 +493,22 @@ function VM:truncate_stack(size)
   end
 end
 function VM:arguments(count)
-  local args={_types={}}
+  local kinds={}
+  local args={_types=kinds}
+  local stack,types=self.stack,self.stack_types
+  local frame=self:frame()
+  local base,top=frame and frame.stack_base or 0,#stack
   -- Majiro's first declared argument is nearest the top of the caller stack.
-  for i=1,count do args[i],args._types[i]=self:pop_typed() end
+  -- Each syscall still owns its argument arrays: event and wait providers may
+  -- retain them. Cache the stack bounds once without changing partial-pop
+  -- behavior on an underflow, value types or the public argument-table ABI.
+  for i=1,count do
+    if top<=base then self:fail('operand stack underflow')end
+    local value=stack[top]
+    args[i],kinds[i]=value,types[top]or value_type(value)
+    stack[top],types[top]=nil,nil
+    top=top-1
+  end
   return args
 end
 function VM:argument_slice(args,first,last)
@@ -542,6 +605,16 @@ function VM:enter(script,offset,args,wants_result,on_return)
     argument_tail=argument_tail,
     system=storage.system,
     stack_base=#self.stack,wants_result=wants_result,on_return=on_return,line=0}
+  -- A host may explicitly reactivate a completed context and enter another
+  -- top-level call. Keep the derived active traversal in historical order;
+  -- finished/status remain under the caller's existing control.
+  if not parent and self.active_thread_order and not self.threads[self.thread_id].finished
+      and not self.active_thread_members[self.thread_id]then
+    local id=self.thread_id
+    self.active_thread_order[#self.active_thread_order+1]=id
+    self.active_thread_members[id]=true
+    self.active_threads_dirty=true;self.active_threads_reordered=true
+  end
 end
 local function inherited_slot(view,index)
   while view do
@@ -663,16 +736,20 @@ function VM:finish()
       self:enter(self:load(target.script),target.offset,{},false)
       return
     end
-    thread.ending_callback=nil;thread.finished=true
+    thread.ending_callback=nil;thread.finished=true;self.active_threads_dirty=true
     if self.thread_id==1 and not self.exiting_context then
       if self.restart_on_return then self:exit_context(5)
       else self.status='finished'end
     end
-    for _,t in pairs(self.threads)do if t.owner==self.thread_id then self:terminate(t.id)end end
+    for _,id in ipairs(self:active_thread_ids())do
+      local t=self.threads[id]
+      if t.owner==self.thread_id then self:terminate(t.id)end
+    end
   end
 end
 function VM:exec_at(script,offset,args,preserve_globals)
   self:save_thread()
+  local active=self:active_thread_ids()
   self.frames,self.stack,self.stack_types,self.waiting={},{},{},nil
   local thread=self.threads[self.thread_id]
   thread.frames,thread.stack,thread.waiting=self.frames,self.stack,nil
@@ -680,6 +757,10 @@ function VM:exec_at(script,offset,args,preserve_globals)
   if not preserve_globals then thread.globals={}end
   thread.areas={};thread.area_defaults={};thread.fontout=nil
   thread.terminate_requested=nil;thread.unwind_depth=nil;thread.finished=nil
+  if not self.active_thread_members[self.thread_id]then
+    active[#active+1]=self.thread_id;self.active_thread_members[self.thread_id]=true
+    self.active_threads_dirty=true;self.active_threads_reordered=true
+  end
   self.globals[2]=thread.globals
   self.context_generation=self.context_generation+1
   self:enter(script,offset,args,false)
@@ -697,12 +778,14 @@ end
 function VM:exit_context(reason)
   self.exiting_context=true
   self.reset_reason=reason or 5
-  for _,id in ipairs(self.thread_order)do self:terminate(id)end
+  for _,id in ipairs(self:active_thread_ids())do self:terminate(id)end
 end
 function VM:restore_context()
   self.frames,self.stack,self.stack_types,self.waiting={},{},{},nil
   self.thread_id=1;self.next_thread=2;self.schedule_cursor=0;self.thread_order={1}
   self.threads={[1]={id=1,frames=self.frames,stack=self.stack,stack_types=self.stack_types,globals={}}}
+  self.active_thread_order=nil;self.active_thread_members=nil;self.thread_positions=nil
+  self.active_threads_dirty=nil;self.active_threads_reordered=nil
   self.globals[2]=self.threads[1].globals
   -- Original 0x44E7A0 -> 0x44F2D0 discards volatile banks before restart.
   -- Persistent variables (bank 0) retain progress and player preferences.
@@ -841,6 +924,8 @@ function VM:import_state(data)
   end
   import_threads(data.threads)
   self.threads=data.threads;self.thread_order=data.thread_order
+  self.active_thread_order=nil;self.active_thread_members=nil;self.thread_positions=nil
+  self.active_threads_dirty=nil;self.active_threads_reordered=nil
   self.thread_id,self.next_thread,self.schedule_cursor=data.thread_id,data.next_thread,data.schedule_cursor
   self.globals,self.libraries=data.globals,data.libraries
   self.status,self.steps=data.status,data.steps
@@ -1225,13 +1310,30 @@ function VM:step()
   end
   return true
 end
-function VM:run(budget,deadline,clock)
+function VM:run(budget,deadline,clock,hard_deadline)
   if self.status=='blocked' or self.status=='finished' then return self.status end
   self.host_budget_exhausted=false
-  -- A zero wait surrenders this host tick. Resume only waits inherited from
-  -- the previous tick; each runnable source thread still gets its quantum.
+  self.host_transaction_grace=false
+  local function budget_expired()
+    if not deadline then return false end
+    local now=clock()
+    if now<deadline then return false end
+    if hard_deadline and now<hard_deadline and self.transaction_active and self.transaction_active()then
+      self.host_transaction_grace=true
+      return false
+    end
+    self.host_budget_exhausted=true
+    return true
+  end
+  -- Immediate waits surrender a source quantum, not a display frame. Drain
+  -- distinct yield sites in this host slice so a prepared scene cannot flash
+  -- before the following transition installs its old-picture cover. A repeated
+  -- site in the same live call frame is a polling loop: leave it until the
+  -- next host tick so input and the cached virtual clock can advance.
+  local yield_sites={}
   self:save_thread()
-  for _,t in pairs(self.threads)do
+  for _,id in ipairs(self:active_thread_ids())do
+    local t=self.threads[id]
     if t.waiting and t.waiting.kind=='yield'then t.waiting=nil end
   end
   self.waiting=self.threads[self.thread_id].waiting
@@ -1242,17 +1344,22 @@ function VM:run(budget,deadline,clock)
     if self.modal_dialog or self.external_checker then return 'waiting'end
     -- Source threads may repeatedly yield against the same cached tick.
     -- Bound host CPU time as well as instruction count, preserving all PCs.
-    if consumed>0 and deadline and clock()>=deadline then
-      self.host_budget_exhausted=true;break
-    end
+    if consumed>0 and budget_expired()then break end
     self:save_thread()
     local id
-    for shift=1,#self.thread_order do
-      local position=(self.schedule_cursor+shift-1)%#self.thread_order+1
-      local candidate=self.thread_order[position]
+    local order=self:active_thread_ids()
+    local low,high=1,#order
+    while low<=high do
+      local middle=math.floor((low+high)/2)
+      if self.thread_positions[order[middle]]<=self.schedule_cursor then low=middle+1
+      else high=middle-1 end
+    end
+    for shift=1,#order do
+      local position=(low+shift-2)%#order+1
+      local candidate=order[position]
       local t=self.threads[candidate]
       if not t.finished and (#t.frames>0) and (not t.waiting or t.terminate_requested) then
-        id=candidate;self.schedule_cursor=position;break
+        id=candidate;self.schedule_cursor=self.thread_positions[candidate];break
       end
     end
     if not id then
@@ -1263,18 +1370,54 @@ function VM:run(budget,deadline,clock)
     else
     self:select_thread(id)
     local generation=self.context_generation
-    for quantum=1,math.min(256,budget-consumed)do
-      if quantum>1 and quantum%32==1 and deadline and clock()>=deadline then break end
+    local quantum,quantum_limit=1,math.min(256,budget-consumed)
+    while quantum<=quantum_limit do
+      if quantum>1 and quantum%32==1 and budget_expired()then break end
+      local executed=0
       if self.threads[id].terminate_requested then self:unwind()
       elseif self.threads[id].pending_input then self:unwind_input()
-      else self:step()end
-      consumed=consumed+1
+      else
+        if self.native_run and not self.before_instruction and not self.stats_enabled and self.trace_limit==0 then
+          local available=quantum_limit-quantum+1
+          if deadline then available=math.min(available,32-(quantum-1)%32)end
+          executed=self.native_run(self,available)
+          if executed>0 then
+            self.native_steps=(self.native_steps or 0)+executed
+            self.native_batches=(self.native_batches or 0)+1
+          end
+        end
+        if executed==0 then self:step()end
+      end
+      local used=math.max(1,executed)
+      consumed=consumed+used;quantum=quantum+used
+      if self.waiting and self.waiting.kind=='yield'then
+        local frame=self:frame()
+        local sites=yield_sites[frame]
+        if not sites then sites={};yield_sites[frame]=sites end
+        if not sites[frame.index]then
+          sites[frame.index]=true
+          self.waiting=nil
+          -- Still return the quantum to the other source threads.
+          break
+        end
+      end
       if generation~=self.context_generation or self.waiting or self.threads[id].finished or self.status=='finished' then break end
     end
     if self.status=='finished' then break end
     end
   end
   if self.status~='blocked' then self:select_thread(1) end
+  if(self.host_budget_exhausted or consumed>=budget)and self.status~='finished'then
+    self:save_thread()
+    self.host_budget_exhausted=false
+    for _,id in ipairs(self:active_thread_ids())do
+      local thread=self.threads[id]
+      if not thread.finished and #thread.frames>0 and(not thread.waiting or thread.terminate_requested)then
+        self.host_budget_exhausted=true
+        break
+      end
+    end
+  end
   return self.status
 end
 M.signed=signed;M.unsigned=unsigned;M.f32=f32

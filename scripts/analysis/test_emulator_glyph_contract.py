@@ -121,7 +121,8 @@ public class GameBridge{
     for index, command in enumerate((
         [str(java/"javac.exe"), "-encoding", "UTF-8", "-d", str(folder), str(file),
          str(ROOT/"player/android/src/org/majiro/player/MediaCache.java"),
-         str(ROOT/"player/android/src/org/majiro/player/GlyphCache.java")],
+         str(ROOT/"player/android/src/org/majiro/player/GlyphCache.java"),
+         str(ROOT/"player/android/src/org/majiro/player/GlyphScratch.java")],
         [str(java/"java.exe"), "-cp", str(folder), "org.majiro.player.GameBridge"],
     )):
         result = subprocess.run(command, cwd=folder, capture_output=True, timeout=30)

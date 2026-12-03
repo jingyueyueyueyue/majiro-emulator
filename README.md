@@ -27,6 +27,15 @@
 
 ## 项目目录
 
+- `scripts/analysis/test_ruri_scene_publication.py`：从合法 start 和公共点击驱动真实剧情 30 次翻页、读档界面，检查 `pic.mjo` 的五次源线程 yield 准备阶段不提前呈现；已纳入集中验收。VM 在同一宿主 slice 内继续有限的不同 yield 位置，重复轮询位置仍等待下一个 tick，多线程轮转和宿主预算继续生效。
+- `scripts/analysis/test_ruri_transaction_replay.py`、`test_ruri_pipeline_trace.py` 与 `ruri_source_session.py`：从《琉璃交错》原始 start 和公共输入驱动标题/按钮/正文，复现按钮高亮在设置透明度前被宿主预算截断并错误呈现的问题；分别记录真实脚本/图元边界与实际像素轨迹，保护用户游戏和存档。已接入集中验收。
+- `scripts/analysis/test_transaction_publication.py`、`test_present_delivery.py`：禁用重绘事务的零中途提交、10ms/32ms 有界执行、同 tick 有序回执和失败后禁止成功回执。
+- `scripts/analysis/test_deferred_followup.py`、`test_texture_scan_followup.py`、`test_render_followup.py`、`test_single_swap_presentation.py`：页/alpha 缓存依赖、局部 GPU 操作、直接 RGBA 比较、CPU 扫描、字形 FBO 合批及 CPU/GPU 单一 Swap 出口；已接入集中验收。`test_mobile_gles_followup.py --serial` 在指定在线设备执行独立原生 GLES 测试，清理远端临时程序。
+- `player/android/direct_pointer.hpp` 与 `scripts/analysis/test_tablet_direct_input.py`：首触点所有权、触控笔、黑边过滤及合成鼠标去重。独立引擎与 Shiori 的 Overlay 保留各自宿主接口，避免整文件同步覆盖正式性能监控生命周期。
+- 本轮同输入前后实测由工作区根 `scripts/analysis/summarize_majiro_render_followup.py` 汇总到 `reports/render_followup_20261203.*`；修改前源码、临时夹具和日志归 `archive/2026-12/20261203_render_followup/`。
+- `scripts/analysis/test_native_vm.py`、`test_active_thread_scheduling.py`、`test_shiori_runtime_boot.py`：原生热指令双运行时对拍、长期线程调度及正式assets完整启动；`test_gles_integer.py`、`test_video_shared_texture.py`、`test_present_pipeline.py`、`test_render_pipeline_recovery.py` 验证GLES3像素、跨context视频、双线程重叠与失败恢复，已接入集中验收。
+- `scripts/analysis/test_p0_lua_performance.py`、`test_frame_publication.py`、`test_render_memory_policy.py`、`test_texture_regions.py`：读标与时间片、跨线程帧所有权、字形内存预算和多矩形纹理上传验证，已接入集中验收。历史 A/B 源码可选；新检出也会运行独立正确性验证。
+- `archive/2026-12/`：本轮性能优化前置源码、原生参考夹具及日期日志；前后实测索引见工作区根 `reports/performance_optimization_20261203.md`。Shiori 无缓存构建入口为工作区根 `scripts/build/build_shiori_performance.py`，可用 `--reuse-native` 严格复用已核验且输入未变化的原生库。
 - `player/`：模拟器核心代码、Lua 运行时与 Android 客户端源码
 - `player/android/yield_budget.hpp`：零时长脚本 yield 的宿主事件轮询预算，限制连续立即恢复的次数与墙钟时长。
 - `scripts/build/`、`scripts/analysis/`、`scripts/convert/`：构建打包、自动化真机批测与资源转换脚本

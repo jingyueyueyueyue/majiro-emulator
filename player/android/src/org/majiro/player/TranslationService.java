@@ -13,13 +13,11 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -29,17 +27,13 @@ public final class TranslationService {
     private static final ThreadPoolExecutor WORKER=new ThreadPoolExecutor(1,1,30,TimeUnit.SECONDS,
         new ArrayBlockingQueue<Runnable>(8),new ThreadPoolExecutor.AbortPolicy());
     private static final HashSet<String> pending=new HashSet<String>();
+    private static final TranslationCacheKeys cacheKeys=new TranslationCacheKeys();
     private static final LinkedHashMap<String,String> memory=new LinkedHashMap<String,String>(256,.75f,true){
         @Override protected boolean removeEldestEntry(java.util.Map.Entry<String,String> e){return size()>2000;}
     };
     private static long retryAfter;
     private static volatile String state="未启用";
     private TranslationService(){}
-    private static String hash(String text) throws Exception {
-        byte[] raw=MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
-        StringBuilder out=new StringBuilder();for(byte b:raw)out.append(String.format(Locale.ROOT,"%02x",b&255));
-        return out.toString();
-    }
     private static String request(String base,String key,String endpoint,JSONObject body) throws Exception {
         HttpURLConnection connection=(HttpURLConnection)new URL(TranslationSettings.normalizeUrl(base)+endpoint).openConnection();
         connection.setConnectTimeout(12000);connection.setReadTimeout(45000);connection.setInstanceFollowRedirects(false);
@@ -78,7 +72,7 @@ public final class TranslationService {
         File folder=new File(context.getFilesDir(),"translation-cache");if(!folder.isDirectory())folder.mkdirs();return folder;
     }
     private static String cacheKey(TranslationSettings settings,String game,String id) throws Exception {
-        return hash("zh-CN-dialogue-v3-original\n"+settings.url+"\n"+settings.model+"\n"+game+"\n"+id);
+        return cacheKeys.get(settings.url,settings.model,game,id);
     }
     private static String cached(Context context,String key) {
         synchronized(memory){String value=memory.get(key);if(value!=null)return value;}

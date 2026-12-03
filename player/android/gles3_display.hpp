@@ -1,0 +1,171 @@
+#pragma once
+#include "../core/gles3_integer_display.hpp"
+#include <SDL3/SDL.h>
+#include <EGL/egl.h>
+#include <functional>
+
+namespace majiro::android_host {
+class Gles3Display {
+    EGLDisplay display_=EGL_NO_DISPLAY;
+    EGLContext context_=EGL_NO_CONTEXT;
+    SDL_Renderer* renderer_=nullptr;
+    bool certified_=false;
+    uint64_t scene_revision_=0;
+    bool cpu_scene_=false;
+    GLuint cpu_video_=0;
+    int cpu_video_width_=0,cpu_video_height_=0;
+    struct Previous {EGLDisplay display;EGLContext context;EGLSurface draw,read;bool changed=false;};
+    bool enter(Previous& previous,std::string& error){
+        if(context_==EGL_NO_CONTEXT){error="GLES display not initialized";return false;}
+        if(eglGetCurrentContext()==context_)return true;
+        if(renderer_&&!SDL_FlushRenderer(renderer_)){error=SDL_GetError();return false;}
+        previous={eglGetCurrentDisplay(),eglGetCurrentContext(),eglGetCurrentSurface(EGL_DRAW),eglGetCurrentSurface(EGL_READ),true};
+        if(previous.display!=display_||previous.draw==EGL_NO_SURFACE||previous.read==EGL_NO_SURFACE){error="SDL EGL surface unavailable";previous.changed=false;return false;}
+        if(!eglMakeCurrent(display_,previous.draw,previous.read,context_)){error="make integer EGL context current: "+std::to_string(eglGetError());previous.changed=false;return false;}
+        return true;
+    }
+    static void leave(const Previous& previous){if(previous.changed)eglMakeCurrent(previous.display,previous.draw,previous.read,previous.context);}
+    bool surface_size(int& width,int& height,std::string& error){
+        const auto surface=eglGetCurrentSurface(EGL_DRAW);EGLint w=0,h=0;
+        if(surface==EGL_NO_SURFACE||!eglQuerySurface(display_,surface,EGL_WIDTH,&w)||!eglQuerySurface(display_,surface,EGL_HEIGHT,&h)){
+            error="query EGL presentation surface: "+std::to_string(eglGetError());return false;}
+        width=w;height=h;return true;
+    }
+    bool swap(std::string& error){
+        if(eglSwapBuffers(display_,eglGetCurrentSurface(EGL_DRAW))){++swaps;return true;}
+        error="swap integer EGL surface: "+std::to_string(eglGetError());return false;
+    }
+    std::array<float,4> output_view(int width,int height){
+        SDL_FRect view{};
+        if(SDL_GetRenderLogicalPresentationRect(renderer_,&view)&&view.w>0&&view.h>0)
+            return {view.x,float(height)-view.y-view.h,view.w,view.h};
+        return {0,0,float(width),float(height)};
+    }
+public:
+    majiro::render::IntegerDisplay pixels;
+    uint64_t swaps=0;
+    bool initialize(SDL_Renderer* renderer,std::string& error){
+        if(context_!=EGL_NO_CONTEXT)return certified_;
+        renderer_=renderer;
+        if(!SDL_FlushRenderer(renderer)){error=SDL_GetError();return false;}
+        display_=eglGetCurrentDisplay();const auto shared=eglGetCurrentContext();
+        if(display_==EGL_NO_DISPLAY||shared==EGL_NO_CONTEXT){error="SDL renderer does not expose an EGL share context";return false;}
+        EGLint id=0;if(!eglQueryContext(display_,shared,EGL_CONFIG_ID,&id)){error="query SDL EGL configuration";return false;}
+        const EGLint attributes[]={EGL_CONFIG_ID,id,EGL_NONE};EGLConfig config{};EGLint count=0;
+        if(!eglChooseConfig(display_,attributes,&config,1,&count)||count!=1){error="SDL EGL configuration unavailable";return false;}
+        const EGLint context_attributes[]={EGL_CONTEXT_CLIENT_VERSION,3,EGL_NONE};
+        if(!eglBindAPI(EGL_OPENGL_ES_API)){error="bind GLES API";return false;}
+        context_=eglCreateContext(display_,config,shared,context_attributes);
+        if(context_==EGL_NO_CONTEXT){error="create shared GLES3 context: "+std::to_string(eglGetError());return false;}
+        Previous previous;bool ok=enter(previous,error);
+        if(ok){
+            ok=pixels.initialize(error);
+            if(ok){
+                auto bytes=std::make_shared<std::vector<uint8_t>>(std::initializer_list<uint8_t>{10,20,30,128});
+                majiro::render::Draw draw;draw.texture={1,1,1,bytes};draw.source_alpha=true;
+                majiro::render::unit_rectangle(draw,1,1,0,0,1,1,0,0);
+                majiro::render::DisplayList list{1,1,0x003c2814u,1,{draw}};
+                std::vector<uint8_t> result;ok=pixels.render(list,error)&&pixels.read(result,error);
+                const std::vector<uint8_t> expected{uint8_t((20u*128+10u*129)>>8),uint8_t((40u*128+20u*129)>>8),
+                    uint8_t((60u*128+30u*129)>>8),uint8_t((255u*128+128u*129)>>8)};
+                if(ok&&result!=expected){error="GLES3 integer pixel self-test failed";ok=false;}
+                // Exercise retained textures, resize, CPU uploads and clipped
+                // layers on this driver's actual shared context before use.
+                for(int n=0;ok&&n<12;++n){
+                    const int w=17+n%2,h=13+n%3;
+                    auto source=std::make_shared<std::vector<uint8_t>>(size_t(w)*h*4);
+                    for(size_t p=0;p<source->size();++p)(*source)[p]=uint8_t(p*37+n*19);
+                    majiro::render::Draw layer;layer.texture={uint64_t(n+2),w,h,source};layer.source_alpha=true;
+                    majiro::render::unit_rectangle(layer,w,h,0,0,w,h,n%5-2,n%3-1);
+                    majiro::render::DisplayList probe{w,h,uint32_t(n*7123),uint64_t(n+2),{layer}};
+                    const auto reference=majiro::render::materialize(probe);
+                    if(!pixels.scene_frame(w,h,reference,error)||!pixels.render(probe,error)||!pixels.read(result,error)){
+                        ok=false;break;
+                    }
+                    for(size_t p=3;p<result.size();p+=4)result[p]=255;
+                    if(result!=reference){error="GLES3 retained/resize/CPU fallback self-test failed";ok=false;}
+                }
+                pixels.invalidate();pixels.uploads=pixels.uploaded_bytes=pixels.sample_uploaded_bytes=pixels.frames=pixels.draws=pixels.evictions=0;
+                pixels.blits=0;
+            }
+            if(!ok)pixels.clear();leave(previous);
+        }
+        if(!ok){eglDestroyContext(display_,context_);context_=EGL_NO_CONTEXT;return false;}
+        certified_=true;return true;
+    }
+    EGLDisplay shared_display()const{return certified_?display_:EGL_NO_DISPLAY;}
+    EGLContext shared_context()const{return certified_?context_:EGL_NO_CONTEXT;}
+    bool with_context(const std::function<bool()>& action,std::string& error){
+        Previous previous;if(!enter(previous,error))return false;
+        try{const bool ok=action();leave(previous);return ok;}catch(...){leave(previous);throw;}
+    }
+    bool prepare_list(SDL_Renderer* renderer,const majiro::render::DisplayList& list,std::string& error){
+        if(!initialize(renderer,error))return false;
+        return with_context([&]{cpu_scene_=false;return pixels.render(list,error);},error);
+    }
+    bool draw(SDL_Renderer* renderer,const majiro::render::DisplayList& list,std::string& error){
+        if(!initialize(renderer,error))return false;
+        return with_context([&]{cpu_scene_=false;int w,h;if(!pixels.render(list,error)||!surface_size(w,h,error))return false;
+            const auto view=output_view(w,h);return pixels.present(w,h,true,error,&view)&&swap(error);},error);
+    }
+    bool scene_frame(SDL_Renderer* renderer,int width,int height,const std::vector<uint8_t>& bytes,uint64_t revision,std::string& error){
+        if(!initialize(renderer,error))return false;
+        if(cpu_scene_&&scene_revision_==revision&&pixels.width()==width&&pixels.height()==height)return true;
+        return with_context([&]{
+            if(bytes.empty()||width<=0||height<=0){pixels.invalidate();cpu_scene_=true;scene_revision_=revision;return true;}
+            const bool ok=pixels.scene_frame(width,height,bytes,error);if(ok){cpu_scene_=true;scene_revision_=revision;}return ok;},error);
+    }
+    bool capture_scene(std::vector<uint8_t>& bytes,int& width,int& height,std::string& error){
+        return with_context([&]{width=pixels.width();height=pixels.height();
+            if(!width||!height){bytes.clear();return true;}
+            if(!pixels.read(bytes,error))return false;
+            for(size_t n=3;n<bytes.size();n+=4)bytes[n]=255;return true;},error);
+    }
+    // CPU rasterization and CPU movie fallback keep the same window swap
+    // owner as display lists. SDL only swaps when GLES initialization fails.
+    bool draw_cpu(SDL_Renderer* renderer,int width,int height,const std::vector<uint8_t>* scene,
+                  uint64_t revision,const std::vector<uint8_t>* video,int video_width,int video_height,
+                  const SDL_FRect& rectangle,std::string& error){
+        if(!initialize(renderer,error))return false;
+        if(scene&&!scene_frame(renderer,width,height,*scene,revision,error))return false;
+        return with_context([&]{int w,h;if(!surface_size(w,h,error))return false;
+            const auto view=output_view(w,h);
+            if(!pixels.present(w,h,scene!=nullptr,error,&view))return false;
+            if(video){
+                if(video_width<=0||video_height<=0||uint64_t(video_width)*video_height*4!=video->size()){
+                    error="invalid CPU movie frame";return false;}
+                if(!cpu_video_){glGenTextures(1,&cpu_video_);}
+                glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,cpu_video_);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+                glPixelStorei(GL_UNPACK_ALIGNMENT,1);glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
+                if(cpu_video_width_!=video_width||cpu_video_height_!=video_height){
+                    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,video_width,video_height,0,GL_RGBA,GL_UNSIGNED_BYTE,video->data());
+                    cpu_video_width_=video_width;cpu_video_height_=video_height;
+                }else glTexSubImage2D(GL_TEXTURE_2D,0,0,0,video_width,video_height,GL_RGBA,GL_UNSIGNED_BYTE,video->data());
+                ++pixels.uploads;pixels.uploaded_bytes+=video->size();
+                const int logical_w=width>0?width:std::max(1,int(rectangle.x+rectangle.w));
+                const int logical_h=height>0?height:std::max(1,int(rectangle.y+rectangle.h));
+                if(!pixels.overlay(cpu_video_,video_width,video_height,rectangle.x,rectangle.y,rectangle.w,rectangle.h,
+                    w,h,logical_w,logical_h,error,&view,true))return false;
+            }
+            return swap(error);},error);
+    }
+    bool draw_shared(SDL_Renderer* renderer,GLuint texture,int width,int height,const SDL_FRect& rectangle,
+                     bool show_scene,std::string& error){
+        if(!initialize(renderer,error))return false;
+        return with_context([&]{int w,h;if(!surface_size(w,h,error))return false;const auto view=output_view(w,h);
+            if(!pixels.present(w,h,show_scene,error,&view))return false;
+            if(!texture)return swap(error);
+            int logical_width=pixels.width(),logical_height=pixels.height();
+            if(!logical_width||!logical_height){logical_width=std::max(1,int(rectangle.x+rectangle.w));logical_height=std::max(1,int(rectangle.y+rectangle.h));}
+            return pixels.overlay(texture,width,height,rectangle.x,rectangle.y,rectangle.w,rectangle.h,w,h,logical_width,logical_height,error,&view)&&swap(error);},error);
+    }
+    void invalidate(){
+        if(context_==EGL_NO_CONTEXT)return;
+        std::string ignored;if(!with_context([&]{if(cpu_video_)glDeleteTextures(1,&cpu_video_);pixels.clear();return true;},ignored))pixels.abandon();
+        cpu_video_=0;cpu_video_width_=cpu_video_height_=0;
+        eglDestroyContext(display_,context_);context_=EGL_NO_CONTEXT;display_=EGL_NO_DISPLAY;certified_=false;renderer_=nullptr;cpu_scene_=false;
+    }
+};
+}

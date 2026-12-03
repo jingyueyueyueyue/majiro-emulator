@@ -34,9 +34,12 @@ public final class MediaCacheChecks {
         MediaCache.materialize(root, "fixture.ogg", bytes);
         check(Arrays.equals(bytes, Files.readAllBytes(cached.toPath())), "partial cache not rebuilt");
         Files.write(cached.toPath(), new byte[bytes.length]);
-        check(!MediaCache.isValid(cached, bytes.length), "same-size corrupt native hit accepted");
+        check(MediaCache.isValid(cached, bytes.length), "same-size cache must use length-only policy");
         MediaCache.materialize(root, "fixture.ogg", bytes);
-        check(Arrays.equals(bytes, Files.readAllBytes(cached.toPath())), "same-size corruption not rebuilt");
+        check(Arrays.equals(new byte[bytes.length], Files.readAllBytes(cached.toPath())), "same-size cache was content-verified or rewritten");
+        Files.delete(cached.toPath());
+        MediaCache.materialize(root, "fixture.ogg", bytes);
+        check(Arrays.equals(bytes, Files.readAllBytes(cached.toPath())), "explicitly removed cache not rebuilt");
         check(MediaCache.isValid(cached, bytes.length), "rebuilt native hit rejected");
         // Concurrent extraction must expose complete files and leave no partials.
         Files.delete(cached.toPath());

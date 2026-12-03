@@ -21,6 +21,7 @@ CPP = r'''
 #include <set>
 #include <stdexcept>
 #include <string>
+#include "direct_pointer.hpp"
 // CONSTANTS
 using SDL_JoystickID=int;
 using SDL_GamepadButton=int;
@@ -47,8 +48,10 @@ bool psp_input_focused=true;
 // PROVIDER
 struct SDL_Event{
  int type=0;struct{int windowID=1;}render,window;
- struct{float x=0,y=0;}motion;
- struct{float x=0,y=0;int button=0;}button;
+ struct{float x=0,y=0;int which=0;}motion;
+ struct{float x=0,y=0;int button=0,which=0;}button;
+ struct{float x=0,y=0;uint64_t touchID=0,fingerID=0;int windowID=1;}tfinger;
+ struct{float x=0,y=0;uint64_t which=0;int windowID=1;}ptouch,pmotion,pproximity;
  struct{float y=0;int direction=0;}wheel;
  struct{int key=0;bool repeat=false;}key;
 };
@@ -57,9 +60,20 @@ bool SDL_PollEvent(SDL_Event* e){if(cursor==queue.size())return false;*e=queue[c
 int SDL_GetWindowID(int){return 1;}
 void SDL_ConvertEventToRenderCoordinates(int,SDL_Event*){}
 uint64_t SDL_GetTicks(){return 100;}
-struct{std::string last_event;void event(int){}void reupload(){}}presentation;
+struct{
+ std::string last_event;std::vector<int> events;int reuploads=0;
+ void event(int type){events.push_back(type);last_event=std::to_string(type);}
+ void reupload(){++reuploads;}
+}presentation;
+uint64_t shared_scene_epoch=0;
+std::vector<int> reset_requests;
+// Observe reset routing and scene invalidation at the input boundary; the
+// separate render recovery suite checks real retained pixels and GL teardown.
+void reset_presentation(int type){reset_requests.push_back(type);presentation.event(type);++shared_scene_epoch;}
 void debug(std::string){}
 int renderer=0,window=0,held=0,buttons=0,input_activity=0;
+int screen_width=1280,screen_height=720,logical_w=1280,logical_h=720;
+majiro::android_host::DirectPointer direct_pointer;
 bool quit=false,paused=false,render_paused=false;uint64_t paused_at=0,began=0;
 float x=0,y=0;std::vector<int> pressed;
 void process(){SDL_Event event;cursor=0;pressed.clear();buttons=input_activity=0;
@@ -70,6 +84,43 @@ int checks=0;
 void check(bool condition){++checks;if(!condition)throw std::runtime_error("check "+std::to_string(checks));}
 auto sample(){return sample_psp_controller();}
 void key(int type,int keycode,bool repeat=false){queue={event(type,keycode,repeat)};process();}
+void lifecycle_checks(){
+ for(int type:{SDL_EVENT_RENDER_DEVICE_RESET,SDL_EVENT_RENDER_TARGETS_RESET}){
+  for(int id:{0,1,2}){
+   auto next=event(type);next.render.windowID=id;
+   const auto before=shared_scene_epoch,requests=uint64_t(reset_requests.size()),events=uint64_t(presentation.events.size());
+   const int uploads=presentation.reuploads;
+   queue={next};process();
+   const uint64_t expected=id==2?0:1;
+   check(shared_scene_epoch==before+expected&&reset_requests.size()==requests+expected&&presentation.events.size()==events+expected);
+   check(presentation.reuploads==uploads);
+   if(expected)check(reset_requests.back()==type&&presentation.events.back()==type);
+  }
+ }
+ for(int type:{SDL_EVENT_WINDOW_EXPOSED,SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED}){
+  for(int id:{0,1,2}){
+   auto next=event(type);next.window.windowID=id;
+   const auto before=shared_scene_epoch,requests=uint64_t(reset_requests.size()),events=uint64_t(presentation.events.size());
+   const int uploads=presentation.reuploads;
+   queue={next};process();
+   check(shared_scene_epoch==before+(id==1?1:0)&&presentation.reuploads==uploads+(id==1?1:0));
+   check(reset_requests.size()==requests&&presentation.events.size()==events);
+  }
+ }
+ paused=render_paused=true;psp_input_focused=false;
+ const auto before=shared_scene_epoch,requests=uint64_t(reset_requests.size());
+ queue={event(SDL_EVENT_DID_ENTER_FOREGROUND)};process();
+ check(!paused&&!render_paused&&psp_input_focused);
+ check(shared_scene_epoch==before+1&&reset_requests.size()==requests+1&&reset_requests.back()==SDL_EVENT_DID_ENTER_FOREGROUND&&presentation.events.back()==SDL_EVENT_DID_ENTER_FOREGROUND);
+ for(int id:{0,1,2}){
+  auto next=event(SDL_EVENT_RENDER_DEVICE_LOST);next.render.windowID=id;
+  const auto epoch=shared_scene_epoch,count=reset_requests.size();bool threw=false;
+  queue={next};
+  try{process();}catch(const std::runtime_error& error){threw=std::string(error.what()).find("permanently lost")!=std::string::npos;}
+  check(threw==(id!=2));check(shared_scene_epoch==epoch&&reset_requests.size()==count);
+ }
+ queue.clear();
+}
 int main(){
  auto first=sample();check(first.sequence==1&&first.poll_result==1&&first.buttons==0&&first.x==128&&first.y==128&&first.sources==0x101);
  key(SDL_EVENT_KEY_DOWN,'q');key(SDL_EVENT_KEY_DOWN,SDLK_DOWN);
@@ -117,7 +168,8 @@ int main(){
  pads.erase(4);key(SDL_EVENT_KEY_DOWN,'q');enumerate_fail=true;
  auto failed=sample();check(failed.poll_result==-1&&failed.buttons==0&&failed.x==128&&failed.y==128);
  enumerate_fail=false;check(sample().poll_result==1&&sample().buttons==0x100);
- std::cout<<"{\"status\":\"passed\",\"checks\":"<<checks<<"}";
+ const int before_lifecycle=checks;lifecycle_checks();
+ std::cout<<"{\"status\":\"passed\",\"checks\":"<<checks<<",\"lifecycle_boundary_checks\":"<<checks-before_lifecycle<<"}";
 }
 '''
 
@@ -138,13 +190,19 @@ def cpp_test(folder: Path) -> dict:
     binary = folder / "20261201_psp_controller.exe"
     command = [str(compiler), "/nologo", "/std:c++20", "/EHsc", "/utf-8", "/I" + str(ROOT / "player/android"),
                str(source), "/Fe:" + str(binary), "/Fo:" + str(folder / "20261201_psp_controller.obj")]
-    result = subprocess.run(command, cwd=folder, env=env, capture_output=True, timeout=60)
-    (folder / "20261201_cpp_compile.txt").write_bytes(result.stdout + result.stderr)
-    assert result.returncode == 0, result.stdout.decode("utf8", errors="replace")
-    result = subprocess.run([str(binary)], cwd=folder, capture_output=True, timeout=15)
-    (folder / "20261201_cpp_run.txt").write_bytes(result.stdout + result.stderr)
-    assert result.returncode == 0, (result.stdout + result.stderr).decode("utf8", errors="replace")
-    return json.loads(result.stdout)
+    try:
+        result = subprocess.run(command, cwd=folder, env=env, capture_output=True, timeout=60)
+        (folder / "20261201_cpp_compile.txt").write_bytes(result.stdout + result.stderr)
+        assert result.returncode == 0, result.stdout.decode("utf8", errors="replace")
+        result = subprocess.run([str(binary)], cwd=folder, capture_output=True, timeout=15)
+        (folder / "20261201_cpp_run.txt").write_bytes(result.stdout + result.stderr)
+        assert result.returncode == 0, (result.stdout + result.stderr).decode("utf8", errors="replace")
+        return json.loads(result.stdout)
+    finally:
+        for pattern in ("*.exe", "*.obj", "*.pdb", "*.ilk"):
+            for path in folder.glob(pattern):
+                assert path.resolve().is_relative_to(folder.resolve())
+                path.unlink()
 
 
 def lua_test() -> dict:
@@ -220,14 +278,18 @@ def main():
     parser.add_argument("--sdk", type=Path, help="Also compile production host syntax against real NDK/SDL headers")
     args = parser.parse_args()
     folder = archive_dir("psp_controller")
+    sources = ("player/android/game_host.cpp", "player/android/psp_controller.hpp", "player/runtime/majiro_input.lua",
+               "scripts/analysis/test_psp_controller.py")
+    hashes = {name: sha256(ROOT / name) for name in sources}
     report = {"timestamp": timestamp(), "cpp": cpp_test(folder), "lua": lua_test()}
     if args.sdk: report["android_syntax"] = syntax_test(folder, args.sdk)
+    assert hashes == {name: sha256(ROOT / name) for name in sources}, "production source changed during verification"
     report.update(status="passed", device_accessed=False, apk_built=False,
-        scope="Production SDL event loop, gamepad enumeration/mapping, controller header and Lua input module; deterministic boundaries",
-        source_sha256={name: sha256(ROOT / name) for name in (
-            "player/android/game_host.cpp", "player/android/psp_controller.hpp", "player/runtime/majiro_input.lua",
-            "scripts/analysis/test_psp_controller.py")}, evidence=str(folder.relative_to(ROOT)))
+        scope="Production SDL event loop, gamepad enumeration/mapping, controller header and Lua input module; observed reset/reupload boundaries",
+        limits="GL context/resource retirement is covered by test_render_pipeline_recovery.py; actual Android lifecycle remains device verification",
+        build_artifacts_removed=True, source_sha256=hashes, evidence=str(folder.relative_to(ROOT)))
     write_json(folder / "20261201_psp_controller_tests.json", report)
+    write_json(ROOT / "reports/psp_controller_tests.json", report)
     print(json.dumps(report, ensure_ascii=True))
 
 

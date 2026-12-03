@@ -25,7 +25,21 @@ def main():
     rows=[]
     try:
         for mode in("original","online"):
-            startup=Startup(game,files,mode,1500000,35);result=startup.run()
+            startup=Startup(game,files,mode,1500000,35)
+            original_module=startup.module
+            def journal_module(path):
+                source=original_module(path)
+                if path=="runtime/majiro_syscalls.lua":
+                    # This fixture replays text commands after native reset.
+                    # Select that recording mode before the first allocation;
+                    # production pixel checkpoints deliberately omit journals.
+                    return ("local M=(function()\n"+source+"\nend)()\n"
+                            "local create=M.new\n"
+                            "M.new=function(options) options.pixel_checkpoint=false;return create(options)end\n"
+                            "return M\n")
+                return source
+            startup.module=journal_module
+            result=startup.run()
             assert not result["error"]and result["stop"]=="source_ui_wait",result
             # Script and non-image members cannot leak out of mixed update1.arc.
             for name,item in startup.resources.items():
@@ -65,7 +79,12 @@ def main():
                     return image.convert("RGBA"),image if image.mode=="P"else None
                 image,_=decoder.rgba(resolved)if alpha else decoder.pixels(resolved)
                 return image.convert("RGBA"),image if image.mode=="P"else None
+            # Capture the complete transaction for the same tick as the sprite
+            # list. A tick can allocate a new glyph/sprite page; replaying the
+            # previous journal against that newer list references absent pages.
+            startup.lua.globals()["PLAYER_TICK"](startup.clock+16,startup.lua.table())
             commands=list(state["graphics_journal"].values())
+            assert commands,"text-journal replay requires recorded startup allocations"
             for command in commands:
                 if command.startswith(("load ","load8 ")):
                     operation,handle,alpha,name=command.split(" ",3)
@@ -79,14 +98,17 @@ def main():
                             image.tobytes()+(indexed.tobytes()if indexed else b""))
                     command=" ".join((operation,handle,alpha,"fixture://"+path.as_posix()))
                 native(command)
-            startup.lua.globals()["PLAYER_TICK"](startup.clock+16,startup.lua.table())
+            replayed_pages={int(state["frontbuffer"])}
             sprites=[]
             for ident in state["sprite_order"].values():
                 sprite=state["sprites"][ident]
                 if sprite and sprite["destination"]==state["frontbuffer"]and sprite["anti"]<255:
+                    replayed_pages.add(int(sprite["page"]))
                     sprites.append("%d %d %d %d %d %.8g %.8g %.8g %.8g %.8g %d"%tuple(
                         sprite[k]for k in("page","sx","sy","width","height","x","y","xscale","yscale","rotate","anti"))+
                         (" 1"if sprite["extended"]else" 0"))
+            for page in replayed_pages:
+                assert not native(f"pixel {page} 0 0")[0].startswith("ERR"),page
             request=startup.system["screen"]["present"](state["frontbuffer"],"screen","\n".join(sprites))
             _,frame=native(request)
             image=Image.frombytes("RGBA",(800,600),frame)
@@ -94,7 +116,8 @@ def main():
             assert sum(high-low for low,high in extrema)>100,"title frame is blank"
             image.save(folder/(mode+"_title.png"))
             rows.append({"mode":mode,"status":"passed","frame_sha256":hashlib.sha256(frame).hexdigest(),
-                         "extrema":extrema,"source_ui_areas":result["ui_area_count"]})
+                         "extrema":extrema,"source_ui_areas":result["ui_area_count"],
+                         "journal_commands":len(commands),"replayed_present_pages":len(replayed_pages)})
     finally:native.close()
     report={"status":"passed","timestamp":timestamp(),"cases":rows,"device_accessed":False,
         "actual_generated_pixel_core":True,"evidence":str(folder.relative_to(ROOT))}

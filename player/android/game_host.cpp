@@ -1,5 +1,6 @@
 #include "../core/majiro_core.hpp"
 #include "../core/majiro_image.hpp"
+#include "../core/png_opaque.hpp"
 #include "../core/image_resource.hpp"
 #include "../core/lua_script.hpp"
 #include "../core/portable_pixels.hpp"
@@ -10,9 +11,14 @@
 #include "media_cache.hpp"
 #include "lua_memory.hpp"
 #include "event_wait.hpp"
+#include "direct_pointer.hpp"
+#include "video_shared_texture.hpp"
 #include "../core/owner_executor.hpp"
+#include "../core/frame_publication.hpp"
+#include "../core/ordered_presenter.hpp"
 #include "psp_controller.hpp"
 #include "../core/psp_vtimer.hpp"
+#include "../core/standard_platform_clock.hpp"
 #include "../core/psp_runtime_data.hpp"
 #include <optional>
 #include <new>
@@ -24,7 +30,9 @@
 #include <sys/un.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <ctime>
 #include <cstdlib>
@@ -49,14 +57,27 @@ namespace {
 thread_local JNIEnv* env;
 std::unique_ptr<majiro::OwnerExecutor> logic_executor;
 std::unique_ptr<majiro::android_host::EventWait> event_wait;
-uint64_t submitted_sequence=0,completed_sequence=0;
+uint64_t submitted_sequence=0;
+std::atomic<uint64_t> completed_sequence{0};
 bool gpu_backend=false;
+bool force_cpu_backend=false;
 jclass bridge;
 lua_State* lua;
 SDL_Renderer* renderer;
 majiro::android_host::Presentation presentation;
 majiro::android_host::LuaMemory lua_memory;
 std::vector<uint8_t> screen_rgba;
+majiro::render::FramePublication frame_publication;
+majiro::render::OrderedPresenter frame_presenter;
+bool async_presenter=true;
+bool gles3_available=false;
+std::atomic<bool> movie_shared_surface{false};
+int movie_shared_generation=0,movie_shared_disabled_generation=0;
+uint64_t shared_movie_frames=0,shared_movie_cpu_bytes_avoided=0;
+uint64_t shared_scene_revision=0;
+bool shared_scene_is_cpu=true;
+uint64_t shared_scene_epoch=0,shared_drawn_scene_epoch=0;
+int shared_drawn_movie_generation=0,shared_drawn_movie_sequence=0;
 uint64_t screen_cpu_updates=0,last_render_error_log=0;
 uint64_t vm_time_us=0,present_time_us=0,jni_time_us=0,perf_frequency=0;
 uint64_t tick_wall_us=0,logic_time_us=0,owner_wait_us=0;
@@ -114,11 +135,18 @@ struct CachedImage {
     uint64_t last_used = 0;
 };
 std::map<std::string, CachedImage> image_cache;
-constexpr size_t IMAGE_CACHE_BUDGET = 64u * 1024u * 1024u;
+size_t image_cache_budget = 64u * 1024u * 1024u;
 size_t image_cache_bytes = 0;
 uint64_t image_cache_clock = 0;
 uint64_t image_cache_hits = 0, image_cache_misses = 0, image_cache_evictions = 0;
+uint64_t image_read_us=0,image_decode_us=0,image_copy_us=0,image_patch_us=0,image_patch_hashes=0;
+uint64_t image_native_png_hits=0,image_native_png_fallbacks=0,image_native_png_us=0;
+uint64_t image_native_png_rgba_bytes=0,image_bridge_copy_bytes_avoided=0;
 std::map<std::string,bool> png_transparency_cache;
+// Only the deterministic name-to-overlay filename is memoized. Overlay bytes
+// and existence remain live, so replacing a patch does not reuse old content.
+std::map<std::string,std::string> image_patch_labels;
+size_t image_patch_label_bytes=0;
 std::vector<uint8_t> password;
 bool has_password = false;
 struct CachedAudio { std::string path; double duration; uint64_t bytes; };
@@ -128,10 +156,10 @@ struct DebugClient { int descriptor; std::string command; };
 std::vector<DebugClient> debug_clients;
 majiro::Image movie_rgba;
 int movie_page=0,movie_sequence=-1;
-bool movie_texture_mode=false,movie_surface_active=false;
-bool movie_clear_background=false;
+std::atomic<bool> movie_texture_mode{false},movie_surface_active{false};
+std::atomic<bool> movie_clear_background{false};
 SDL_FRect movie_rect{0,0,1280,720};
-void refresh_movie_frame();
+void refresh_movie_frame(bool force_cpu=false);
 bool psp_display_owned();
 std::map<int, bool> key_down;
 std::map<int, int> physical_keys;
@@ -191,6 +219,15 @@ void draw_startup_splash(SDL_Renderer* target) {
 }
 
 void need(bool value, const std::string& why) { if (!value) throw std::runtime_error(why); }
+void update_client_dimensions(int width,int height){
+    int current_width=0,current_height=0;
+    SDL_RendererLogicalPresentation mode;
+    need(SDL_GetRenderLogicalPresentation(renderer,&current_width,&current_height,&mode),SDL_GetError());
+    const bool disabled=mode==SDL_LOGICAL_PRESENTATION_DISABLED;
+    if(disabled)mode=SDL_LOGICAL_PRESENTATION_LETTERBOX;
+    if(disabled||width!=current_width||height!=current_height)
+        need(SDL_SetRenderLogicalPresentation(renderer,width,height,mode),SDL_GetError());
+}
 void checked_java() {
     if (!env->ExceptionCheck()) return;
     jthrowable error = env->ExceptionOccurred();
@@ -574,7 +611,7 @@ void clear_image_cache() {
     image_cache_bytes = 0;
 }
 void trim_image_cache(const std::string& protected_name) {
-    while (image_cache_bytes > IMAGE_CACHE_BUDGET && image_cache.size() > 1) {
+    while (image_cache_bytes > image_cache_budget && image_cache.size() > 1) {
         auto candidate = image_cache.end();
         for (auto it = image_cache.begin(); it != image_cache.end(); ++it) {
             if (it->first == protected_name) continue;
@@ -629,33 +666,64 @@ majiro::Image load_image(std::string name, bool with_alpha=false, std::set<std::
         return finish(cached->second.image);
     }
     ++image_cache_misses;
+    const auto read_began=SDL_GetPerformanceCounter();
     auto bytes = read_member(name);
-    const auto& original_name = name;
-    auto label_hash = hash(std::vector<uint8_t>(original_name.begin(), original_name.end()));
-    bool localized_image = false;
-    auto replacement = translation_mode=="local"?
-        java_read("patches/images/" + label_hash.substr(0, 20) + ".png", false, &localized_image):std::vector<uint8_t>{};
-    if (localized_image) bytes = std::move(replacement);
+    image_read_us+=elapsed_us(read_began);
+    if(translation_mode=="local"){
+        const auto patch_began=SDL_GetPerformanceCounter();
+        std::string label_hash;
+        const auto label=image_patch_labels.find(name);
+        if(label!=image_patch_labels.end())label_hash=label->second;
+        else{
+            label_hash=hash(std::vector<uint8_t>(name.begin(),name.end())).substr(0,20);
+            ++image_patch_hashes;
+            if(image_patch_labels.size()<4096&&image_patch_label_bytes+name.size()+20<=512u*1024){
+                image_patch_labels.emplace(name,label_hash);image_patch_label_bytes+=name.size()+20;
+            }
+        }
+        bool localized_image=false;
+        auto replacement=java_read("patches/images/"+label_hash+".png",false,&localized_image);
+        if(localized_image)bytes=std::move(replacement);
+        image_patch_us+=elapsed_us(patch_began);
+    }
     majiro::Image image;
     if (bytes.size() >= 8 && ((bytes[0] == 0x89 && bytes[1] == 'P')||
             (bytes[0]=='B'&&bytes[1]=='M'))) {
-        auto data = byte_array(bytes);
-        auto array = static_cast<jintArray>(env->CallStaticObjectMethod(bridge, method("bitmap", "([B)[I"), data));
-        env->DeleteLocalRef(data); checked_java();
-        std::vector<jint> values(static_cast<size_t>(env->GetArrayLength(array)));
-        env->GetIntArrayRegion(array, 0, values.size(), values.data()); env->DeleteLocalRef(array);
-        image.width = values[0]; image.height = values[1]; image.rgba.resize(size_t(image.width) * image.height * 4);
-        for (size_t i = 2; i < values.size(); ++i) {
-            auto value = uint32_t(values[i]); auto at = (i - 2) * 4;
-            image.rgba[at] = uint8_t(value >> 16); image.rgba[at + 1] = uint8_t(value >> 8);
-            image.rgba[at + 2] = uint8_t(value); image.rgba[at + 3] = uint8_t(value >> 24);
+        const auto decode_began=SDL_GetPerformanceCounter();
+        auto native_png=bytes[0]==0x89?majiro::png_opaque::decode(bytes):std::nullopt;
+        if(bytes[0]==0x89)image_native_png_us+=elapsed_us(decode_began);
+        if(native_png) {
+            image=std::move(*native_png);
+            ++image_native_png_hits;
+            image_native_png_rgba_bytes+=image.rgba.size();
+            // Encoded byte[] + Bitmap.getPixels + GetIntArrayRegion + ARGB swizzle.
+            image_bridge_copy_bytes_avoided+=bytes.size()+image.rgba.size()*3+16;
+            image_decode_us+=elapsed_us(decode_began);
+        } else {
+            if(bytes[0]==0x89)++image_native_png_fallbacks;
+            auto data = byte_array(bytes);
+            auto array = static_cast<jintArray>(env->CallStaticObjectMethod(bridge, method("bitmap", "([B)[I"), data));
+            env->DeleteLocalRef(data); checked_java();
+            image_decode_us+=elapsed_us(decode_began);
+            const auto copy_began=SDL_GetPerformanceCounter();
+            std::vector<jint> values(static_cast<size_t>(env->GetArrayLength(array)));
+            env->GetIntArrayRegion(array, 0, values.size(), values.data()); env->DeleteLocalRef(array);
+            image.width = values[0]; image.height = values[1]; image.rgba.resize(size_t(image.width) * image.height * 4);
+            for (size_t i = 2; i < values.size(); ++i) {
+                auto value = uint32_t(values[i]); auto at = (i - 2) * 4;
+                image.rgba[at] = uint8_t(value >> 16); image.rgba[at + 1] = uint8_t(value >> 8);
+                image.rgba[at + 2] = uint8_t(value); image.rgba[at + 3] = uint8_t(value >> 24);
+            }
+            image_copy_us+=elapsed_us(copy_began);
         }
+        const auto indices_began=SDL_GetPerformanceCounter();
         if (name.size() >= 4 && name.substr(name.size() - 4) == ".rc8") {
             image.indices.resize(size_t(image.width) * image.height);
             for (unsigned i = 0; i < 256; ++i)
                 image.palette[i * 3] = image.palette[i * 3 + 1] = image.palette[i * 3 + 2] = uint8_t(i);
             for (size_t i = 0; i < image.indices.size(); ++i) image.indices[i] = image.rgba[i * 4];
         }
+        image_copy_us+=elapsed_us(indices_began);
     } else {
         bool encrypted = bytes.size() >= 8 && bytes[4] == 'T' && bytes[5] == 'S';
         if (encrypted && !has_password) discover_password();
@@ -681,6 +749,9 @@ template<int (*Function)(lua_State*),bool Owner=true>
 int guarded(lua_State* state) {
     try {
         if constexpr(Owner)if(logic_executor&&!logic_executor->is_owner())return logic_executor->call([&]{
+            // A staged frame precedes this host action in MJO order. Publish
+            // it before actions can replace the movie, resize, or reset pages.
+            frame_presenter.drain();
             // A local protected boundary is essential: luaL_check* must never
             // longjmp from the SDL owner into the suspended producer thread.
             const int arguments=lua_gettop(state);
@@ -690,6 +761,7 @@ int guarded(lua_State* state) {
             }
             return lua_gettop(state);
         });
+        if constexpr(Owner)frame_presenter.drain();
         return Function(state);
     }
     catch (const std::exception& error) { return luaL_error(state, "%s", error.what()); }
@@ -1121,7 +1193,11 @@ int graphics(lua_State* state) {
     if(request.rfind("present",0)==0&&result.rfind("OK",0)==0){
         const auto sequence=++submitted_sequence;
         auto complete=[sequence]{completed_sequence=sequence;if(event_wait)event_wait->signal();};
-        if(logic_executor)logic_executor->post(complete);else complete();
+        auto acknowledge=[complete]{
+            if(async_presenter&&logic_executor)frame_presenter.acknowledge(complete);
+            else complete();
+        };
+        if(logic_executor)logic_executor->post(acknowledge);else acknowledge();
     }
     if(result.rfind("ERR",0)==0){
         auto operation=request.substr(0,request.find('\n'));
@@ -1130,12 +1206,37 @@ int graphics(lua_State* state) {
     }
     lua_pushlstring(state, result.data(), result.size()); return 1;
 }
-int present_receipt(lua_State* state){lua_pushnumber(state,double(completed_sequence));return 1;}
+int graphics_typed(lua_State* state) {
+    if(movie_texture_mode){
+        if(logic_executor)logic_executor->call([]{refresh_movie_frame();});else refresh_movie_frame();
+    }
+    const auto operation=argument(state,1);
+    const auto count=lua_gettop(state)-1;
+    need(count>0&&count<=11,"structured graphics operand count");
+    std::array<int64_t,11> values;
+    for(int n=0;n<count;++n) {
+        const auto value=double(luaL_checknumber(state,n+2));
+        need(std::isfinite(value)&&std::trunc(value)==value&&std::abs(value)<=9007199254740991.0,
+            "structured graphics operand must be an exact integer");
+        values[size_t(n)]=int64_t(value);
+    }
+    const auto result=majiro::pixels::command_typed(operation,values.data(),size_t(count));
+    if(result.rfind("ERR",0)==0)debug("pixel_error="+result+" structured_operation="+operation);
+    lua_pushlstring(state,result.data(),result.size());return 1;
+}
+int present_receipt(lua_State* state){lua_pushnumber(state,double(completed_sequence.load()));return 1;}
+int native_vm_run(lua_State* state){return majiro::native_vm_run(state);}
 int render_backend(lua_State* state){
     const auto selected=argument(state,1);
-    need(selected=="cpu"||selected=="gpu","render backend must be cpu or gpu");
-    gpu_backend=selected=="gpu";majiro::pixels::display_lists(gpu_backend);
-    lua_pushstring(state,selected.c_str());return 1;
+    need(selected=="cpu"||selected=="gpu"||selected=="auto","render backend must be cpu, gpu or auto");
+    std::string reason;
+    gles3_available=presentation.resident.initialize(renderer,reason);
+    if(gles3_available)majiro::android_host::video_shared::set_share(
+        presentation.resident.shared_display(),presentation.resident.shared_context());
+    gpu_backend=selected!="cpu"&&gles3_available;
+    majiro::pixels::display_lists(gpu_backend);
+    if(selected!="cpu"&&!gles3_available)debug("GLES3 unavailable; CPU renderer: "+reason);
+    lua_pushstring(state,gpu_backend?"gpu":"cpu");return 1;
 }
 int external_save(lua_State* state){
     auto action=java_string(argument(state,1)),data=java_string(argument(state,2));
@@ -1240,6 +1341,9 @@ int change_cursor(lua_State* state) {
 int set_clock(lua_State* state) {
     clock_adjust = uint64_t(luaL_checknumber(state, 1)) - (SDL_GetTicks() - began); return 0;
 }
+int monotonic_seconds(lua_State* state) {
+    lua_pushnumber(state,double(SDL_GetTicksNS())*1e-9);return 1;
+}
 int platform(lua_State* state) {
     auto action=argument(state,1);
     if(action=="caps_get"){
@@ -1303,10 +1407,11 @@ int screen_mode(lua_State* state) {
 int screen_fit(lua_State* state) {
     auto value=argument(state,1);
     char* end=nullptr;auto fit=std::strtol(value.c_str(),&end,10)!=0;
-    int width=screen_width,height=screen_height;
+    int width=0,height=0;
+    SDL_RendererLogicalPresentation mode;
+    need(SDL_GetRenderLogicalPresentation(renderer,&width,&height,&mode),SDL_GetError());
     if(width<=0||height<=0){
-        SDL_RendererLogicalPresentation mode;
-        need(SDL_GetRenderLogicalPresentation(renderer,&width,&height,&mode),SDL_GetError());
+        width=screen_width;height=screen_height;
     }
     need(width>0&&height>0,"screen fit requires initialized game dimensions");
     need(SDL_SetRenderLogicalPresentation(renderer,width,height,
@@ -1402,12 +1507,32 @@ int movie_position(lua_State* state){
     auto position=env->CallStaticLongMethod(bridge,method("moviePosition","()J"));
     checked_java();lua_pushnumber(state,double(position));return 1;
 }
-void refresh_movie_frame(){
+void refresh_movie_frame(bool force_cpu){
     if(psp_display_owned())return;
     if(!movie_texture_mode&&!movie_surface_active)return;
-    auto array=static_cast<jintArray>(env->CallStaticObjectMethod(bridge,method("movieFrame","()[I")));
+    movie_shared_surface=false;
+    if(!force_cpu&&gles3_available&&movie_surface_active){
+        auto shared=static_cast<jintArray>(env->CallStaticObjectMethod(bridge,method("movieSharedFrame","()[I")));
+        checked_java();
+        if(shared){
+            if(env->GetArrayLength(shared)>=5){
+                jint metadata[5];env->GetIntArrayRegion(shared,0,5,metadata);checked_java();
+                movie_shared_generation=metadata[0];
+                movie_shared_surface=metadata[4]!=0&&metadata[0]!=movie_shared_disabled_generation;
+                force_cpu=metadata[4]!=0&&metadata[0]==movie_shared_disabled_generation;
+            }
+            env->DeleteLocalRef(shared);
+        }
+        // Surface playback samples a shared GPU texture. CPU pages and
+        // checkpoint queries continue through movieFrame on demand.
+        if(movie_shared_surface)return;
+    }
+    auto array=static_cast<jintArray>(env->CallStaticObjectMethod(bridge,method(force_cpu?"movieCpuFrame":"movieFrame","()[I")));
     checked_java();
-    if(!array)return;
+    if(!array){
+        if(force_cpu){movie_rgba={};movie_sequence=-1;presentation.movie.changed();}
+        return;
+    }
     jsize count=env->GetArrayLength(array);
     need(count>=3,"movie RGBA frame missing dimensions");
     jint head[3];env->GetIntArrayRegion(array,0,3,head);checked_java();
@@ -1429,6 +1554,61 @@ void refresh_movie_frame(){
         presentation.movie.changed();
     }
 }
+void fallback_shared_movie(const std::string& reason){
+    debug(reason);
+    movie_shared_disabled_generation=movie_shared_generation;movie_shared_surface=false;
+    refresh_movie_frame(true);
+}
+bool draw_shared_movie(){
+    if(!movie_shared_surface||!movie_surface_active||psp_display_owned())return false;
+    if(!presentation.native_available()){
+        fallback_shared_movie("GLES presentation retired; using the SDL fallback");return false;
+    }
+    auto& resident=presentation.resident;
+    std::string error;
+    if(!movie_clear_background&&shared_scene_is_cpu&&shared_scene_revision!=screen_cpu_updates){
+        if(!resident.scene_frame(renderer,screen_width,screen_height,screen_rgba,screen_cpu_updates,error)){
+            fallback_shared_movie("shared video scene upload failed: "+error);return false;
+        }
+        shared_scene_revision=screen_cpu_updates;
+    }
+    majiro::android_host::video_shared::Frame frame;
+    if(!resident.with_context([&]{frame=majiro::android_host::video_shared::acquire_latest(movie_shared_generation);return true;},error)){
+        fallback_shared_movie("shared video context unavailable: "+error);return false;
+    }
+    // Before the first decoded frame, publish the requested scene/black
+    // background once. A present receipt must still refer to an actual swap.
+    if(!frame){
+        if(shared_drawn_scene_epoch==shared_scene_epoch)return true;
+        if(!resident.draw_shared(renderer,0,1,1,movie_rect,!movie_clear_background,error)){
+            fallback_shared_movie("shared video background presentation failed: "+error);return false;
+        }
+        presentation.external_presented();
+        shared_drawn_scene_epoch=shared_scene_epoch;return true;
+    }
+    if(frame.generation==shared_drawn_movie_generation&&frame.sequence==shared_drawn_movie_sequence&&
+       shared_scene_epoch==shared_drawn_scene_epoch){
+        const bool released=resident.with_context([&]{return majiro::android_host::video_shared::release(frame.token);},error);
+        if(!released)majiro::android_host::video_shared::retire(frame.token);
+        if(!released)fallback_shared_movie("shared video lease return failed: "+error);
+        return released;
+    }
+    const bool ok=resident.draw_shared(renderer,frame.texture,frame.width,frame.height,movie_rect,
+        !movie_clear_background,error);
+    std::string release_error;
+    const bool released=resident.with_context([&]{return majiro::android_host::video_shared::release(frame.token);},release_error);
+    if(!released)majiro::android_host::video_shared::retire(frame.token);
+    if(!ok||!released){
+        fallback_shared_movie("shared video presentation failed: "+error+release_error);return false;
+    }
+    presentation.external_presented();
+    if(frame.generation!=shared_drawn_movie_generation||frame.sequence!=shared_drawn_movie_sequence){
+        ++shared_movie_frames;shared_movie_cpu_bytes_avoided+=uint64_t(frame.width)*frame.height*4;
+    }
+    shared_drawn_movie_generation=frame.generation;shared_drawn_movie_sequence=frame.sequence;
+    shared_drawn_scene_epoch=shared_scene_epoch;
+    return true;
+}
 int movie(lua_State* state) {
     auto action=argument(state,1);
     if(action=="texture_width"){lua_pushnumber(state,movie_rgba.width);return 1;}
@@ -1446,8 +1626,8 @@ int movie(lua_State* state) {
         }
         movie_texture_mode=action=="texture_play";movie_surface_active=!movie_texture_mode;
         movie_clear_background=numeric(state,2,"clear",1)!=0;
-        movie_sequence=-1;movie_rgba={};
-        presentation.movie.invalidate();
+        movie_sequence=-1;movie_rgba={};movie_shared_surface=false;movie_shared_generation=0;++shared_scene_epoch;
+        presentation.movie.invalidate();presentation.redraw();
         movie_rect={float(numeric(state,2,"x")),float(numeric(state,2,"y")),
                     float(numeric(state,2,"width",screen_width>0?screen_width:1280)),
                     float(numeric(state,2,"height",screen_height>0?screen_height:720))};
@@ -1466,11 +1646,11 @@ int movie(lua_State* state) {
             boolean(state,2,"repeat_play"),jlong(numeric(state,2,"range_from")),
             jlong(numeric(state,2,"range_to",-1)));
     if(playing)refresh_movie_frame();
-    if(action=="status"&&result==0)movie_surface_active=false;
+    if(action=="status"&&result==0&&movie_surface_active){movie_surface_active=false;presentation.redraw();}
     if(action=="stop"||action=="texture_stop"||detach){
         if(movie_page>0&&!detach)majiro::pixels::command("release "+std::to_string(movie_page));
         movie_page=0;movie_texture_mode=false;movie_surface_active=false;movie_rgba={};
-        presentation.movie.invalidate();
+        presentation.movie.invalidate();presentation.redraw();
     }
     lua_pushnumber(state, result); return 1;
 }
@@ -1528,11 +1708,11 @@ void host_functions() {
     HOST(archive_state);
     HOST(script_file_read);HOST(script_file_write);
     HOST(member_names); HOST(identity); HOST(engine_requirements); HOST(image_metadata); HOST(image_asset); HOST(script);
-    PRODUCER(graphics); HOST(storage);HOST(external_save); HOST(dialog);HOST(platform); HOST(debug_output);HOST(startup_phase); HOST(load_font);
+    PRODUCER(graphics);PRODUCER(graphics_typed); HOST(storage);HOST(external_save); HOST(dialog);HOST(platform); HOST(debug_output);HOST(startup_phase); HOST(load_font);
     HOST(wallpaper); HOST(change_cursor);
     HOST(resize_window);
     HOST(font_filter);
-    HOST(set_clock); HOST(screen_mode);HOST(screen_fit); HOST(font_dialog);
+    HOST(set_clock); PRODUCER(monotonic_seconds); HOST(screen_mode);HOST(screen_fit); HOST(font_dialog);
     HOST(media_asset); HOST(audio); HOST(movie); HOST(movie_position); HOST(movies); HOST(movie_asset);
     HOST(psp_movie);
     HOST(psp_display);
@@ -1543,7 +1723,7 @@ void host_functions() {
 #endif
     HOST(psp_vtimer);
     HOST(picture_key);
-    HOST(present_receipt);PRODUCER(render_backend);
+    PRODUCER(present_receipt);HOST(render_backend);PRODUCER(native_vm_run);
 #undef PRODUCER
 #undef HOST
     lua_setglobal(lua, "HOST");
@@ -1608,6 +1788,20 @@ majiro::android_host::FrameView screen_frame() {
 majiro::android_host::FrameView movie_frame() {
     return {int(movie_rgba.width),int(movie_rgba.height),&movie_rgba.rgba};
 }
+void reset_presentation(Uint32 type){
+    auto& resident=presentation.resident;
+    const auto old_display=resident.shared_display();
+    const auto old_context=resident.shared_context();
+    majiro::android_host::video_shared::reset_share();
+    std::string ignored;
+    resident.with_context([]{majiro::android_host::video_shared::collect_retired();return true;},ignored);
+    gles3_available=false;movie_shared_surface=false;
+    gpu_backend=false;majiro::pixels::display_lists(false);
+    presentation.event(type);
+    if(old_context!=EGL_NO_CONTEXT)
+        majiro::android_host::video_shared::retire_destroyed_context(old_display,old_context);
+    shared_scene_revision=0;++shared_scene_epoch;
+}
 std::string render_stats(bool detailed=true) {
     int output_width=0,output_height=0;
     bool output_ok=renderer&&SDL_GetRenderOutputSize(renderer,&output_width,&output_height);
@@ -1639,6 +1833,8 @@ std::string render_stats(bool detailed=true) {
        <<",\"gpu_frames\":"<<presentation.resident.frames
        <<",\"gpu_draws\":"<<presentation.resident.draws
        <<",\"gpu_evictions\":"<<presentation.resident.evictions
+       <<",\"gpu_framebuffer_blits\":"<<presentation.resident.pixels.blits
+       <<",\"gles_swaps\":"<<presentation.resident.swaps
        <<",\"submit_sequence\":"<<submitted_sequence<<",\"complete_sequence\":"<<completed_sequence
        <<",\"logic_worker\":"<<(logic_executor?"true":"false")
        <<",\"upload_bytes\":"<<(presentation.screen.uploaded_bytes+presentation.movie.uploaded_bytes)
@@ -1648,6 +1844,27 @@ std::string render_stats(bool detailed=true) {
        <<",\"image_cache_hits\":"<<image_cache_hits
        <<",\"image_cache_misses\":"<<image_cache_misses
        <<",\"image_cache_evictions\":"<<image_cache_evictions
+       <<",\"image_cache_budget\":"<<image_cache_budget
+       <<",\"frame_copied_publications\":"<<frame_publication.copied_frames
+       <<",\"frame_owned_publications\":"<<frame_publication.owned_frames
+       <<",\"frame_publication_copy_bytes\":"<<frame_publication.copied_bytes
+       <<",\"async_presenter\":"<<(async_presenter?"true":"false")
+       <<",\"presenter_staged\":"<<frame_presenter.staged
+       <<",\"presenter_drawn\":"<<frame_presenter.drawn
+       <<",\"presenter_backpressure\":"<<frame_presenter.backpressure
+       <<",\"gles3_available\":"<<(gles3_available?"true":"false")
+       <<",\"shared_movie_frames\":"<<shared_movie_frames
+       <<",\"shared_movie_cpu_bytes_avoided\":"<<shared_movie_cpu_bytes_avoided
+       <<",\"image_read_us\":"<<image_read_us
+       <<",\"image_decode_us\":"<<image_decode_us
+       <<",\"image_copy_us\":"<<image_copy_us
+       <<",\"image_patch_us\":"<<image_patch_us
+       <<",\"image_patch_hashes\":"<<image_patch_hashes
+       <<",\"image_native_png_hits\":"<<image_native_png_hits
+       <<",\"image_native_png_fallbacks\":"<<image_native_png_fallbacks
+       <<",\"image_native_png_us\":"<<image_native_png_us
+       <<",\"image_native_png_rgba_bytes\":"<<image_native_png_rgba_bytes
+       <<",\"image_bridge_copy_bytes_avoided\":"<<image_bridge_copy_bytes_avoided
        <<",\"screen_texture\":"<<(presentation.screen.get()?"true":"false")
        <<",\"screen_dirty\":"<<(presentation.screen.dirty()?"true":"false")
        <<",\"screen_uploads\":"<<presentation.screen.uploads
@@ -1716,6 +1933,16 @@ std::string frame_timings(bool start) {
     return out.str();
 }
 
+void schedule_presentation(std::function<void()> draw){
+    if(!logic_executor||logic_executor->is_owner()){
+        // Explicit owner-side PSP/debug presentations complete synchronously.
+        frame_presenter.drain();draw();return;
+    }
+    auto publish=[draw=std::move(draw)]()mutable{
+        if(async_presenter){frame_presenter.submit(std::move(draw));frame_presenter.drain();}else draw();
+    };
+    logic_executor->post(std::move(publish));
+}
 void install_pixels() {
     majiro::pixels::Host callbacks;
     callbacks.load = [](const std::string& name,bool alpha) { return load_image(name,alpha); };
@@ -1731,21 +1958,23 @@ void install_pixels() {
         majiro::pixels::GlyphRaster result; result.width = data[0]; result.height = data[1];
         result.alpha.assign(data.begin() + 2, data.end()); return result;
     };
-    callbacks.present_frame = [](int width,int height,const std::vector<uint8_t>& pixels,bool comparable) {
-        majiro::android_host::validate_rgba(width,height,pixels);
-        auto publish=[width,height,pixels,comparable]()mutable{
+    auto publish_frame=[](int width,int height,majiro::render::FramePublication::Lease frame,bool comparable) {
+        auto publish=[width,height,frame=std::move(frame),comparable]{
+        std::unique_lock frame_lock(frame->mutex);
+        auto& pixels=frame->pixels;
         const bool resized=width!=screen_width||height!=screen_height;
-        if(resized)need(SDL_SetRenderLogicalPresentation(renderer,width,height,
-            SDL_LOGICAL_PRESENTATION_LETTERBOX),SDL_GetError());
-        if(comparable&&!resized){
+        update_client_dimensions(width,height);
+        if(comparable&&!resized&&shared_scene_is_cpu){
             if(!presentation.screen.changed_frame(width,height,screen_rgba,pixels))return;
         }else presentation.screen.changed();
         presentation.software();
-        screen_rgba=std::move(pixels);screen_width=width;screen_height=height;++screen_cpu_updates;
+        shared_scene_is_cpu=true;++shared_scene_epoch;
+        screen_rgba.swap(pixels);screen_width=width;screen_height=height;++screen_cpu_updates;
+        frame_lock.unlock();
         if(screen_cpu_updates==1)
             debug("startup phase=first_frame elapsed_ms="+std::to_string(SDL_GetTicks()-startup_started));
         const auto started=SDL_GetPerformanceCounter();
-        need(presentation.draw(renderer,screen_frame(),movie_frame(),
+        if(!draw_shared_movie())need(presentation.draw(renderer,screen_frame(),movie_frame(),
             !movie_surface_active||!movie_clear_background||psp_display_owned(),
             movie_surface_active&&!psp_display_owned(),movie_rect),presentation.last_error);
         present_time_us+=elapsed_us(started);
@@ -1759,21 +1988,58 @@ void install_pixels() {
             }else ++dropped_frames;
         }
         };
-        if(logic_executor)logic_executor->post(std::move(publish));else publish();
+        schedule_presentation(std::move(publish));
         return true;
     };
+    callbacks.present_frame=[publish_frame](int width,int height,const std::vector<uint8_t>& pixels,bool comparable){
+        majiro::android_host::validate_rgba(width,height,pixels);
+        return publish_frame(width,height,frame_publication.copy(pixels),comparable);
+    };
+    callbacks.present_owned_frame=[publish_frame](int width,int height,std::vector<uint8_t>& pixels,bool comparable){
+        majiro::android_host::validate_rgba(width,height,pixels);
+        return publish_frame(width,height,frame_publication.transfer(pixels),comparable);
+    };
     callbacks.display_list=[](const majiro::render::DisplayList& list){
-        if(movie_surface_active||movie_texture_mode)return false;
+        if(movie_texture_mode||(movie_surface_active&&!movie_shared_surface))return false;
         std::set<uint64_t> textures;size_t bytes=0;
-        for(const auto& draw:list.draws)if(textures.insert(draw.texture.identity).second)bytes+=draw.texture.rgba->size();
+        for(const auto& draw:list.draws){
+            if(textures.insert(draw.texture.identity).second)bytes+=draw.texture.rgba->size();
+            if(draw.mask.rgba&&textures.insert(draw.mask.identity).second)bytes+=draw.mask.rgba->size();
+        }
         if(bytes>majiro::android_host::ResidentDisplay::budget)return false;
         auto publish=[list]{
-            need(SDL_SetRenderLogicalPresentation(renderer,list.width,list.height,SDL_LOGICAL_PRESENTATION_LETTERBOX),SDL_GetError());
+            update_client_dimensions(list.width,list.height);
             const auto started=SDL_GetPerformanceCounter();
-            need(presentation.submit_list(renderer,list),presentation.last_error);
+            shared_scene_is_cpu=false;++shared_scene_epoch;
+            presentation.retain_list(list);
+            if(movie_surface_active){
+                bool drawn=false;
+                if(movie_shared_surface){
+                    std::string error;
+                    if(presentation.resident.prepare_list(renderer,list,error))drawn=draw_shared_movie();
+                    else fallback_shared_movie("shared video scene rendering failed: "+error);
+                }
+                if(!drawn){
+                    // The list was already accepted on the logic thread. Its
+                    // immutable textures restore this exact scene even after
+                    // an EGL reset, without touching live portable pages.
+                    screen_rgba=majiro::render::materialize(list);
+                    screen_width=list.width;screen_height=list.height;++screen_cpu_updates;
+                    shared_scene_is_cpu=true;++shared_scene_epoch;
+                    presentation.software();presentation.screen.changed();
+                    refresh_movie_frame(true);
+                    need(presentation.draw(renderer,screen_frame(),movie_frame(),
+                        !movie_clear_background||psp_display_owned(),
+                        movie_surface_active&&!psp_display_owned(),movie_rect),presentation.last_error);
+                }
+            }else if(!gles3_available||!presentation.submit_list(renderer,list)){
+                presentation.fallback_list();
+                force_cpu_backend=true;
+                need(presentation.draw(renderer,screen_frame(),movie_frame(),true,false,movie_rect),presentation.last_error);
+            }
             present_time_us+=elapsed_us(started);
         };
-        if(logic_executor)logic_executor->post(std::move(publish));else publish();
+        schedule_presentation(std::move(publish));
         return true;
     };
     callbacks.png = [](const std::string& path, int w, int h, const std::vector<uint8_t>& pixels) {
@@ -1982,10 +2248,20 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         root_uri = argc > 1 ? argv[1] : "";
         if(argc>2&&argv[2]&&argv[2][0])root_uri+="\n"+std::string(argv[2]);
         SDL_SetHint(SDL_HINT_ANDROID_ALLOW_RECREATE_ACTIVITY,"1");
+        // Dispatch native touch and pen exactly once, without SDL synthesizing
+        // a second input stream that can steal pointer ownership.
+        SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS,"0");
+        SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS,"0");
+        SDL_SetHint(SDL_HINT_PEN_MOUSE_EVENTS,"0");
+        SDL_SetHint(SDL_HINT_PEN_TOUCH_EVENTS,"0");
         need(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD), SDL_GetError());
+        const char* pipeline_setting=std::getenv("MAJIRO_ASYNC_PRESENTER");
+        async_presenter=!pipeline_setting||std::strcmp(pipeline_setting,"0")!=0;
         window = SDL_CreateWindow("majiro模拟器", 1280, 720, SDL_WINDOW_FULLSCREEN);
         need(window != nullptr, SDL_GetError());
-        renderer = SDL_CreateRenderer(window, nullptr); need(renderer != nullptr, SDL_GetError());
+        renderer = SDL_CreateRenderer(window, "opengles2");
+        if(!renderer)renderer=SDL_CreateRenderer(window,nullptr);
+        need(renderer != nullptr, SDL_GetError());
         vsync_request_ok=SDL_SetRenderVSync(renderer, 1);
         draw_startup_splash(renderer);
         startup_started=SDL_GetTicks();
@@ -2001,6 +2277,11 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         logic_executor=std::make_unique<majiro::OwnerExecutor>();
         lua_getglobal(lua, "PLAYER_SIZE"); need(lua_pcall(lua, 0, 2, 0) == 0, "game dimensions");
         int logical_w = int(lua_tonumber(lua, -2)), logical_h = int(lua_tonumber(lua, -1)); lua_pop(lua, 2);
+        const auto requested_cache=env->CallStaticLongMethod(bridge,
+            method("imageCacheBudgetBytes","(II)J"),logical_w,logical_h);checked_java();
+        image_cache_budget=size_t(std::clamp<jlong>(requested_cache,
+            64LL*1024*1024,256LL*1024*1024));
+        trim_image_cache("");
         SDL_SetRenderLogicalPresentation(renderer, logical_w, logical_h, SDL_LOGICAL_PRESENTATION_LETTERBOX);
         bool quit = false, paused = false; float x = float(logical_w / 2), y = float(logical_h / 2);
         uint64_t paused_at = 0;
@@ -2023,42 +2304,83 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             lua_pop(lua,1);
         };
         event_wait=std::make_unique<majiro::android_host::EventWait>();
+        majiro::android_host::DirectPointer direct_pointer;
         while (!quit) {
             event_wait->before_poll();
             SDL_Event event; int buttons = 0,input_activity=0;
             std::vector<int> pressed;
             while (SDL_PollEvent(&event)) {
+                if((event.type==SDL_EVENT_MOUSE_MOTION&&(event.motion.which==SDL_TOUCH_MOUSEID||event.motion.which==SDL_PEN_MOUSEID))||
+                   ((event.type==SDL_EVENT_MOUSE_BUTTON_DOWN||event.type==SDL_EVENT_MOUSE_BUTTON_UP)&&
+                    (event.button.which==SDL_TOUCH_MOUSEID||event.button.which==SDL_PEN_MOUSEID)))continue;
                 if(event.type==SDL_EVENT_KEY_DOWN||event.type==SDL_EVENT_MOUSE_BUTTON_DOWN||
                    event.type==SDL_EVENT_MOUSE_WHEEL)++input_activity;
                 if(event.type==SDL_EVENT_RENDER_DEVICE_RESET||event.type==SDL_EVENT_RENDER_TARGETS_RESET){
                     if(!event.render.windowID||event.render.windowID==SDL_GetWindowID(window)){
-                        presentation.event(event.type);debug("render_reset="+presentation.last_event);
+                        reset_presentation(event.type);debug("render_reset="+presentation.last_event);
                     }
                 }else if(event.type==SDL_EVENT_RENDER_DEVICE_LOST){
                     if(!event.render.windowID||event.render.windowID==SDL_GetWindowID(window))
                         throw std::runtime_error("SDL renderer device permanently lost; restart this game session");
                 }else if(event.type==SDL_EVENT_WINDOW_EXPOSED||event.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED){
-                    if(event.window.windowID==SDL_GetWindowID(window))presentation.reupload();
+                    if(event.window.windowID==SDL_GetWindowID(window)){presentation.redraw();++shared_scene_epoch;}
                 }
                 SDL_ConvertEventToRenderCoordinates(renderer, &event);
                 if (event.type == SDL_EVENT_QUIT) quit = true;
                 else if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
                     if (!paused) paused_at = SDL_GetTicks();
                     paused = true; render_paused=true; held = 0;
+                    direct_pointer.cancel();
                     key_down.clear();physical_keys.clear();buttons=0;pressed.clear();input_activity=0;
                     psp_input_focused=false;
                 } else if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
                     if (paused) began += SDL_GetTicks() - paused_at;
                     paused = false;render_paused=false;psp_input_focused=true;
-                    presentation.event(SDL_EVENT_DID_ENTER_FOREGROUND);
+                    reset_presentation(SDL_EVENT_DID_ENTER_FOREGROUND);
                 }
                 else if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST){
+                    direct_pointer.cancel();
                     key_down.clear();physical_keys.clear();held=0;buttons=0;pressed.clear();
                     psp_input_focused=false;
                 }
                 else if(event.type==SDL_EVENT_WINDOW_FOCUS_GAINED){psp_input_focused=true;}
+                else if(!paused&&psp_input_focused&&(event.type==SDL_EVENT_FINGER_DOWN||
+                        event.type==SDL_EVENT_FINGER_MOTION||event.type==SDL_EVENT_FINGER_UP||
+                        event.type==SDL_EVENT_FINGER_CANCELED)){
+                    const auto& touch=event.tfinger;
+                    if(touch.touchID==SDL_MOUSE_TOUCHID||touch.touchID==SDL_PEN_TOUCHID)continue;
+                    if(touch.windowID&&touch.windowID!=SDL_GetWindowID(window))continue;
+                    if(event.type==SDL_EVENT_FINGER_DOWN){
+                        if(direct_pointer.down(1,touch.touchID,touch.fingerID,touch.x,touch.y,
+                                screen_width>0?screen_width:logical_w,screen_height>0?screen_height:logical_h)){
+                            x=touch.x;y=touch.y;buttons|=1;++input_activity;
+                        }
+                    }else if(event.type==SDL_EVENT_FINGER_MOTION){
+                        if(direct_pointer.owns(1,touch.touchID,touch.fingerID)){x=touch.x;y=touch.y;}
+                    }else direct_pointer.up(1,touch.touchID,touch.fingerID);
+                }
+                else if(!paused&&psp_input_focused&&(event.type==SDL_EVENT_PEN_DOWN||event.type==SDL_EVENT_PEN_UP)){
+                    const auto& pen=event.ptouch;
+                    if(pen.windowID&&pen.windowID!=SDL_GetWindowID(window))continue;
+                    if(event.type==SDL_EVENT_PEN_DOWN){
+                        if(direct_pointer.down(2,pen.which,0,pen.x,pen.y,
+                                screen_width>0?screen_width:logical_w,screen_height>0?screen_height:logical_h)){
+                            x=pen.x;y=pen.y;buttons|=1;++input_activity;
+                        }
+                    }else direct_pointer.up(2,pen.which,0);
+                }
+                else if(!paused&&psp_input_focused&&event.type==SDL_EVENT_PEN_MOTION){
+                    const auto& pen=event.pmotion;
+                    if((!pen.windowID||pen.windowID==SDL_GetWindowID(window))&&
+                            (direct_pointer.owns(2,pen.which,0)||!direct_pointer.active())){x=pen.x;y=pen.y;}
+                }
+                else if(event.type==SDL_EVENT_PEN_PROXIMITY_OUT){
+                    direct_pointer.up(2,event.pproximity.which,0);
+                }
                 else if (!paused && event.type == SDL_EVENT_MOUSE_MOTION) { x = event.motion.x; y = event.motion.y; }
                 else if (!paused && event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                    if(!majiro::android_host::DirectPointer::inside(event.button.x,event.button.y,
+                            screen_width>0?screen_width:logical_w,screen_height>0?screen_height:logical_h))continue;
                     x = event.button.x; y = event.button.y;
                     int bit = event.button.button == SDL_BUTTON_RIGHT ? 2 :
                         event.button.button == SDL_BUTTON_LEFT ? 1 : 0;
@@ -2133,11 +2455,16 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             if(cursor_warp_pending){x=cursor_warp_x;y=cursor_warp_y;cursor_warp_pending=false;}
             debug_poll(x, y, buttons, pressed);
             if (paused) { SDL_Delay(20); continue; }
+            if(force_cpu_backend){
+                // Provider state belongs to the logic domain. Apply owner
+                // recovery requests only between ticks, after worker join.
+                gpu_backend=false;majiro::pixels::display_lists(false);force_cpu_backend=false;
+            }
             lua_getglobal(lua, "PLAYER_TICK");
             lua_pushnumber(lua, double(SDL_GetTicks() - began + clock_adjust));
             lua_rawgeti(lua,LUA_REGISTRYINDEX,input_event_ref);
             number_field(lua, "x", x); number_field(lua, "y", y);
-            number_field(lua, "buttons", buttons); number_field(lua, "held_buttons", held);
+            number_field(lua, "buttons", buttons); number_field(lua, "held_buttons", held|(direct_pointer.active()?1:0));
             number_field(lua,"input_activity",input_activity);
             number_field(lua,"window_command",window_command);
             const auto controller_sample=sample_psp_controller();
@@ -2160,10 +2487,22 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             const auto vm_began=SDL_GetPerformanceCounter();
             const auto nested_present_before=present_time_us;
             const auto compose_before=majiro::pixels::compose_us();
+            // Movie CPU fallbacks mutate provider pages. Refresh them before
+            // handing Lua/pixels to the producer, never during parallel draw.
+            if(async_presenter)refresh_movie_frame();
             logic_executor->run([]{
                 env=static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
                 need(env!=nullptr,"logic thread JNI attachment failed");
                 if(lua_pcall(lua,2,5,0))throw std::runtime_error(lua_tostring(lua,-1));
+            },[]{
+                if(!async_presenter)return;
+                // Immutable frame N is owned here while the worker computes
+                // tick N+1. All SDL/EGL calls stay on this owner thread.
+                frame_presenter.drain();
+                const auto started=SDL_GetPerformanceCounter();
+                if(!psp_display_owned()&&!draw_shared_movie())need(presentation.draw(renderer,screen_frame(),movie_frame(),
+                    !movie_surface_active||!movie_clear_background,movie_surface_active,movie_rect),presentation.last_error);
+                present_time_us+=elapsed_us(started);
             });
             const auto tick_us=elapsed_us(vm_began);
             if(capture_timings){
@@ -2177,6 +2516,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             vm_time_us+=active-std::min(active,majiro::pixels::compose_us()-compose_before);
             const char* status=lua_tostring(lua,-5);
             if(status&&std::strcmp(status,"finished")==0){
+                frame_presenter.drain();
                 debug("game finished; returning to library");
                 lua_pop(lua,5);quit=true;break;
             }
@@ -2199,9 +2539,9 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
                 env->CallStaticVoidMethod(bridge,method("reportWindowMenuResult","(Ljava/lang/String;)V"),result);
                 env->DeleteLocalRef(result);checked_java();lua_pop(lua,1);
             }
-            refresh_movie_frame();
+            if(!async_presenter)refresh_movie_frame();
             const auto present_began=SDL_GetPerformanceCounter();
-            if(!psp_display_owned()&&!presentation.draw(renderer,screen_frame(),movie_frame(),
+            if(!async_presenter&&!psp_display_owned()&&!draw_shared_movie()&&!presentation.draw(renderer,screen_frame(),movie_frame(),
                     !movie_surface_active||!movie_clear_background,movie_surface_active,movie_rect)){
                 auto now=SDL_GetTicks();
                 if(presentation.failures==1||now-last_render_error_log>=2000){
@@ -2214,8 +2554,10 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             // frame publication must still be sampled at display cadence.
             const int wake_limit=(movie_surface_active||movie_texture_mode)?8:250;
             const auto wait_began=SDL_GetPerformanceCounter();
-            event_wait->wait(std::max(0,std::min(wake_limit,next_wake)));
-            event_wait_us+=elapsed_us(wait_began);++event_wait_calls;
+            if(!frame_presenter.pending()){
+                event_wait->wait(std::max(0,std::min(wake_limit,next_wake)));
+                event_wait_us+=elapsed_us(wait_began);++event_wait_calls;
+            }
         }
     } catch (const std::exception& error) {
         std::string message = error.what();
@@ -2237,6 +2579,12 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         lua_close(lua);
     }
     lua = nullptr;
+    // Lua shutdown may fail before reaching movie cleanup. Join the decoder
+    // independently while the bridge and EGL share group are still alive.
+    try{if(env&&bridge)movie_command("stop","",1000,false,0,-1);}
+    catch(const std::exception& error){
+        __android_log_print(ANDROID_LOG_ERROR,"MajiroPlayer","decoder cleanup failed: %s",error.what());
+    }
     psp_display_clear();
     psp_runtime_data.reset();
     psp_vtimer_clear();
@@ -2247,6 +2595,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
     majiro::pixels::install({});
     for (const auto& source : sources) close(source.descriptor);
     sources.clear();source_order.clear(); members.clear();loose_names.clear(); clear_image_cache();png_transparency_cache.clear(); audio_cache.clear();
+    image_patch_labels.clear();image_patch_label_bytes=0;
     text_snapshot.clear();text_catalog.clear();archive_text_identity.clear();archive_text_snapshot.clear();text_snapshot_ready=false;
     packaged_png_alpha.clear();
     text_bytes.clear();
@@ -2256,10 +2605,23 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
     for (auto& client : debug_clients) close(client.descriptor);
     debug_clients.clear();
     if (debug_socket >= 0) close(debug_socket); debug_socket = -1;
-    presentation.clear();screen_rgba.clear();screen_rgba.shrink_to_fit();
+    frame_presenter.clear();majiro::android_host::video_shared::reset_share();
+    const auto retired_display=presentation.resident.shared_display();
+    const auto retired_context=presentation.resident.shared_context();
+    std::string ignored_retired;
+    presentation.resident.with_context([]{majiro::android_host::video_shared::collect_retired();return true;},ignored_retired);
+    presentation.clear();
+    if(retired_context!=EGL_NO_CONTEXT)
+        majiro::android_host::video_shared::retire_destroyed_context(retired_display,retired_context);
+    screen_rgba.clear();screen_rgba.shrink_to_fit();frame_publication.clear();
+    gles3_available=false;movie_shared_surface=false;movie_shared_generation=movie_shared_disabled_generation=0;
+    shared_movie_frames=shared_movie_cpu_bytes_avoided=shared_scene_revision=0;
+    shared_scene_epoch=shared_drawn_scene_epoch=0;shared_scene_is_cpu=true;
+    shared_drawn_movie_generation=shared_drawn_movie_sequence=0;
+    image_cache_budget=64u*1024u*1024u;
     capture_timings=false;timing_start=0;
     screen_cpu_updates=last_render_error_log=0;render_paused=false;application_id.clear();
-    submitted_sequence=completed_sequence=0;gpu_backend=false;
+    submitted_sequence=completed_sequence=0;gpu_backend=false;force_cpu_backend=false;
     vm_time_us=present_time_us=jni_time_us=tick_wall_us=logic_time_us=owner_wait_us=0;
     host_ticks=event_wait_us=event_wait_calls=wake_zero=wake_1=wake_2_4=wake_5_16=wake_over_16=0;
     movie_rgba={};movie_page=0;movie_sequence=-1;

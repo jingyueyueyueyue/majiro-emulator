@@ -1,6 +1,7 @@
 package org.majiro.player;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.ContentResolver;
 import android.database.Cursor;
@@ -92,7 +93,7 @@ public final class GameBridge {
     private static volatile int fontQualityMode=1;
     private static final HashMap<String, Typeface> privateTypefaces = new HashMap<String, Typeface>();
     private static final HashMap<String,Long> movieDurations = new HashMap<String,Long>();
-    private static final GlyphCache glyphCache=new GlyphCache(32,8L*1024*1024);
+    private static volatile GlyphCache glyphCache=new GlyphCache(32,8L*1024*1024);
     private static String fontNameFilter = "";
     private static android.content.ClipboardManager clipboard;
     private static volatile boolean clipboardChanged;
@@ -109,6 +110,7 @@ public final class GameBridge {
         launchFailure=null;
         DiagnosticLog.initialize(activity);
         context = activity;
+        configureGlyphCache();
         tree = Uri.parse(uri);
         fileMode="file".equals(tree.getScheme());
         if(fileMode) {
@@ -507,24 +509,16 @@ public final class GameBridge {
         }
         java.util.Collections.sort(paths);
         ArrayList<String> rows = new ArrayList<String>();
-        byte[] buffer = new byte[65536];
         for (String path : paths) {
-            ByteArrayOutputStream implementation = new ByteArrayOutputStream();
-            long length = 0;
+            final EngineFeatures.EngineInput implementation;
             try (InputStream input = openInput(resolve(path))) {
                 if (input == null) throw new IllegalStateException("cannot fingerprint game engine");
-                int count;
-                while ((count = input.read(buffer)) != -1) {
-                    length += count;
-                    if (length > 128L * 1024 * 1024)
-                        throw new IllegalStateException("engine fingerprint exceeds read limit: " + path);
-                    implementation.write(buffer, 0, count);
-                }
+                implementation=EngineFeatures.readStream(input);
             }catch(Exception unavailable){
                 DiagnosticLog.write("engine","optional engine version hints unavailable: "+path);
                 continue;
             }
-            String[] features=EngineFeatures.from(implementation.toByteArray());
+            String[] features=implementation.features();
             if(features.length==0)continue;
             rows.add("engine-source:begin");
             for(String feature:features)rows.add(feature);
@@ -668,6 +662,32 @@ public final class GameBridge {
         return TextCodec.convert(text, from, to);
     }
 
+    private static ActivityManager.MemoryInfo renderMemory(){
+        ActivityManager.MemoryInfo memory=new ActivityManager.MemoryInfo();
+        ActivityManager manager=(ActivityManager)context.getSystemService(Context.ACTIVITY_SERVICE);
+        if(manager!=null)manager.getMemoryInfo(memory);
+        return memory;
+    }
+
+    private static void configureGlyphCache(){
+        ActivityManager manager=(ActivityManager)context.getSystemService(Context.ACTIVITY_SERVICE);
+        ActivityManager.MemoryInfo memory=renderMemory();
+        int heap=manager==null?0:manager.getMemoryClass();
+        boolean low=manager==null||manager.isLowRamDevice()||memory.lowMemory
+            ||memory.availMem<512*RenderMemoryPolicy.MIB;
+        glyphCache=new GlyphCache(RenderMemoryPolicy.glyphEntries(memory.totalMem,heap,low),
+            RenderMemoryPolicy.glyphBytes(memory.totalMem,heap,low));
+    }
+
+    /** Called once game dimensions are known; budgets native decoded-image RAM. */
+    public static long imageCacheBudgetBytes(int width,int height){
+        ActivityManager manager=(ActivityManager)context.getSystemService(Context.ACTIVITY_SERVICE);
+        ActivityManager.MemoryInfo memory=renderMemory();
+        return RenderMemoryPolicy.imageBytes(memory.totalMem,memory.availMem,
+            manager==null?0:manager.getMemoryClass(),
+            manager==null||manager.isLowRamDevice()||memory.lowMemory,width,height);
+    }
+
     public static int[] bitmap(byte[] encoded) {
         Bitmap bitmap = BitmapFactory.decodeByteArray(encoded, 0, encoded.length);
         if (bitmap == null) throw new IllegalStateException("Android bitmap decoder rejected image");
@@ -761,8 +781,9 @@ public final class GameBridge {
         int samples=quality*quality;
         int scaledHeight=h*quality;
         int rowBytes=bitmap.getRowBytes();
-        byte[] source=new byte[rowBytes*scaledHeight];
-        bitmap.copyPixelsToBuffer(ByteBuffer.wrap(source)); bitmap.recycle();
+        ByteBuffer scratch=GlyphScratch.acquire(rowBytes*scaledHeight);
+        byte[] source=scratch.array();
+        bitmap.copyPixelsToBuffer(scratch); bitmap.recycle();
         int[] result = new int[w * h + 2];
         result[0] = w; result[1] = h;
         for (int yy = 0; yy < h; ++yy) for (int xx = 0; xx < w; ++xx) {
@@ -791,9 +812,13 @@ public final class GameBridge {
     }
 
     private static String hex(byte[] bytes) {
-        StringBuilder result = new StringBuilder();
-        for (byte value : bytes) result.append(String.format(Locale.ROOT, "%02x", value & 255));
-        return result.toString();
+        char[] result = new char[bytes.length * 2];
+        final String digits = "0123456789abcdef";
+        for (int i = 0; i < bytes.length; ++i) {
+            result[i * 2] = digits.charAt((bytes[i] & 255) >>> 4);
+            result[i * 2 + 1] = digits.charAt(bytes[i] & 15);
+        }
+        return new String(result);
     }
     public static String hash(byte[] bytes) throws Exception {
         return hex(MessageDigest.getInstance("SHA-256").digest(bytes));
@@ -1290,6 +1315,10 @@ public final class GameBridge {
     public static synchronized int[] movieFrame() throws Exception {
         return MovieTextures.frame();
     }
+    public static synchronized int[] movieCpuFrame() throws Exception {
+        return MovieTextures.cpuFrame();
+    }
+    public static int[] movieSharedFrame(){return MovieTextures.sharedFrame();}
     public static long moviePosition() throws Exception {return MovieTextures.position();}
     public static int restoreMovie(String action,String path,int volume,boolean loop,
                                    long from,long to,long position) throws Exception {
@@ -1534,7 +1563,9 @@ public final class GameBridge {
     }
 
     public static int[] pspDisplaySnapshot(){return PspDisplayClock.snapshot();}
+    public static void requestPspFrameRate(boolean enabled) { PspFrameRate.request(enabled); }
     public static synchronized void pause() {
+        PspFrameRate.foreground(false);
         PspDisplayClock.active(false);
         MovieTextures.pause();
         modalDialogs.foreground(false); hideDialog();
@@ -1547,6 +1578,7 @@ public final class GameBridge {
         } catch (RuntimeException error) { setMediaError("media suspension failed: " + error); close(); }
     }
     public static synchronized void resume() {
+        PspFrameRate.foreground(true);
         PspDisplayClock.active(true);
         MovieTextures.resume();
         modalDialogs.foreground(true); scheduleDialog();
@@ -1558,6 +1590,7 @@ public final class GameBridge {
         videoPaused = false;
     }
     public static synchronized void close() {
+        PspFrameRate.close();
         PspDisplayClock.active(false);
         GameWindowCommands.reset();
         if(clipboard!=null&&clipboardListener!=null)clipboard.removePrimaryClipChangedListener(clipboardListener);

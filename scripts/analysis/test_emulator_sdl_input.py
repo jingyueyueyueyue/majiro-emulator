@@ -45,6 +45,7 @@ def original_wheel():
 
 def run(host_only=False):
     source = ROOT/"player/android/game_host.cpp"
+    source_hash = sha256(source)
     text = source.read_text("utf8")
     start = text.index("            while (SDL_PollEvent(&event))")
     block = text[start:text.index("            if(quit)break;", start)]
@@ -59,12 +60,15 @@ def run(host_only=False):
 #include <vector>
 #include <stdexcept>
 #include <iostream>
+#include "direct_pointer.hpp"
 // CONSTANTS
 struct SDL_Event{
  int type=0;
  struct{int windowID=1;}render,window;
- struct{float x=0,y=0;}motion;
- struct{float x=0,y=0;int button=0;}button;
+ struct{float x=0,y=0;int which=0;}motion;
+ struct{float x=0,y=0;int button=0,which=0;}button;
+ struct{float x=0,y=0;uint64_t touchID=0,fingerID=0;int windowID=1;}tfinger;
+ struct{float x=0,y=0;uint64_t which=0;int windowID=1;}ptouch,pmotion,pproximity;
  struct{float y=0;int direction=0;}wheel;
  struct{int key=0;bool repeat=false;}key;
 };
@@ -73,9 +77,20 @@ bool SDL_PollEvent(SDL_Event* e){if(cursor==queue.size())return false;*e=queue[c
 int SDL_GetWindowID(int){return 1;}
 void SDL_ConvertEventToRenderCoordinates(int,SDL_Event*){}
 uint64_t SDL_GetTicks(){return 100;}
-struct{std::string last_event;void event(int){}void reupload(){}}presentation;
+struct{
+ std::string last_event;std::vector<int> events;int reuploads=0;
+ void event(int type){events.push_back(type);last_event=std::to_string(type);}
+ void reupload(){++reuploads;}
+}presentation;
+uint64_t shared_scene_epoch=0;
+std::vector<int> reset_requests;
+// Observe the host reset boundary. Real GL resource retirement and retained
+// scene recovery are exercised by test_render_pipeline_recovery.py.
+void reset_presentation(int type){reset_requests.push_back(type);presentation.event(type);++shared_scene_epoch;}
 void debug(std::string){}
 int renderer=0,window=0,held=0,buttons=0,input_activity=0;
+int screen_width=1280,screen_height=720,logical_w=1280,logical_h=720;
+majiro::android_host::DirectPointer direct_pointer;
 bool quit=false,paused=false,render_paused=false,psp_input_focused=true;uint64_t paused_at=0,began=0;
 float x=0,y=0;std::vector<int> pressed;std::map<int,bool> key_down;std::map<int,int> physical_keys;
 void process(){SDL_Event event;cursor=0;
@@ -85,6 +100,45 @@ queue.clear();
 SDL_Event event(int type,int key=0){SDL_Event e;e.type=type;e.key.key=key;return e;}
 void virtual_process(int keys){
 // TOUCH KEYS
+}
+int lifecycle_checks(){
+ int checks=0;
+ auto check=[&](bool ok){++checks;if(!ok)throw std::runtime_error("SDL lifecycle boundary "+std::to_string(checks));};
+ for(int type:{SDL_EVENT_RENDER_DEVICE_RESET,SDL_EVENT_RENDER_TARGETS_RESET}){
+  for(int id:{0,1,2}){
+   auto next=event(type);next.render.windowID=id;
+   const auto before=shared_scene_epoch,requests=uint64_t(reset_requests.size()),events=uint64_t(presentation.events.size());
+   const int uploads=presentation.reuploads;
+   queue={next};process();
+   const uint64_t expected=id==2?0:1;
+   check(shared_scene_epoch==before+expected&&reset_requests.size()==requests+expected&&presentation.events.size()==events+expected);
+   check(presentation.reuploads==uploads);
+   if(expected)check(reset_requests.back()==type&&presentation.events.back()==type);
+  }
+ }
+ for(int type:{SDL_EVENT_WINDOW_EXPOSED,SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED}){
+  for(int id:{0,1,2}){
+   auto next=event(type);next.window.windowID=id;
+   const auto before=shared_scene_epoch,requests=uint64_t(reset_requests.size()),events=uint64_t(presentation.events.size());
+   const int uploads=presentation.reuploads;
+   queue={next};process();
+   check(shared_scene_epoch==before+(id==1?1:0)&&presentation.reuploads==uploads+(id==1?1:0));
+   check(reset_requests.size()==requests&&presentation.events.size()==events);
+  }
+ }
+ paused=render_paused=true;psp_input_focused=false;
+ const auto before=shared_scene_epoch,requests=uint64_t(reset_requests.size());
+ queue={event(SDL_EVENT_DID_ENTER_FOREGROUND)};process();
+ check(!paused&&!render_paused&&psp_input_focused);
+ check(shared_scene_epoch==before+1&&reset_requests.size()==requests+1&&reset_requests.back()==SDL_EVENT_DID_ENTER_FOREGROUND&&presentation.events.back()==SDL_EVENT_DID_ENTER_FOREGROUND);
+ for(int id:{0,1,2}){
+  auto next=event(SDL_EVENT_RENDER_DEVICE_LOST);next.render.windowID=id;
+  const auto epoch=shared_scene_epoch,count=reset_requests.size();bool threw=false;
+  queue={next};
+  try{process();}catch(const std::runtime_error& error){threw=std::string(error.what()).find("permanently lost")!=std::string::npos;}
+  check(threw==(id!=2));check(shared_scene_epoch==epoch&&reset_requests.size()==count);
+ }
+ queue.clear();return checks;
 }
 int main(){
  queue={event(SDL_EVENT_KEY_DOWN,SDLK_LCTRL)};process();
@@ -153,7 +207,8 @@ int main(){
   assert(key_down.empty()&&physical_keys.empty()&&pressed.empty()&&held==0);++checks;
   queue={event(SDL_EVENT_DID_ENTER_FOREGROUND)};process();
  }
- std::cout<<"{\"status\":\"passed\",\"checks\":"<<checks<<"}";
+ const int recovery_checks=lifecycle_checks();checks+=recovery_checks;
+ std::cout<<"{\"status\":\"passed\",\"checks\":"<<checks<<",\"lifecycle_boundary_checks\":"<<recovery_checks<<"}";
 }
 """
     definitions = "\n".join(f"constexpr int {name}={1000+i};" for i, name in enumerate(constants))
@@ -164,20 +219,31 @@ int main(){
     env = msvc_environment()
     executable = folder/"20261111_sdl_input.exe"
     compiler=Path(env["VCTOOLSINSTALLDIR"])/"bin/Hostx64/x64/cl.exe"
-    command = [str(compiler), "/nologo", "/std:c++20", "/EHsc", "/utf-8", str(target),
+    command = [str(compiler), "/nologo", "/std:c++20", "/EHsc", "/utf-8", "/I"+str(ROOT/"player/android"), str(target),
                "/Fe:"+str(executable), "/Fo:"+str(folder/"20261111_sdl_input.obj")]
-    result = subprocess.run(command, cwd=folder, env=env, capture_output=True, timeout=60)
-    (folder/"20261111_compile.txt").write_bytes(result.stdout+result.stderr)
-    assert result.returncode == 0, result.stdout.decode("utf8", errors="replace")
-    result = subprocess.run([str(executable)], capture_output=True, timeout=15)
-    (folder/"20261111_run.txt").write_bytes(result.stdout+result.stderr)
-    assert result.returncode == 0, result.stderr.decode("utf8", errors="replace")
-    report = json.loads(result.stdout)
+    try:
+        result = subprocess.run(command, cwd=folder, env=env, capture_output=True, timeout=60)
+        (folder/"20261111_compile.txt").write_bytes(result.stdout+result.stderr)
+        assert result.returncode == 0, result.stdout.decode("utf8", errors="replace")
+        result = subprocess.run([str(executable)], capture_output=True, timeout=15)
+        (folder/"20261111_run.txt").write_bytes(result.stdout+result.stderr)
+        assert result.returncode == 0, result.stderr.decode("utf8", errors="replace")
+        report = json.loads(result.stdout)
+    finally:
+        for pattern in ("*.exe", "*.obj", "*.pdb", "*.ilk"):
+            for path in folder.glob(pattern):
+                assert path.resolve().is_relative_to(folder.resolve())
+                path.unlink()
     report["original_wheel"]=({"status":"not_run","reason":"explicit --host-only"}
                               if host_only else original_wheel())
-    report.update(timestamp=timestamp(), source_sha256=sha256(source), device_accessed=False,
-                  scope="unchanged production SDL event dispatch block, deterministic SDL boundary stubs")
+    assert sha256(source) == source_hash, "production host changed during verification"
+    report.update(timestamp=timestamp(), source_sha256=source_hash, device_accessed=False,
+                  evidence=str(folder.relative_to(ROOT)), test_sha256=sha256(Path(__file__)),
+                  build_artifacts_removed=True,
+                  scope="unchanged production SDL event dispatch block, deterministic input and observed reset/reupload boundaries",
+                  limits="GL context/resource retirement is covered by test_render_pipeline_recovery.py; actual Android lifecycle remains device verification")
     write_json(folder/"20261111_result.json", report)
+    write_json(ROOT/"reports/emulator_sdl_input_tests.json", report)
     print(json.dumps(report))
 
 

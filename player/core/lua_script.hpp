@@ -15,4 +15,7 @@ std::vector<uint8_t> repair_script_jumps(const std::vector<uint8_t>& bytes,
 void push_script(lua_State* lua, const std::string& name, const std::vector<uint8_t>& bytes,
                  const std::string& sha256,
                  const std::function<std::string(const std::vector<uint8_t>&)>& decode);
+// Producer-thread Lua binding: (vm, maximum_instructions) -> consumed.
+// Stops before unsupported instructions, callbacks and mutable patch bytecode.
+int native_vm_run(lua_State* lua);
 }
