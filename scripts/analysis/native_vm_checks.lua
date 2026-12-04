@@ -14,6 +14,9 @@ local function integer(value)return ins(0x800,dword(value))end
 local function real(bits)return ins(0x803,dword(bits))end
 local function load(hash,kind)return ins(0x802,word(32+(kind or 0)*256)..dword(hash)..word(65535))end
 local function store(hash,kind)return ins(0x210+(kind or 0),word(32+(kind or 0)*256)..dword(hash)..word(65535))end
+local function load_local(offset,flags,hash)
+  return ins(0x802,word(96+(flags or 0))..dword(hash or 0)..word(offset))
+end
 local function make(bytes,native,profile)
   local script=PUSH_SCRIPT(bytes)
   local v=VM.new{opcodes=OPS,loader=function()return script end,
@@ -114,6 +117,146 @@ for _,profile in ipairs{'sse32','x87'}do
   local argument=integer(19)..ins(0x80f,dword(7)..dword(0)..word(1))..ins(0x82b)..
     ins(0x836,word(1)..string.char(0))..ins(0x802,word(96)..dword(0)..word(65534))..integer(2)..ins(0x100)..ins(0x82b)
   compare(argument,profile,{3,1,17},20)
+  local explicit_type=compare(load_local(-2)..ins(0x82b),profile,{1,1},nil,function(v)
+    v:frame().args[1],v:frame().arg_types[1]=19,1
+  end)
+  assert(explicit_type.native_steps==1,'numeric argument did not enter native execution')
+  local default_type=compare(load_local(-2,256)..ins(0x82b),profile,{1,1},nil,function(v)
+    v:frame().args[1]=19
+    v:frame().arg_types=nil
+  end)
+  assert(default_type.native_steps==1,'numeric argument without explicit type did not execute')
+  local inherited=integer(19)..ins(0x80f,dword(7)..dword(0)..word(0))..ins(0x82b)..
+    load_local(-2)..ins(0x82b)
+  local fallback=compare(inherited,profile,{2,1,10},20)
+  assert(fallback.native_steps==1,'inherited caller argument bypassed Lua')
+  for _,code in ipairs{load_local(-1,0,2802105789),load_local(-1),load_local(-3),load_local(-2,1),
+    load_local(-2,8),load_local(-2,512),ins(0x210,word(96)..dword(0)..word(-2))}do
+    local setup=function(v)
+      v:frame().args[1],v:frame().arg_types[1]=19,0
+      v:push(23)
+    end
+    local v=make(mjo(code..integer(0)..ins(0x82b)),true,profile)
+    setup(v)
+    local before=CODEC.encode(v:export_state())
+    assert(NATIVE_RUN(v,3)==0 and before==CODEC.encode(v:export_state()),'unsupported argument access changed VM state')
+    compare(code..integer(0)..ins(0x82b),profile,{1,1,1},nil,setup)
+  end
+  local non_number=compare(load_local(-2)..ins(0x82b),profile,{1,1},nil,function(v)
+    v:frame().args[1],v:frame().arg_types[1]='19',2
+  end)
+  assert(not non_number.native_steps,'numeric string bypassed Lua')
+  local array_hash=2345
+  local function array_store(scope,kind,dimensions,offset)
+    return ins(0x2d0+kind,word((dimensions or 1)*2048+scope*32+kind*256)..dword(array_hash)..word(offset or 0))
+  end
+  local function array_load(scope,kind,dimensions,modifier)
+    return ins(0x837,word((dimensions or 1)*2048+scope*32+kind*256+(modifier or 0))..dword(array_hash)..word(0))
+  end
+  local function array_fixture(kind,shape,revision)
+    return {kind='array',element_type=kind,dims=shape,values={},revision=revision}
+  end
+  for _,scope in ipairs{1,2}do
+    for _,kind in ipairs{0,1}do
+      for _,index in ipairs{-2147483648,-7,-1,0,1,7,2147483647}do
+        local value=kind==0 and integer(-1973)or real(1069547520)
+        local setup=function(v)
+          v.globals[scope][array_hash]=array_fixture(kind,{3},false)
+        end
+        local code=value..integer(index)..array_store(scope,kind)..integer(0)..ins(0x82b)
+        local v=compare(code,profile,{2,1,2},nil,setup)
+        local array=v.globals[scope][array_hash]
+        assert(v.native_steps==4 and array.revision==1 and array.values[index%3]==(kind==0 and -1973 or 1.5),
+          'wrapped typed array store did not execute natively')
+      end
+      for _,index in ipairs{-2147483648,-7,0,2147483647}do
+        local value=kind==0 and 99 or -1.5
+        local setup=function(v)
+          local array=array_fixture(kind,{3},9)
+          array.values[0]=value
+          v.globals[scope][array_hash]=array
+        end
+        local code=integer(index)..array_load(scope,kind)..ins(0x82b)
+        local v=compare(code,profile,{1,1,1},nil,setup)
+        local array=v.globals[scope][array_hash]
+        assert(v.native_steps==2 and array.revision==9 and array.values[index%3]==(index%3==0 and value or 0),
+          'wrapped typed array load did not execute natively')
+      end
+    end
+  end
+  local function compare_array_fallback(store_code,setup,prepare)
+    local code=store_code..integer(0)..ins(0x82b)
+    local v=make(mjo(code),true,profile)
+    setup(v)
+    prepare(v)
+    local before=CODEC.encode(v:export_state())
+    assert(NATIVE_RUN(v,1)==0 and before==CODEC.encode(v:export_state()),'array fallback changed VM state')
+    compare(code,profile,{1,2},nil,function(vm)
+      setup(vm)
+      prepare(vm)
+    end)
+  end
+  for _,case in ipairs{
+    {array_store(1,0),function()return nil end},
+    {array_store(1,0),function()return array_fixture(0,{0})end},
+    {array_store(1,0),function()return array_fixture(1,{3})end},
+    {array_store(1,0),function()return {kind='array\0',element_type=0,dims={3},values={}} end},
+    {array_store(1,0),function()return array_fixture(0,{3},'2')end},
+    {array_store(1,0),function()return array_fixture(0,{3})end,true},
+    {array_store(1,0,2),function()return array_fixture(0,{3,4})end,false,2},
+  }do
+    compare_array_fallback(case[1],function(v)v.globals[1][array_hash]=case[2]()end,function(v)
+      if case[3]then v:push(1.5,1)else v:push(-1973,0)end
+      for i=1,case[4]or 1 do v:push(-i,0)end
+    end)
+  end
+  compare_array_fallback(array_store(0,0),function(v)
+    v.globals[0][array_hash]=array_fixture(0,{3},5)
+    v.persistent_changed=function()v.globals[1][array_hash]=12345 end
+  end,function(v)v:push(1,0);v:push(0,0)end)
+  compare_array_fallback(array_store(3,0,1,-2),function(v)
+    v:frame().args[1],v:frame().arg_types[1]=array_fixture(0,{3}),3
+  end,function(v)v:push(1,0);v:push(0,0)end)
+  for _,case in ipairs{
+    {array_load(1,0),function()return nil end},
+    {array_load(1,0),function()return array_fixture(1,{3})end},
+    {array_load(1,0),function()
+      local array=array_fixture(0,{3});array.values[0]='19';return array
+    end},
+    {array_load(1,0,1,1),function()return array_fixture(0,{3})end},
+  }do
+    compare_array_fallback(case[1],function(v)v.globals[1][array_hash]=case[2]()end,function(v)v:push(0,0)end)
+  end
+
+  local switch=ins(0x850,word(3)..dword(8)..dword(12)..dword(16))
+  local targets=integer(100)..ins(0x82b)..integer(200)..ins(0x82b)..integer(300)..ins(0x82b)
+  for _,value in ipairs{integer(0),integer(1),integer(2),integer(-1),integer(3),real(0x4f000000)}do
+    local v=compare(value..switch..targets,profile,{1,1,2})
+    assert(v.native_steps==3,'integral switch did not execute natively')
+  end
+  for _,value in ipairs{real(0x3fc00000),real(0x7fc00000),real(0x7f800000)}do
+    local v=compare(value..switch..targets,profile,{1,1})
+    assert(v.native_steps==1,'invalid switch bypassed Lua')
+  end
+  local empty=compare(integer(0)..ins(0x850,word(0))..integer(1)..ins(0x82b),profile,{1,1})
+  assert(empty.native_steps==1,'empty switch bypassed Lua')
+  local prologue=ins(0x836,word(2)..string.char(0,1))..ins(0x829,word(2)..string.char(1,0))
+  local v=compare(prologue..load_local(0,256)..ins(0x82b),profile,{1,1,2},nil,function(vm)
+    local frame=vm:frame()
+    frame.args[1],frame.args[2]=99,1.5
+    frame.arg_types[1]=0
+  end)
+  assert(v.native_steps==3,'numeric prologue did not execute natively')
+  local missing=compare(prologue..integer(0)..ins(0x82b),profile,{1})
+  assert(not missing.native_steps,'invalid argument count bypassed Lua')
+  local wrongtype=compare(prologue..integer(0)..ins(0x82b),profile,{1},nil,function(vm)
+    local frame=vm:frame()
+    frame.args[1],frame.args[2]=99,1
+    frame.arg_types[1],frame.arg_types[2]=0,0
+  end)
+  assert(not wrongtype.native_steps,'invalid argument type bypassed Lua')
+  local mixed=compare(ins(0x829,word(2)..string.char(0,2))..load_local(0)..ins(0x82b),profile,{1,1,1})
+  assert(mixed.native_steps==1,'mixed locals bypassed Lua')
 end
 local loop=integer(0)..store(17)..load(17)..integer(1)..ins(0x118)..store(17)..ins(0x82c,dword(-34))
 local bytes=mjo(loop)
@@ -137,7 +280,7 @@ for _,native in ipairs{false,true}do
   v:run(10000,3,clock)
   assert(v.steps==96 and v.host_budget_exhausted)
 end
-for _,opcode in ipairs{0x800,0x803,0x82f,0x82c,0x82d,0x82e,0x802,0x1b0,0x1b1,0x210,0x211,0x191,0x1a8,0x1a9}do native_opcodes[opcode]=true end
+for _,opcode in ipairs{0x800,0x803,0x82f,0x82c,0x82d,0x82e,0x802,0x1b0,0x1b1,0x210,0x211,0x191,0x1a8,0x1a9,0x2d0,0x2d1,0x837,0x829,0x836,0x850}do native_opcodes[opcode]=true end
 local opcode_count=0;for _ in pairs(native_opcodes)do opcode_count=opcode_count+1 end
 print(string.format('{"status":"passed","state_comparisons":%d,"numeric_profiles":2,"native_opcode_forms":%d,"before_ms":%.6f,"after_ms":%.6f,"native_steps":%.0f,"native_batches":%.0f,"benchmark_steps_per_sample":1000000,"samples":7}',
   checked,opcode_count,first[4],last[4],b.native_steps,b.native_batches))

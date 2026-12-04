@@ -102,15 +102,8 @@ int psp_raster(lua_State* state){
             need(value>=INT32_MIN&&value<=INT32_MAX&&value==std::floor(value),"PSP ellipse field integer required");return int(value);
         };
         need(field(0)==1,"PSP ellipse source kind differs");
-        float center_x=0;
-#if __has_include("psp_math.generated.hpp")
-        int phase=uint16_t(int64_t(field(4))*65536/360);if(phase>=32768)phase-=65536;
-        float angle=float(phase);angle=angle*3.141592025756836f;angle=angle*3.0517578125e-5f;
-        center_x=majiro::psp_math::real(majiro::psp_math::evaluate(majiro::psp_math::word(angle),false));
-        center_x=center_x*float(field(24));center_x=center_x+float(field(8));
-#else
-        need(false,"PSP exact trigonometry unavailable");
-#endif
+        const float offset_x=majiro::psp_math::ellipse_sine(field(4))*float(field(24));
+        const float center_x=offset_x+float(field(8));
         const float center_y=float(field(10)),width=float(field(18)),height=float(field(20));
         const int alpha=field(22)&255;
         constexpr float ring[9][2]={

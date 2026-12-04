@@ -618,6 +618,7 @@ static const CachedGlyph& cached_glyph(int white,int black,int slot,uint32_t col
     entry.used=++glyph_cache_clock;
     return glyph_cache.insert_or_assign(key,std::move(entry)).first->second;
 }
+template<bool ReuseEdgeTerms = false>
 static void raster_triangle(Page& d,Page* mask,int scale,uint32_t color,bool additive,
                             std::array<TriangleVertex,3> v) {
     for(const auto& p:v)require(std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.alpha)&&
@@ -633,40 +634,65 @@ static void raster_triangle(Page& d,Page* mask,int scale,uint32_t color,bool add
     const int top=int(std::clamp(std::min({v[0].y,v[1].y,v[2].y}),0.f,float(height)));
     const int bottom=std::min(height,int(std::clamp(std::max({v[0].y,v[1].y,v[2].y}),0.f,float(height)))+1);
     if(left>=right||top>=bottom)return;
-    bool tops[3];for(int n=0;n<3;++n){const auto& a=v[(n+1)%3];const auto& b=v[(n+2)%3];
-        tops[n]=b.y<a.y||(b.y==a.y&&b.x>a.x);}
-    const unsigned source[3]={(color)&255u,(color>>8)&255u,(color>>16)&255u};
-    for(int y=top;y<bottom;++y)for(int x=left;x<right;++x){
-        float weights[3];bool inside=true;
-        for(int n=0;n<3;++n){weights[n]=edge(v[(n+1)%3],v[(n+2)%3],float(x)+.5f,float(y)+.5f);
-            if(weights[n]<0||(weights[n]==0&&!tops[n])){inside=false;break;}}
-        if(!inside)continue;
-        const int alpha=int(((v[0].alpha*weights[0]+v[1].alpha*weights[1])+v[2].alpha*weights[2])/area);
-        if(alpha<=0)continue;
-        unsigned added[3],weighted[3];
-        for(int c=0;c<3;++c){added[c]=source[c]*unsigned(alpha)>>8;weighted[c]=source[c]*unsigned(alpha+1);}
-        const int yend=std::min(d.h,(y+1)*scale),xend=std::min(d.w,(x+1)*scale);
-        if(!additive&&alpha==255){
-            const uint8_t rgba[4]={uint8_t(source[0]),uint8_t(source[1]),uint8_t(source[2]),255};
-            uint32_t packed;std::memcpy(&packed,rgba,4);
+    struct TriangleEdge {float x,y,dx,dy;};
+    TriangleEdge edges[3];
+    bool tops[3];
+    for(int n=0;n<3;++n){
+        const auto& a=v[(n+1)%3];
+        const auto& b=v[(n+2)%3];
+        if constexpr(ReuseEdgeTerms)edges[n]={a.x,a.y,b.x-a.x,b.y-a.y};
+        tops[n]=b.y<a.y||(b.y==a.y&&b.x>a.x);
+    }
+    // Sector fans evaluate the same x-dependent edge terms over every row.
+    // Store them as binary32 and preserve the original subtraction order.
+    std::array<std::array<float,3>,480> column_terms;
+    if constexpr(ReuseEdgeTerms){
+        for(int x=left;x<right;++x)for(int n=0;n<3;++n)
+            column_terms[x][n]=edges[n].dy*(float(x)+.5f-edges[n].x);
+    }
+    const unsigned source[3]={color&255u,(color>>8)&255u,(color>>16)&255u};
+    for(int y=top;y<bottom;++y){
+        float row_terms[3];
+        if constexpr(ReuseEdgeTerms){
+            for(int n=0;n<3;++n)row_terms[n]=edges[n].dx*(float(y)+.5f-edges[n].y);
+        }
+        const int yend=std::min(d.h,(y+1)*scale);
+        for(int x=left;x<right;++x){
+            float weights[3];
+            bool inside=true;
+            for(int n=0;n<3;++n){
+                if constexpr(ReuseEdgeTerms)weights[n]=row_terms[n]-column_terms[x][n];
+                else weights[n]=edge(v[(n+1)%3],v[(n+2)%3],float(x)+.5f,float(y)+.5f);
+                if(weights[n]<0||(weights[n]==0&&!tops[n])){inside=false;break;}
+            }
+            if(!inside)continue;
+            const int alpha=int(((v[0].alpha*weights[0]+v[1].alpha*weights[1])+v[2].alpha*weights[2])/area);
+            if(alpha<=0)continue;
+            unsigned added[3],weighted[3];
+            for(int c=0;c<3;++c){added[c]=source[c]*unsigned(alpha)>>8;weighted[c]=source[c]*unsigned(alpha+1);}
+            const int xend=std::min(d.w,(x+1)*scale);
+            if(!additive&&alpha==255){
+                const uint8_t rgba[4]={uint8_t(source[0]),uint8_t(source[1]),uint8_t(source[2]),255};
+                uint32_t packed;std::memcpy(&packed,rgba,4);
+                for(int yy=y*scale;yy<yend;++yy)for(int xx=x*scale;xx<xend;++xx){
+                    const size_t at=(size_t(yy)*d.w+xx)*4;
+                    std::memcpy(d.rgba.data()+at,&packed,4);
+                    if(mask)mask->rgba[at]=mask->rgba[at+1]=mask->rgba[at+2]=0;
+                }
+                continue;
+            }
             for(int yy=y*scale;yy<yend;++yy)for(int xx=x*scale;xx<xend;++xx){
                 const size_t at=(size_t(yy)*d.w+xx)*4;
-                std::memcpy(d.rgba.data()+at,&packed,4);
-                if(mask)mask->rgba[at]=mask->rgba[at+1]=mask->rgba[at+2]=0;
+                if(additive)for(int c=0;c<3;++c)
+                    d.rgba[at+c]=uint8_t(std::min(255u,unsigned(d.rgba[at+c])+added[c]));
+                else{
+                    for(int c=0;c<3;++c)
+                        d.rgba[at+c]=uint8_t((unsigned(d.rgba[at+c])*(256-alpha)+weighted[c])>>8);
+                    d.rgba[at+3]=uint8_t((unsigned(d.rgba[at+3])*(256-alpha)+255u*unsigned(alpha+1))>>8);
+                }
+                if(mask){const auto reverse=uint8_t(unsigned(mask->rgba[at])*(256-alpha)>>8);
+                    mask->rgba[at]=mask->rgba[at+1]=mask->rgba[at+2]=reverse;}
             }
-            continue;
-        }
-        for(int yy=y*scale;yy<yend;++yy)for(int xx=x*scale;xx<xend;++xx){
-            const size_t at=(size_t(yy)*d.w+xx)*4;
-            if(additive)for(int c=0;c<3;++c)
-                d.rgba[at+c]=uint8_t(std::min(255u,unsigned(d.rgba[at+c])+added[c]));
-            else{
-                for(int c=0;c<3;++c)
-                    d.rgba[at+c]=uint8_t((unsigned(d.rgba[at+c])*(256-alpha)+weighted[c])>>8);
-                d.rgba[at+3]=uint8_t((unsigned(d.rgba[at+3])*(256-alpha)+255u*unsigned(alpha+1))>>8);
-            }
-            if(mask){const auto reverse=uint8_t(unsigned(mask->rgba[at])*(256-alpha)>>8);
-                mask->rgba[at]=mask->rgba[at+1]=mask->rgba[at+2]=reverse;}
         }
     }
 }

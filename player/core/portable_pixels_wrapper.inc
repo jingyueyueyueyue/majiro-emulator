@@ -203,9 +203,9 @@ static std::string run(const std::string& request,const int64_t* typed=nullptr,s
     }
     /*ADVANCED_OPERATIONS*/
 #include "deferred_pixels.inc"
-void display_lists(bool enabled){gpu_flush();gpu_enabled=enabled;gpu_sources.clear();gpu_source_bytes=0;}
+void display_lists(bool enabled){gpu_flush();gpu_enabled=enabled;gpu_sources.clear();gpu_source_bytes=0;gpu_glyph_atlas.reset();}
 void install(Host callbacks) {
-    gpu_pages.clear();gpu_sources.clear();gpu_source_bytes=0;gpu_enabled=false;
+    gpu_pages.clear();gpu_sources.clear();gpu_upload_origins.clear();gpu_source_bytes=0;gpu_glyph_atlas.reset();gpu_enabled=false;
     host = std::move(callbacks); pages.clear();checkpoint_pages.clear();checkpoint_active=false;
     reset_presentation();screen_view.reset();
     compose_ns=0;
@@ -215,13 +215,20 @@ void glyph9_batch(int destination,int white,int black,const GlyphPlacement* glyp
     size_t count,uint32_t color,int alpha,int scale){
     require(count<=1024&&(!count||glyphs),"glyph placement batch bounds");
     if(!count)return;
-    // Preserve the same CPU barrier as the command path and the native fan.
-    gpu_flush();gpu_invalidate_write(destination);
+    if(gpu_glyph9_batch(destination,white,black,glyphs,count,color,alpha,scale)){
+        ++graphics_revision;last_target.clear();last_composed_request.clear();last_composed_pages.clear();
+        return;
+    }
+    gpu_prepare_raster_write(destination);
+    gpu_materialize(white);
+    gpu_materialize(black);
+    gpu_invalidate_write(destination);
     ComposeTimer timer;++graphics_revision;
     for(size_t n=0;n<count;++n){
         const auto& glyph=glyphs[n];
         raster_glyph9(destination,white,black,glyph.slot,glyph.x,glyph.y,color,alpha,scale);
     }
+    gpu_mark_cpu_barrier(destination);
 }
 std::vector<uint32_t> rgba_texture(int page,int width,int height){
     gpu_materialize(page);
@@ -236,8 +243,7 @@ std::vector<uint32_t> rgba_texture(int page,int width,int height){
 void fill_triangle_fan(int destination,int scale,TriangleVertex center,
     const std::array<TriangleVertex,9>& ring,uint32_t color){
     require(scale>=1&&scale<=4,"triangle scale");
-    // Match the graphics command's CPU barrier, including attached masks.
-    gpu_flush();
+    gpu_prepare_raster_write(destination);
     gpu_invalidate_write(destination);
     ComposeTimer timer;
     auto& page=get(destination);
@@ -245,8 +251,9 @@ void fill_triangle_fan(int destination,int scale,TriangleVertex center,
     auto* mask=page.antidata?&get(page.antidata):nullptr;
     ++graphics_revision;
     for(size_t sector=1;sector<ring.size();++sector){
-        raster_triangle(page,mask,scale,color,false,{center,ring[sector-1],ring[sector]});
+        raster_triangle<true>(page,mask,scale,color,false,{center,ring[sector-1],ring[sector]});
     }
+    gpu_mark_cpu_barrier(destination);
 }
 std::optional<std::array<float,2>> projected_quad(int destination,const std::vector<uint32_t>& texture,
     int width,int height,const std::array<float,12>& points,uint32_t color,

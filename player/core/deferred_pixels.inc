@@ -4,6 +4,7 @@ struct DeferredPage {
     majiro::render::DisplayList list;
     std::vector<std::string> replay;
     std::set<int> sources;
+    bool immutable_copy=false;
 };
 bool gpu_enabled=false;
 uint64_t gpu_identity=0,gpu_revision=0;
@@ -11,8 +12,26 @@ size_t gpu_source_bytes=0;
 std::map<int,DeferredPage> gpu_pages;
 using TextureKey=std::tuple<int,int,int>;
 std::map<TextureKey,majiro::render::Texture> gpu_sources;
+using UploadOrigin=majiro::render::Texture::UploadOrigin;
+std::map<int,UploadOrigin> gpu_upload_origins;
+struct PackedGlyphAtlas {
+    int white=0,black=0,white_mask=0,black_mask=0;
+    majiro::render::Texture texture;
+};
+std::optional<PackedGlyphAtlas> gpu_glyph_atlas;
+
+void gpu_mark_cpu_barrier(int page){
+    if(!gpu_enabled)return;
+    const auto found=pages.find(page);
+    if(found==pages.end())return;
+    gpu_upload_origins[page]=UploadOrigin::cpu_barrier;
+    if(const auto mask=found->second.antidata)gpu_upload_origins[mask]=UploadOrigin::cpu_barrier;
+}
 
 void gpu_invalidate(int page){
+    if(gpu_glyph_atlas&&(gpu_glyph_atlas->white==page||gpu_glyph_atlas->black==page||
+       gpu_glyph_atlas->white_mask==page||gpu_glyph_atlas->black_mask==page))
+        gpu_glyph_atlas.reset();
     auto it=gpu_sources.lower_bound({page,-1,0});
     while(it!=gpu_sources.end()&&std::get<0>(it->first)==page){
         gpu_source_bytes-=it->second.rgba->size();
@@ -40,17 +59,27 @@ static void gpu_software_write(const std::string& operation,const std::string& r
     // Invalidate actual destinations, including independently attached alpha
     // planes. Batch replay enters here once for every contained command.
     if(operation=="reset"||operation=="reset_pages"||operation=="checkpoint_rollback"){
-        gpu_sources.clear();gpu_source_bytes=0;return;
+        gpu_sources.clear();gpu_source_bytes=0;gpu_upload_origins.clear();gpu_glyph_atlas.reset();return;
     }
     if(operation=="alpha"){
         std::istringstream input(request);std::string ignored;int owner=0,mask=0;
-        if(input>>ignored>>owner>>mask)gpu_invalidate(mask);
+        if(input>>ignored>>owner>>mask){gpu_invalidate(owner);gpu_invalidate(mask);gpu_upload_origins.erase(mask);}
+        return;
+    }
+    if(operation=="antidata"){
+        std::istringstream input(request);std::string ignored;int owner=0;
+        if(input>>ignored>>owner)gpu_invalidate(owner);
+        return;
+    }
+    if(operation=="release"){
+        std::istringstream input(request);std::string ignored;int page=0;
+        if(input>>ignored>>page){gpu_invalidate(page);gpu_upload_origins.erase(page);}
         return;
     }
     if(operation=="get"||operation=="pixel"||operation=="stats"||operation=="perf"||
        operation=="session"||operation=="checkpoint_export"||operation=="checkpoint_begin"||
        operation=="checkpoint_commit"||operation=="batch"||operation=="png"||operation=="cachebmp"||
-       operation=="drawmode"||operation=="antidata"||operation=="alpha"||operation=="release"||
+       operation=="drawmode"||
        operation=="fontfile"||operation=="font_dialog"||operation=="sha256"||
        operation.rfind("save_",0)==0||operation=="render"||operation=="renderfast"||
        operation=="renderref"||operation=="present"||operation=="presentview"||operation=="presentzoom")return;
@@ -71,22 +100,75 @@ static void gpu_software_write(const std::string& operation,const std::string& r
         return value;
     };
     const int destination=operand(argument);
-    if(destination>0)gpu_invalidate_write(destination);
+    if(destination>0){
+        gpu_invalidate_write(destination);
+        gpu_upload_origins.erase(destination);
+        if(auto found=pages.find(destination);found!=pages.end()&&found->second.antidata)
+            gpu_upload_origins.erase(found->second.antidata);
+        if(operation=="load"||operation=="load8")gpu_upload_origins[destination]=UploadOrigin::asset;
+    }
     if(operation=="swap"){
         std::istringstream values(request);values>>ignored;int first=0,second=0;values>>first>>second;
         gpu_invalidate_write(first);
+        gpu_upload_origins.erase(first);
     }
 }
 void gpu_materialize(int page){
     auto found=gpu_pages.find(page);if(found==gpu_pages.end())return;
-    auto replay=std::move(found->second.replay);gpu_pages.erase(found);
-    for(const auto& request:replay)require(run(request).rfind("OK",0)==0,"GPU software replay failed");
+    auto pending=std::move(found->second);
+    gpu_pages.erase(found);
+    if(pending.immutable_copy){
+        ComposeTimer timer;
+        get(page).rgba=majiro::render::materialize(pending.list,false);
+        ++graphics_revision;
+    }else for(const auto& request:pending.replay)
+        require(run(request).rfind("OK",0)==0,"GPU software replay failed");
+    gpu_mark_cpu_barrier(page);
 }
 void gpu_flush(){while(!gpu_pages.empty())gpu_materialize(gpu_pages.begin()->first);}
+bool gpu_has_glyph_batch(const majiro::render::DisplayList& list){
+    return std::any_of(list.draws.begin(),list.draws.end(),[](const auto& draw){
+        return draw.kind==majiro::render::Draw::glyph_batch;
+    });
+}
+bool gpu_can_copy_list(const majiro::render::DisplayList& list,int destination,bool appending_glyph=false){
+    using Draw=majiro::render::Draw;
+    if(list.draws.size()>32)return false;
+    const bool has_glyphs=appending_glyph||gpu_has_glyph_batch(list);
+    // Each draw must reconstruct every raw channel on a later CPU read.
+    for(const auto& draw:list.draws)
+        if(draw.kind!=Draw::copy&&draw.kind!=Draw::modulated&&draw.kind!=Draw::extcopy&&
+           draw.kind!=Draw::glyph_batch&&
+           !(has_glyphs&&draw.kind==Draw::composite&&draw.mode==0&&draw.anti==0&&draw.effective_alpha))return false;
+
+    // Page copies can retain sources after their original handles are gone.
+    // Count each immutable snapshot once, including the shared glyph atlas.
+    size_t bytes=0;
+    std::set<uint64_t> seen;
+    const auto add=[&](const majiro::render::DisplayList& candidate){
+        for(const auto& draw:candidate.draws){
+            for(const auto* texture:{&draw.texture,&draw.mask})
+                if(texture->rgba&&seen.insert(texture->identity).second)bytes+=texture->rgba->size();
+        }
+        return bytes<=64u*1024*1024;
+    };
+    if(!add(list))return false;
+    for(const auto& [page,pending]:gpu_pages)
+        if(page!=destination&&pending.immutable_copy&&!add(pending.list))return false;
+    return true;
+}
 void gpu_prepare_write(int source){
     std::vector<int> dependents;
     for(const auto& entry:gpu_pages)if(entry.second.sources.count(source))dependents.push_back(entry.first);
     for(int destination:dependents)gpu_materialize(destination);
+}
+void gpu_prepare_raster_write(int destination){
+    if(gpu_pages.empty())return;
+    // Replay pending readers before the rasterizer changes either pixel plane.
+    const int mask=get(destination).antidata;
+    gpu_prepare_write(destination);
+    if(mask)gpu_prepare_write(mask);
+    gpu_materialize(destination);
 }
 majiro::render::Texture gpu_texture(int page,int slot=-1,int scale=0){
     gpu_materialize(page);
@@ -111,6 +193,7 @@ majiro::render::Texture gpu_texture(int page,int slot=-1,int scale=0){
         *bytes=source.rgba;
     }
     majiro::render::Texture texture{++gpu_identity,width,height,bytes};
+    if(auto origin=gpu_upload_origins.find(page);origin!=gpu_upload_origins.end())texture.upload_origin=origin->second;
     constexpr size_t limit=96u*1024*1024;
     while(!gpu_sources.empty()&&gpu_source_bytes+bytes->size()>limit){
         gpu_source_bytes-=gpu_sources.begin()->second.rgba->size();gpu_sources.erase(gpu_sources.begin());
@@ -131,7 +214,11 @@ void gpu_rectangle(DeferredPage& pending,majiro::render::Draw draw,int sx,int sy
     majiro::render::unit_rectangle(draw,pending.list.width,pending.list.height,sx,sy,w,h,x,y);
     if(draw.right>draw.left&&draw.bottom>draw.top)pending.list.draws.push_back(std::move(draw));
 }
-DeferredPage& gpu_pending(int page){
+DeferredPage& gpu_pending(int page,bool append_exact=false){
+    // Incremental software replay must begin with the copied raw page.
+    if(auto found=gpu_pages.find(page);found!=gpu_pages.end()&&found->second.immutable_copy&&
+       (!append_exact||!gpu_has_glyph_batch(found->second.list)))
+        gpu_materialize(page);
     if(!gpu_pages.count(page)){
         const auto& source=get(page);DeferredPage pending;
         pending.list={source.w,source.h,0,++gpu_revision,{}};
@@ -148,6 +235,149 @@ majiro::render::Draw gpu_solid(int width,int height,int left,int top,int right,i
         uint8_t(color),uint8_t(color>>8),uint8_t(color>>16),255});
     draw.texture={++gpu_identity,1,1,bytes};draw.left=left;draw.top=top;draw.right=right;draw.bottom=bottom;
     draw.samples_x.assign(width,0);draw.samples_y.assign(height,0);return draw;
+}
+bool gpu_forward_glyph_clip(int source,int destination,int sx,int sy,int w,int h,int x,int y){
+    const auto from=gpu_pages.find(source);
+    if(from==gpu_pages.end()||!gpu_has_glyph_batch(from->second.list))return false;
+    const auto& list=from->second.list;
+    const auto& target=get(destination);
+    const auto dx=int64_t(x)-sx,dy=int64_t(y)-sy;
+    const int64_t left=std::max({int64_t(sx),int64_t(0),-dx});
+    const int64_t top=std::max({int64_t(sy),int64_t(0),-dy});
+    const int64_t right=std::min({int64_t(sx)+w,int64_t(list.width),target.w-dx});
+    const int64_t bottom=std::min({int64_t(sy)+h,int64_t(list.height),target.h-dy});
+    if(left>=right||top>=bottom)return true;
+    if(const auto existing=gpu_pages.find(destination);existing!=gpu_pages.end()&&
+       (!gpu_can_copy_list(existing->second.list,destination,true)||
+        existing->second.list.draws.size()+list.draws.size()+1>32))return false;
+    const int left_destination=int(left+dx),top_destination=int(top+dy);
+    const int right_destination=int(right+dx),bottom_destination=int(bottom+dy);
+    std::vector<majiro::render::Draw> clipped;
+    clipped.push_back(gpu_solid(target.w,target.h,left_destination,top_destination,
+        right_destination,bottom_destination,list.clear));
+    for(const auto& item:list.draws){
+        const auto begin_x=std::max<int64_t>(left,item.left),end_x=std::min<int64_t>(right,item.right);
+        const auto begin_y=std::max<int64_t>(top,item.top),end_y=std::min<int64_t>(bottom,item.bottom);
+        if(begin_x>=end_x||begin_y>=end_y)continue;
+        auto draw=item;
+        draw.left=int(begin_x+dx);draw.right=int(end_x+dx);
+        draw.top=int(begin_y+dy);draw.bottom=int(end_y+dy);
+        const auto move_axis=[](std::vector<int32_t>& samples,int size,int begin,int end,int64_t delta,int& offset){
+            if(samples.empty()){offset=int(int64_t(offset)-delta);return;}
+            std::vector<int32_t> map(size_t(size),-1);
+            for(int p=begin;p<end;++p)map[size_t(p)]=samples[size_t(p-delta)];
+            samples=std::move(map);
+        };
+        move_axis(draw.samples_x,target.w,draw.left,draw.right,dx,draw.offset_x);
+        move_axis(draw.samples_y,target.h,draw.top,draw.bottom,dy,draw.offset_y);
+        clipped.push_back(std::move(draw));
+    }
+    auto current=gpu_pages.find(destination);
+    auto& pending=current==gpu_pages.end()?gpu_pending(destination):current->second;
+    for(auto& draw:clipped)pending.list.draws.push_back(std::move(draw));
+    pending.immutable_copy=true;
+    pending.replay.clear();pending.sources.clear();
+    pending.list.revision=++gpu_revision;gpu_invalidate(destination);
+    return true;
+}
+bool gpu_glyph9_batch(int destination,int white,int black,const GlyphPlacement* positions,
+    size_t count,uint32_t color,int alpha,int scale){
+    using namespace majiro::render;
+    if(!gpu_enabled||!host.display_list||destination==white||destination==black||
+       alpha<0||alpha>255||scale<1||scale>4)return false;
+    const auto& target=get(destination);
+    const auto& light=get(white);
+    const auto& dark=get(black);
+    if(target.depth!=32||target.antidata||light.depth!=32||dark.depth!=32||
+       light.antidata==destination||dark.antidata==destination||light.w!=dark.w||light.h!=dark.h||
+       (light.h&1)||light.w>4096||light.h>4096)return false;
+    const int edge=16*scale;
+    Draw draw;
+    draw.kind=Draw::glyph_batch;
+    draw.color=(color&0xffffffu)|(uint32_t(alpha)<<24);
+    draw.left=target.w;draw.top=target.h;
+    auto batch=std::make_shared<GlyphBatch>();
+    batch->scale=scale;
+    batch->positions.reserve(count);
+    for(size_t n=0;n<count;++n){
+        const auto& glyph=positions[n];
+        if(glyph.slot<0||glyph.slot>=8192||((glyph.slot%64)+1)*edge>light.w||
+           ((glyph.slot/64)+1)*edge>light.h)return false;
+        const int64_t left=int64_t(glyph.x)-scale,top=int64_t(glyph.y)-scale;
+        const int64_t right=int64_t(glyph.x)+17*scale,bottom=int64_t(glyph.y)+17*scale;
+        if(right<=0||bottom<=0||left>=target.w||top>=target.h)continue;
+        batch->positions.push_back({glyph.slot,glyph.x,glyph.y});
+        draw.left=std::min(draw.left,int(std::max<int64_t>(0,left)));
+        draw.top=std::min(draw.top,int(std::max<int64_t>(0,top)));
+        draw.right=std::max(draw.right,int(std::min<int64_t>(target.w,right)));
+        draw.bottom=std::max(draw.bottom,int(std::min<int64_t>(target.h,bottom)));
+    }
+    if(batch->positions.empty()||alpha==0)return true;
+    if(const auto current=gpu_pages.find(destination);current!=gpu_pages.end()&&
+       (!gpu_can_copy_list(current->second.list,destination,true)||current->second.list.draws.size()>=32))return false;
+    if(!gpu_glyph_atlas||gpu_glyph_atlas->white!=white||gpu_glyph_atlas->black!=black||
+       gpu_glyph_atlas->white_mask!=light.antidata||gpu_glyph_atlas->black_mask!=dark.antidata){
+        gpu_materialize(white);gpu_materialize(black);
+        if(light.antidata)gpu_materialize(light.antidata);
+        if(dark.antidata)gpu_materialize(dark.antidata);
+        const Page* white_mask=light.antidata?&get(light.antidata):nullptr;
+        const Page* black_mask=dark.antidata?&get(dark.antidata):nullptr;
+        const auto color_start=size_t(light.w)*light.h*2;
+        const auto packed_height=light.h/2+glyph_outline_rows(light.w);
+        auto bytes=std::make_shared<std::vector<uint8_t>>(size_t(light.w)*packed_height*4);
+        std::array<bool,256> outline_seen{};
+        const auto reject_atlas=[&]{
+            gpu_glyph_atlas=PackedGlyphAtlas{white,black,light.antidata,dark.antidata,{}};
+            return false;
+        };
+        for(int row=0;row<light.h;++row)for(int column=0;column<light.w;++column){
+            const auto at=(size_t(row)*light.w+column)*4;
+            const auto to=(size_t(row/2)*light.w+column)*4+2*(row%2);
+            const auto a=dark.rgba[at+3];
+            // The packed atlas uses a single value for the outline's blend
+            // coverage and raw fourth channel. Modified masks use CPU replay.
+            if(black_mask&&a!=255-black_mask->rgba[at])return reject_atlas();
+            if(a){
+                // BitmapFactory can alter decoded RGB through premultiplication.
+                // A fixed outline still has one exact decoded RGB per alpha.
+                auto* ink=bytes->data()+color_start+size_t(a)*4;
+                const auto* exact=dark.rgba.data()+at;
+                if(outline_seen[a]){
+                    if(!std::equal(exact,exact+3,ink))return reject_atlas();
+                }else{
+                    std::copy_n(exact,3,ink);
+                    outline_seen[a]=true;
+                }
+            }
+            (*bytes)[to]=white_mask?255-white_mask->rgba[at]:light.rgba[at+3];
+            (*bytes)[to+1]=a;
+        }
+        gpu_glyph_atlas=PackedGlyphAtlas{white,black,light.antidata,dark.antidata,
+            {++gpu_identity,light.w,packed_height,std::move(bytes),UploadOrigin::asset}};
+    }
+    if(!gpu_glyph_atlas->texture.rgba)return false;
+    draw.texture=gpu_glyph_atlas->texture;
+    draw.glyphs=batch;
+    gpu_prepare_write(destination);
+    auto current=gpu_pages.find(destination);
+    auto& pending=current==gpu_pages.end()?gpu_pending(destination):current->second;
+    if(!pending.list.draws.empty()){
+        auto& previous=pending.list.draws.back();
+        if(previous.kind==Draw::glyph_batch&&previous.texture.identity==draw.texture.identity&&
+           previous.color==draw.color&&previous.glyphs->scale==batch->scale&&
+           previous.offset_x==0&&previous.offset_y==0&&
+           previous.glyphs->positions.size()+batch->positions.size()<=1024){
+            auto combined=std::make_shared<GlyphBatch>(*previous.glyphs);
+            combined->positions.insert(combined->positions.end(),batch->positions.begin(),batch->positions.end());
+            previous.glyphs=std::move(combined);
+            previous.left=std::min(previous.left,draw.left);previous.top=std::min(previous.top,draw.top);
+            previous.right=std::max(previous.right,draw.right);previous.bottom=std::max(previous.bottom,draw.bottom);
+        }else pending.list.draws.push_back(std::move(draw));
+    }else pending.list.draws.push_back(std::move(draw));
+    pending.immutable_copy=true;
+    pending.replay.clear();pending.sources.clear();
+    pending.list.revision=++gpu_revision;gpu_invalidate(destination);
+    return true;
 }
 void gpu_home(majiro::render::DisplayList& list,int hx,int hy,int kind){
     if(hx==0&&hy==0)return;
@@ -204,7 +434,20 @@ bool gpu_sprite(majiro::render::DisplayList& list,int source,int sx,int sy,int w
 std::optional<std::string> gpu_command(const std::string& request){
     if(!gpu_enabled||!host.display_list)return {};
     std::istringstream input(request);std::string operation;input>>operation;
-    if(operation=="stats"||operation=="perf"||operation=="session")return {};
+    if(operation=="stats"||operation=="perf"||operation=="session"||operation=="create")return {};
+    if(operation=="release"){
+        int page=0;
+        if(input>>page){
+            const auto& target=get(page);
+            // Only plain color pages cannot own or serve as another page's mask.
+            if(target.depth==32&&!target.antidata){
+                gpu_prepare_write(page);
+                gpu_pages.erase(page);
+                gpu_invalidate(page);
+                return {};
+            }
+        }
+    }
     if(operation=="present"||operation=="presentview"){
         int base,kind=0,hx=0,hy=0;std::string path;
         bool valid=bool(input>>base);
@@ -238,22 +481,29 @@ std::optional<std::string> gpu_command(const std::string& request){
             }
         }
     }
-    if(operation=="fill"){
-        int page,x,y,w,h;uint32_t color;
-        if(input>>page>>x>>y>>w>>h>>color){const auto& target=get(page);
+    if(operation=="fill"||operation=="extfill"){
+        int page,x,y,w,h,anti=0;uint32_t color;
+        if((input>>page>>x>>y>>w>>h>>color)&&(operation=="fill"||bool(input>>anti))){
+            if(w<=0||h<=0)return "OK";
+            const auto& target=get(page);
             if(target.depth==32&&!target.antidata){
+                anti=std::clamp(anti,0,255);
+                if(anti==255)return "OK";
                 gpu_prepare_write(page);
-                if(x<=0&&y<=0&&int64_t(x)+w>=target.w&&int64_t(y)+h>=target.h){
+                if(anti==0&&x<=0&&y<=0&&int64_t(x)+w>=target.w&&int64_t(y)+h>=target.h){
                     DeferredPage pending;pending.list={target.w,target.h,color,++gpu_revision,{}};
                     pending.replay.push_back(request);gpu_pages[page]=std::move(pending);
                 }else{
-                    auto& pending=gpu_pending(page);
+                    auto found=gpu_pages.find(page);
+                    auto& pending=found!=gpu_pages.end()?found->second:gpu_pending(page);
                     auto draw=gpu_solid(target.w,target.h,std::max(0,x),std::max(0,y),
-                        int(std::min(int64_t(target.w),int64_t(x)+std::max(w,0))),
-                        int(std::min(int64_t(target.h),int64_t(y)+std::max(h,0))),color);
+                        int(std::min(int64_t(target.w),int64_t(x)+w)),
+                        int(std::min(int64_t(target.h),int64_t(y)+h)),color);
+                    if(anti>0){draw.kind=majiro::render::Draw::extcopy;draw.anti=anti;}
                     if(draw.right>draw.left&&draw.bottom>draw.top)pending.list.draws.push_back(std::move(draw));
-                    pending.replay.push_back(request);pending.list.revision=++gpu_revision;
-                    if(pending.list.draws.size()>2048)gpu_materialize(page);
+                    if(!pending.immutable_copy)pending.replay.push_back(request);
+                    pending.list.revision=++gpu_revision;
+                    if(pending.list.draws.size()>(pending.immutable_copy?32u:2048u))gpu_materialize(page);
                 }
                 gpu_invalidate(page);return "OK";
             }
@@ -265,8 +515,8 @@ std::optional<std::string> gpu_command(const std::string& request){
             const auto& s=get(source);const auto& d=get(dest);
             if(s.depth==32&&d.depth==32&&!d.antidata&&w>=0&&h>=0&&w<=s.w&&h<=s.h&&s.antidata!=dest){
                 gpu_prepare_write(dest);auto draw=gpu_source(source);draw.kind=majiro::render::Draw::modulated;draw.color=color;
-                auto& pending=gpu_pending(dest);gpu_rectangle(pending,std::move(draw),0,0,w,h,x,y);
-                pending.replay.push_back(request);gpu_dependencies(pending,source);
+                auto& pending=gpu_pending(dest,true);gpu_rectangle(pending,std::move(draw),0,0,w,h,x,y);
+                if(!pending.immutable_copy){pending.replay.push_back(request);gpu_dependencies(pending,source);}
                 pending.list.revision=++gpu_revision;gpu_invalidate(dest);
                 if(pending.list.draws.size()>2048)gpu_materialize(dest);return "OK";
             }
@@ -279,6 +529,13 @@ std::optional<std::string> gpu_command(const std::string& request){
            get(dest).depth==32&&!get(dest).antidata&&get(white).depth==32&&get(black).depth==32&&
            x>=std::numeric_limits<int>::min()+scale&&x<=std::numeric_limits<int>::max()-scale&&
            y>=std::numeric_limits<int>::min()+scale&&y<=std::numeric_limits<int>::max()-scale){
+            const auto pending=gpu_pages.find(dest);
+            const auto& light=get(white);
+            if(pending!=gpu_pages.end()&&((light.w==2048&&light.h==4096)||
+                                        gpu_has_glyph_batch(pending->second.list))){
+                const GlyphPlacement placement{slot,x,y};
+                if(gpu_glyph9_batch(dest,white,black,&placement,1,color,alpha,scale))return "OK";
+            }
             const int size=16*scale,sx=slot%64*size,sy=slot/64*size;
             if(sx+size<=get(white).w&&sy+size<=get(white).h&&sx+size<=get(black).w&&sy+size<=get(black).h&&
                get(white).antidata!=dest&&get(black).antidata!=dest){
@@ -308,6 +565,21 @@ std::optional<std::string> gpu_command(const std::string& request){
             if(profile&&source!=dest&&s.depth==32&&d.depth==32&&!d.antidata&&s.antidata!=dest&&anti>=0&&anti<=255&&input.eof()){
                 const bool copies_all_channels=operation=="copy"||(anti==0&&!s.alpha&&!s.antidata);
                 gpu_prepare_write(dest);
+                if(copies_all_channels&&!s.antidata&&s.w==d.w&&s.h==d.h&&
+                   sx==0&&sy==0&&x==0&&y==0&&w==d.w&&h==d.h){
+                    const auto found=gpu_pages.find(source);
+                    if(found!=gpu_pages.end()&&gpu_can_copy_list(found->second.list,dest)){
+                        DeferredPage replacement;
+                        replacement.list=found->second.list;
+                        replacement.list.revision=++gpu_revision;
+                        replacement.immutable_copy=true;
+                        gpu_pages.insert_or_assign(dest,std::move(replacement));
+                        gpu_invalidate(dest);
+                        return "OK";
+                    }
+                }
+                if(copies_all_channels&&!s.antidata&&gpu_forward_glyph_clip(source,dest,sx,sy,w,h,x,y))
+                    return "OK";
                 auto draw=gpu_source(source);
                 draw.kind=copies_all_channels?majiro::render::Draw::copy:majiro::render::Draw::extcopy;
                 draw.anti=anti;
@@ -324,8 +596,8 @@ std::optional<std::string> gpu_command(const std::string& request){
                     gpu_invalidate(dest);
                     return "OK";
                 }
-                auto& pending=gpu_pending(dest);gpu_rectangle(pending,std::move(draw),sx,sy,w,h,x,y);
-                gpu_dependencies(pending,source);pending.replay.push_back(request);
+                auto& pending=gpu_pending(dest,true);gpu_rectangle(pending,std::move(draw),sx,sy,w,h,x,y);
+                if(!pending.immutable_copy){gpu_dependencies(pending,source);pending.replay.push_back(request);}
                 pending.list.revision=++gpu_revision;gpu_invalidate(dest);
                 if(pending.list.draws.size()>2048)gpu_materialize(dest);return "OK";
             }

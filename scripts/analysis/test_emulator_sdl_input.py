@@ -76,11 +76,20 @@ std::vector<SDL_Event> queue;size_t cursor=0;
 bool SDL_PollEvent(SDL_Event* e){if(cursor==queue.size())return false;*e=queue[cursor++];return true;}
 int SDL_GetWindowID(int){return 1;}
 void SDL_ConvertEventToRenderCoordinates(int,SDL_Event*){}
+using SDL_RendererLogicalPresentation=int;
+int viewport_width=1280,viewport_height=720,viewport_mode=-1;
+bool SDL_GetRenderLogicalPresentation(int,int* w,int* h,int* mode){
+ *w=viewport_width;*h=viewport_height;*mode=viewport_mode;return true;
+}
+bool SDL_GetRenderOutputSize(int,int* w,int* h){*w=3200;*h=2136;return true;}
+const char* SDL_GetError(){return "viewport query failed";}
+void need(bool ok,const char* error){if(!ok)throw std::runtime_error(error);}
 uint64_t SDL_GetTicks(){return 100;}
 struct{
  std::string last_event;std::vector<int> events;int reuploads=0;
  void event(int type){events.push_back(type);last_event=std::to_string(type);}
  void reupload(){++reuploads;}
+ void redraw(){++reuploads;}
 }presentation;
 uint64_t shared_scene_epoch=0;
 std::vector<int> reset_requests;
@@ -139,6 +148,34 @@ int lifecycle_checks(){
   check(threw==(id!=2));check(shared_scene_epoch==epoch&&reset_requests.size()==count);
  }
  queue.clear();return checks;
+}
+int pointer_viewport_checks(){
+ int checks=0;
+ auto check=[&](bool ok){++checks;if(!ok)throw std::runtime_error("pointer viewport boundary "+std::to_string(checks));};
+ // A movie leaves the CPU snapshot at 480x272; GPU title lists restore
+ // 960x544 without touching that snapshot. Exercise the actual dispatch.
+ screen_width=480;screen_height=272;viewport_width=960;viewport_height=544;
+ for(int type:{SDL_EVENT_FINGER_DOWN,SDL_EVENT_PEN_DOWN,SDL_EVENT_MOUSE_BUTTON_DOWN}){
+  for(auto point:std::vector<std::vector<float>>{{440,400},{959.5f,543.5f},{-1,100},{960,100},{100,544}}){
+   direct_pointer.cancel();buttons=held=0;
+   auto next=event(type);next.tfinger={point[0],point[1],10,1,1};
+   next.ptouch={point[0],point[1],7,1};next.button={point[0],point[1],SDL_BUTTON_LEFT,0};
+   queue={next};process();
+   const bool inside=point[0]>=0&&point[1]>=0&&point[0]<960&&point[1]<544;
+   check(((buttons&1)!=0)==inside);
+   if(inside)check(x==point[0]&&y==point[1]);
+  }
+ }
+ // Also reject outside the current smaller viewport even when the CPU
+ // snapshot is larger, and honor explicit disabled logical presentation.
+ screen_width=960;screen_height=544;viewport_width=480;viewport_height=272;
+ buttons=held=0;auto click=event(SDL_EVENT_MOUSE_BUTTON_DOWN);
+ click.button={440,400,SDL_BUTTON_LEFT,0};queue={click};process();check(buttons==0);
+ viewport_mode=SDL_LOGICAL_PRESENTATION_DISABLED;
+ click.button={3000,2000,SDL_BUTTON_LEFT,0};queue={click};process();check(buttons==1);
+ viewport_mode=-1;viewport_width=screen_width=1280;viewport_height=screen_height=720;
+ direct_pointer.cancel();buttons=held=0;
+ return checks;
 }
 int main(){
  queue={event(SDL_EVENT_KEY_DOWN,SDLK_LCTRL)};process();
@@ -208,7 +245,8 @@ int main(){
   queue={event(SDL_EVENT_DID_ENTER_FOREGROUND)};process();
  }
  const int recovery_checks=lifecycle_checks();checks+=recovery_checks;
- std::cout<<"{\"status\":\"passed\",\"checks\":"<<checks<<",\"lifecycle_boundary_checks\":"<<recovery_checks<<"}";
+ const int viewport_checks=pointer_viewport_checks();checks+=viewport_checks;
+ std::cout<<"{\"status\":\"passed\",\"checks\":"<<checks<<",\"lifecycle_boundary_checks\":"<<recovery_checks<<",\"pointer_viewport_checks\":"<<viewport_checks<<"}";
 }
 """
     definitions = "\n".join(f"constexpr int {name}={1000+i};" for i, name in enumerate(constants))

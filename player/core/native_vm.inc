@@ -26,6 +26,121 @@ int native_field(lua_State* lua,int index,const char* name) {
 void native_number_field(lua_State* lua,int index,const char* name,double value) {
     lua_pushnumber(lua,value);lua_setfield(lua,index,name);
 }
+bool native_argument(lua_State* lua,int frame,int argument,int declared_type,NativeScalar& result) {
+    const int args=native_field(lua,frame,"args");
+    // The Lua interpreter resolves slots beyond argc from caller frames.
+    if(!lua_istable(lua,args)||size_t(argument)>lua_objlen(lua,args))return false;
+    lua_rawgeti(lua,args,argument);
+    if(lua_type(lua,-1)!=LUA_TNUMBER)return false;
+    result={lua_tonumber(lua,-1),declared_type};
+    const int arg_types=native_field(lua,frame,"arg_types");
+    if(!lua_istable(lua,arg_types))return !lua_toboolean(lua,arg_types);
+    lua_rawgeti(lua,arg_types,argument);
+    if(!lua_toboolean(lua,-1))return true;
+    const double kind=lua_tonumber(lua,-1);
+    if(lua_type(lua,-1)!=LUA_TNUMBER||(kind!=0&&kind!=1))return false;
+    result.type=int(kind);
+    return true;
+}
+struct NativeArraySlot { int array,values,element; };
+bool native_array_slot(lua_State* lua,int globals,const uint8_t* bytes,int type,
+                       double index,NativeArraySlot& result) {
+    const uint16_t flags=u16(bytes+2);
+    const int scope=(flags>>5)&7;
+    if((scope!=1&&scope!=2)||flags!=(0x800|(scope<<5)|(type<<8))||
+       !native_integer32(index))return false;
+    lua_rawgeti(lua,globals,scope);
+    if(!lua_istable(lua,-1))return false;
+    lua_pushnumber(lua,u32(bytes+4));lua_rawget(lua,-2);
+    const int array=lua_gettop(lua);
+    if(!lua_istable(lua,array)||lua_getmetatable(lua,array))return false;
+    lua_getfield(lua,array,"kind");
+    size_t kind_size=0;
+    const char* kind=lua_tolstring(lua,-1,&kind_size);
+    if(kind_size!=5||std::memcmp(kind,"array",5)!=0)return false;
+    lua_pop(lua,1);
+    lua_getfield(lua,array,"element_type");
+    if(lua_type(lua,-1)!=LUA_TNUMBER||lua_tonumber(lua,-1)!=type)return false;
+    lua_pop(lua,1);
+    lua_getfield(lua,array,"dims");
+    if(!lua_istable(lua,-1)||lua_getmetatable(lua,-1)||lua_objlen(lua,-1)!=1)return false;
+    lua_rawgeti(lua,-1,1);
+    const double size=lua_tonumber(lua,-1);
+    if(lua_type(lua,-1)!=LUA_TNUMBER||size<1||!native_integer32(size))return false;
+    lua_pop(lua,2);
+    const int values=native_field(lua,array,"values");
+    if(!lua_istable(lua,values)||lua_getmetatable(lua,values))return false;
+    // Lua's modulo wraps negative indices into the array.
+    const int extent=int(size),remainder=int(index)%extent;
+    result={array,values,remainder<0?remainder+extent:remainder};
+    return true;
+}
+bool native_store_array(lua_State* lua,int globals,const uint8_t* bytes,int type,
+                        const NativeScalar& value,const NativeScalar& index) {
+    NativeArraySlot slot;
+    if(value.type!=type||!native_array_slot(lua,globals,bytes,type,index.value,slot))return false;
+    lua_getfield(lua,slot.array,"revision");
+    if(lua_toboolean(lua,-1)&&lua_type(lua,-1)!=LUA_TNUMBER)return false;
+    const double next_revision=lua_tonumber(lua,-1)+1;
+    lua_pop(lua,1);
+
+    // A matched numeric type assigns the exact Lua value.
+    lua_pushnumber(lua,value.value);lua_rawseti(lua,slot.values,slot.element);
+    native_number_field(lua,slot.array,"revision",next_revision);
+    return true;
+}
+bool native_load_array(lua_State* lua,int globals,const uint8_t* bytes,NativeScalar& index) {
+    const int type=(u16(bytes+2)>>8)&7;
+    NativeArraySlot slot;
+    if(type>1||!native_array_slot(lua,globals,bytes,type,index.value,slot))return false;
+    lua_rawgeti(lua,slot.values,slot.element);
+    if(lua_isnil(lua,-1)){
+        lua_pushnumber(lua,0);lua_rawseti(lua,slot.values,slot.element);
+        index={0,type};
+    }else{
+        if(lua_type(lua,-1)!=LUA_TNUMBER)return false;
+        index={lua_tonumber(lua,-1),type};
+    }
+    return true;
+}
+bool native_check_arguments(lua_State* lua,int frame,const uint8_t* bytes) {
+    const auto count=u16(bytes+2);
+    if(!count)return true;
+    const int args=native_field(lua,frame,"args");
+    if(!lua_istable(lua,args)||lua_getmetatable(lua,args)||lua_objlen(lua,args)<count)return false;
+    const int types=native_field(lua,frame,"arg_types");
+    const bool explicit_types=lua_toboolean(lua,types);
+    if(explicit_types&&(!lua_istable(lua,types)||lua_getmetatable(lua,types)))return false;
+    for(unsigned n=0;n<count;++n){
+        const int expected=bytes[4+n];
+        if(expected>1)return false;
+        if(explicit_types){
+            lua_rawgeti(lua,types,int(n+1));
+            if(lua_toboolean(lua,-1)){
+                if(lua_type(lua,-1)!=LUA_TNUMBER||lua_tonumber(lua,-1)!=expected)return false;
+                lua_pop(lua,1);
+                continue;
+            }
+            lua_pop(lua,1);
+        }
+        lua_rawgeti(lua,args,int(n+1));
+        if(lua_type(lua,-1)!=LUA_TNUMBER)return false;
+        const double value=lua_tonumber(lua,-1);
+        const int actual=std::isfinite(value)&&std::trunc(value)==value?0:1;
+        lua_pop(lua,1);
+        if(actual!=expected)return false;
+    }
+    return true;
+}
+bool native_allocate_locals(lua_State* lua,int frame,const uint8_t* bytes) {
+    const auto count=u16(bytes+2);
+    if(!count)return true;
+    const int locals=native_field(lua,frame,"locals");
+    if(!lua_istable(lua,locals)||lua_getmetatable(lua,locals))return false;
+    for(unsigned n=0;n<count;++n)if(bytes[4+n]>1)return false;
+    for(unsigned n=0;n<count;++n){lua_pushnumber(lua,0);lua_rawseti(lua,locals,int(n));}
+    return true;
+}
 int compact_vm_run(lua_State* lua) {
     const int initial=lua_gettop(lua);
     auto stopped=[&](){lua_settop(lua,initial);lua_pushinteger(lua,0);return 1;};
@@ -53,6 +168,13 @@ int compact_vm_run(lua_State* lua) {
     lua_getfield(lua,frame,"index");const double raw_index=lua_tonumber(lua,-1);lua_pop(lua,1);
     if(raw_index<1||raw_index>data.offsets.size()||std::trunc(raw_index)!=raw_index)return stopped();
     size_t index=size_t(raw_index)-1;
+    // Calls and other Lua-only instructions frequently sit
+    // between short numeric batches. Leave their operands in Lua.
+    const uint16_t first_opcode=u16(data.bytes.data()+data.offsets[index]);
+    if(first_opcode>=0x220&&first_opcode!=0x2d0&&first_opcode!=0x2d1&&
+       first_opcode!=0x800&&first_opcode!=0x802&&first_opcode!=0x803&&first_opcode!=0x829&&
+       first_opcode!=0x836&&first_opcode!=0x837&&first_opcode!=0x850&&
+       (first_opcode<0x82c||first_opcode>0x82f)&&first_opcode!=0x83e&&first_opcode!=0x83f)return stopped();
     lua_getfield(lua,frame,"stack_base");const double raw_base=lua_tonumber(lua,-1);lua_pop(lua,1);
     const int stack=native_field(lua,1,"stack");
     const int types=native_field(lua,1,"stack_types");
@@ -91,17 +213,29 @@ int compact_vm_run(lua_State* lua) {
             values[count++]={value,opcode==0x803?1:0};
         }else if(opcode==0x82f){
             if(!count)break;--count;
-        }else if(opcode==0x82c||opcode==0x82d||opcode==0x82e){
+        }else if(opcode==0x829||opcode==0x836){
+            const int saved_top=lua_gettop(lua);
+            const bool valid=opcode==0x829?native_allocate_locals(lua,frame,bytes):native_check_arguments(lua,frame,bytes);
+            lua_settop(lua,saved_top);
+            if(!valid)break;
+        }else if(opcode==0x82c||opcode==0x82d||opcode==0x82e||opcode==0x850){
             if(opcode!=0x82c&&!count)break;
             bool branch=true;
-            if(opcode!=0x82c){
+            unsigned relative_at=2;
+            if(opcode==0x850){
+                const auto choices=u16(bytes+2);
+                const double value=values[count-1].value;
+                if(!choices||!std::isfinite(value)||std::trunc(value)!=value)break;
+                const auto selection=value>=0&&value<choices?unsigned(value):unsigned(choices-1);
+                relative_at=4+4*selection;
+            }else if(opcode!=0x82c){
                 const auto value=values[count-1];
                 bool condition=value.value!=0;
                 if(x87&&value.type==1&&std::isnan(value.value))condition=false;
                 branch=condition==(opcode==0x82d);
             }
             if(branch){
-                const int64_t target=int64_t(offset)+6+int32_t(u32(bytes+2));
+                const int64_t target=int64_t(offset)+relative_at+4+int32_t(u32(bytes+relative_at));
                 if(target<0||target>4294967295ll)break;
                 const auto found=std::lower_bound(data.offsets.begin(),data.offsets.end(),uint32_t(target));
                 if(found==data.offsets.end()||*found!=target)break;
@@ -114,29 +248,50 @@ int compact_vm_run(lua_State* lua) {
             const int16_t local_offset=int16_t(u16(bytes+8));
             const bool load=opcode==0x802;
             if((flags&31)!=0||flags/2048%4!=0||scope>3||type>1||
-               (scope==3&&local_offset<0)||(!load&&scope==0)||
+               (!load&&scope==0)||
                (!load&&type!=unsigned(opcode&1))||(load&&count==capacity)||(!load&&!count))break;
             const int saved_top=lua_gettop(lua);
-            if(scope==3)lua_getfield(lua,frame,"locals");else lua_rawgeti(lua,globals,int(scope));
-            const int bank=lua_gettop(lua);
-            if(!lua_istable(lua,bank)){lua_settop(lua,saved_top);break;}
-            const double key=scope==3?double(local_offset):double(u32(bytes+4));
-            lua_pushnumber(lua,key);lua_rawget(lua,bank);
-            const bool missing=lua_isnil(lua,-1);
-            if((missing&&scope==3)||(!missing&&lua_type(lua,-1)!=LUA_TNUMBER)){
-                lua_settop(lua,saved_top);break;
-            }
-            const double previous=missing?0:lua_tonumber(lua,-1);lua_pop(lua,1);
-            if(load){
-                if(missing){lua_pushnumber(lua,key);lua_pushnumber(lua,0);lua_rawset(lua,bank);}
-                values[count++]={previous,int(type)};
+            if(scope==3&&local_offset<0){
+                if(!load||local_offset==-1)break;
+                const bool numeric=native_argument(lua,frame,-local_offset-1,int(type),values[count]);
+                lua_settop(lua,saved_top);
+                if(!numeric)break;
+                ++count;
             }else{
-                auto value=values[count-1];value.value=type==1?native_float(value.value):native_convert_integer(value.value,x87);
-                value.type=int(type);
-                lua_pushnumber(lua,key);lua_pushnumber(lua,value.value);lua_rawset(lua,bank);
-                if(opcode==0x210||opcode==0x211)--count;else values[count-1]=value;
+                if(scope==3)lua_getfield(lua,frame,"locals");else lua_rawgeti(lua,globals,int(scope));
+                const int bank=lua_gettop(lua);
+                if(!lua_istable(lua,bank)){lua_settop(lua,saved_top);break;}
+                const double key=scope==3?double(local_offset):double(u32(bytes+4));
+                lua_pushnumber(lua,key);lua_rawget(lua,bank);
+                const bool missing=lua_isnil(lua,-1);
+                if((missing&&scope==3)||(!missing&&lua_type(lua,-1)!=LUA_TNUMBER)){
+                    lua_settop(lua,saved_top);break;
+                }
+                const double previous=missing?0:lua_tonumber(lua,-1);lua_pop(lua,1);
+                if(load){
+                    if(missing){lua_pushnumber(lua,key);lua_pushnumber(lua,0);lua_rawset(lua,bank);}
+                    values[count++]={previous,int(type)};
+                }else{
+                    auto value=values[count-1];value.value=type==1?native_float(value.value):native_convert_integer(value.value,x87);
+                    value.type=int(type);
+                    lua_pushnumber(lua,key);lua_pushnumber(lua,value.value);lua_rawset(lua,bank);
+                    if(opcode==0x210||opcode==0x211)--count;else values[count-1]=value;
+                }
+                lua_settop(lua,saved_top);
             }
+        }else if(opcode==0x837){
+            if(!count)break;
+            const int saved_top=lua_gettop(lua);
+            const bool loaded=native_load_array(lua,globals,bytes,values[count-1]);
             lua_settop(lua,saved_top);
+            if(!loaded)break;
+        }else if(opcode==0x2d0||opcode==0x2d1){
+            if(count<2)break;
+            const int saved_top=lua_gettop(lua);
+            const bool stored=native_store_array(lua,globals,bytes,opcode&1,values[count-2],values[count-1]);
+            lua_settop(lua,saved_top);
+            if(!stored)break;
+            count-=2;
         }else if(opcode==0x190||opcode==0x198||opcode==0x1a0||opcode==0x1a1||opcode==0x83e||opcode==0x83f){
             if(!count)break;
             const auto value=values[count-1];double result=0;int type=0;

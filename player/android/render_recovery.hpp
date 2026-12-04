@@ -214,7 +214,11 @@ public:
         list_=list;list_pixels_.clear();list_cpu_fallback_=false;list_on_screen_=false;has_frame_=false;++software_revision_;
     }
     void fallback_list(){list_cpu_fallback_=true;list_on_screen_=false;has_frame_=false;}
-    bool submit_list(SDL_Renderer* renderer,const majiro::render::DisplayList& list){
+    bool submit_list(SDL_Renderer* renderer,const majiro::render::DisplayList& list,bool reuse=false){
+#if defined(__ANDROID__) || defined(MAJIRO_GLES3_TEST)
+        if(reuse&&!native_failed_&&has_frame_&&list_on_screen_&&list_&&
+           majiro::render::same_display_inputs(*list_,list))return true;
+#endif
         // Retain CPU-owned sources before touching EGL. Recovery can rebuild
         // the exact scene even if the context has already been lost.
         if(!list_||&list!=&*list_)retain_list(list);

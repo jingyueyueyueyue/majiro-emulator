@@ -59,11 +59,17 @@ std::vector<SDL_Event> queue;size_t cursor=0;
 bool SDL_PollEvent(SDL_Event* e){if(cursor==queue.size())return false;*e=queue[cursor++];return true;}
 int SDL_GetWindowID(int){return 1;}
 void SDL_ConvertEventToRenderCoordinates(int,SDL_Event*){}
+using SDL_RendererLogicalPresentation=int;
+bool SDL_GetRenderLogicalPresentation(int,int* w,int* h,int* mode){*w=1280;*h=720;*mode=-1;return true;}
+bool SDL_GetRenderOutputSize(int,int* w,int* h){*w=1280;*h=720;return true;}
+const char* SDL_GetError(){return "viewport query failed";}
+void need(bool ok,const char* error){if(!ok)throw std::runtime_error(error);}
 uint64_t SDL_GetTicks(){return 100;}
 struct{
  std::string last_event;std::vector<int> events;int reuploads=0;
  void event(int type){events.push_back(type);last_event=std::to_string(type);}
  void reupload(){++reuploads;}
+ void redraw(){++reuploads;}
 }presentation;
 uint64_t shared_scene_epoch=0;
 std::vector<int> reset_requests;

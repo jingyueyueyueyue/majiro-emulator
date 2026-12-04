@@ -40,6 +40,62 @@ std::vector<uint8_t> scene(int n){std::vector<uint8_t> bytes;for(int y=0;y<3;++y
 DisplayList list(int n,const std::vector<uint8_t>& bytes){Draw draw;draw.kind=Draw::copy;
  draw.texture={uint64_t(n+10),4,3,std::make_shared<const std::vector<uint8_t>>(bytes)};unit_rectangle(draw,4,3,0,0,4,3,0,0);
  return {4,3,0,uint64_t(n+10),{draw}};}
+#if TEST_AFTER
+void movie_coordinate_checks(SDL_Renderer& renderer){
+ // Current SDL client units are independent of the last CPU/GPU texture.
+ // A 4x3 output models native 480x272 versus a retained double-size scene.
+ Gles3Display display;std::string error;GLuint texture=0;
+ const std::vector<uint8_t> solid(8*6*4,255),cpu_scene(4*3*4,255);
+ check(display.scene_frame(&renderer,8,6,solid,1,error),"retain double-size GPU scene");
+ check(display.with_context([&]{
+  glGenTextures(1,&texture);glBindTexture(GL_TEXTURE_2D,texture);
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+  const uint8_t white[]={255,255,255,255};glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,white);return true;
+ },error),"create shared movie test texture");
+ const std::vector<uint8_t> white{255,255,255,255};
+ auto expected=[&](int left,int top,int width,int height){
+  std::vector<uint8_t> result(4*3*4,0);for(size_t n=3;n<result.size();n+=4)result[n]=255;
+  for(int y=top;y<top+height;++y)for(int x=left;x<left+width;++x)
+   std::fill_n(result.data()+(y*4+x)*4,4,255);
+  return result;
+ };
+ for(bool disabled:{false,true})for(int scale:{1,2}){
+  fake::logical_width=4*scale;fake::logical_height=3*scale;
+  fake::logical_mode=disabled?SDL_LOGICAL_PRESENTATION_DISABLED:SDL_LOGICAL_PRESENTATION_LETTERBOX;
+  const int unit=disabled?1:scale;
+  SDL_FRect full{0,0,float(4*unit),float(3*unit)},part{float(unit),float(unit),float(2*unit),float(unit)};
+  check(display.draw_shared(&renderer,texture,1,1,full,false,error),"shared movie after mismatched GPU scene");
+  check(native_visible==expected(0,0,4,3),"shared movie fills current client without half-size output");
+  check(display.draw_shared(&renderer,texture,1,1,part,false,error),"shared movie offset rectangle");
+  check(native_visible==expected(1,1,2,1),"shared movie offsets use current client units");
+  check(display.draw_cpu(&renderer,4,3,nullptr,2,&white,1,1,full,error),"CPU movie after mismatched CPU scene");
+  check(native_visible==expected(0,0,4,3),"CPU movie fills current client without double-size output");
+  check(display.draw_cpu(&renderer,4,3,nullptr,2,&white,1,1,part,error),"CPU movie offset rectangle");
+  check(native_visible==expected(1,1,2,1),"CPU movie offsets use current client units");
+ }
+ // With no prior scene, a partial movie must retain its requested offset.
+ Gles3Display empty;
+ fake::logical_width=4;fake::logical_height=3;fake::logical_mode=SDL_LOGICAL_PRESENTATION_LETTERBOX;
+ check(empty.draw_cpu(&renderer,0,0,nullptr,3,&white,1,1,{1,1,2,1},error),"movie without prior CPU scene");
+ check(native_visible==expected(1,1,2,1),"no-scene movie does not derive client size from rectangle extent");
+ fake::logical_width=4;fake::logical_height=1;fake::logical_rect={0,1,4,1};
+ check(display.draw_shared(&renderer,texture,1,1,{1,0,2,1},false,error),"letterboxed shared movie");
+ check(native_visible==expected(1,1,2,1),"shared movie respects nonzero letterbox offset");
+ check(display.draw_cpu(&renderer,8,6,nullptr,4,&white,1,1,{1,0,2,1},error),"letterboxed CPU movie");
+ check(native_visible==expected(1,1,2,1),"CPU movie respects nonzero letterbox offset");
+ fake::logical_width=8;fake::logical_height=6;fake::logical_rect={0,0,4,3};
+ fake::logical_mode=SDL_LOGICAL_PRESENTATION_STRETCH;
+ check(display.draw_shared(&renderer,texture,1,1,{0,0,8,6},false,error),"stretched shared movie");
+ check(native_visible==expected(0,0,4,3),"shared movie preserves stretch viewport policy");
+ check(display.draw_cpu(&renderer,4,3,nullptr,5,&white,1,1,{0,0,8,6},error),"stretched CPU movie");
+ check(native_visible==expected(0,0,4,3),"CPU movie preserves stretch viewport policy");
+ display.with_context([&]{glDeleteTextures(1,&texture);return true;},error);
+ empty.invalidate();display.invalidate();
+ fake::logical_width=fake::logical_height=0;
+ fake::logical_mode=SDL_LOGICAL_PRESENTATION_LETTERBOX;fake::logical_rect={};
+}
+#endif
 int main(){try{
  EGLDisplay egl=eglGetDisplay(EGL_DEFAULT_DISPLAY);EGLint a,b;check(eglInitialize(egl,&a,&b),"eglInitialize");eglBindAPI(EGL_OPENGL_ES_API);
  EGLint attrs[]={EGL_SURFACE_TYPE,EGL_PBUFFER_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES3_BIT,EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_NONE};
@@ -59,8 +115,9 @@ int main(){try{
  p.software();p.screen.changed();p.movie.changed();p.redraw();auto old_native=native_swaps;
  check(p.draw(&renderer,{4,3,&bytes},{2,2,&video},true,true,rect),"CPU movie fallback submission");
  check((native_swaps!=old_native?native_visible:renderer.visible)==expected,"CPU movie top-down four corner colors");
- uint64_t recovery_native=0,rejected_list_failures=0;
+ uint64_t recovery_native=0,rejected_list_failures=0,repeated_before=0,repeated_after=0;
 #if TEST_AFTER
+ movie_coordinate_checks(renderer);
  // A layout transition is a changed frame even when the host did not issue
  // an extra redraw notification. A movie receipt cannot stand for a list.
  Presentation transitions;check(transitions.submit_list(&renderer,list(2001,bytes)),"layout initial scene");
@@ -77,6 +134,27 @@ int main(){try{
  check(native_visible==black,"external shared movie actually replaced list pixels");
  check(transitions.draw(&renderer,{4,3,&bytes},{},true,false,rect),"list resumes after external movie swap");
  check(native_visible==bytes,"external shared movie leaves no retained overlay");transitions.clear();
+ Presentation repeated;
+ check(repeated.submit_list(&renderer,list(2100,bytes)),"establish GPU frame");
+ const auto before=native_swaps;
+ for(int n=0;n<60;++n)check(repeated.submit_list(&renderer,list(2101+n,bytes)),"forced duplicate swap");
+ repeated_before=native_swaps-before;
+ const auto after=native_swaps;
+ for(int n=0;n<60;++n)check(repeated.submit_list(&renderer,list(2201+n,bytes),true),"comparable duplicate");
+ repeated_after=native_swaps-after;
+ check(repeated_before==60&&repeated_after==0,"reuse avoids identical GPU swaps");
+ check(native_visible==bytes,"duplicate still displays previous frame");
+ repeated.redraw();const auto after_redraw=native_swaps;
+ check(repeated.submit_list(&renderer,list(2300,bytes),true)&&native_swaps==after_redraw+1,"redraw invalidates reuse");
+ repeated.external_presented();const auto after_external=native_swaps;
+ check(repeated.submit_list(&renderer,list(2301,bytes),true)&&native_swaps==after_external+1,"external swap invalidates reuse");
+ check(repeated.event(SDL_EVENT_RENDER_DEVICE_RESET),"context reset");
+ const auto after_reset=native_swaps;
+ check(repeated.submit_list(&renderer,list(2302,bytes),true)&&native_swaps==after_reset+1,"device reset invalidates reuse");
+ const auto after_change=native_swaps;
+ check(repeated.submit_list(&renderer,list(2303,scene(42)),true)&&native_swaps==after_change+1,"changed pixels still swap");
+ check(native_visible==scene(42),"changed submission still presents exact pixels");
+ repeated.clear();
  fail_swap=true;p.software();p.screen.changed();p.redraw();
  check(p.draw(&renderer,{4,3,&bytes},{},true,false,rect),"failed native swap falls back to SDL");
  check(!p.native_available(),"failed native owner remains disabled");const auto failed_native=native_swaps;
@@ -89,7 +167,8 @@ int main(){try{
 #endif
  p.clear();std::cout<<"{\"status\":\"passed\",\"assertions\":"<<assertions<<",\"mixed_frames\":1000,\"mixed_native_swaps\":"<<mixed_native
  <<",\"mixed_sdl_presents\":"<<mixed_sdl<<",\"movie_top_down_rgba\":true,\"recovery_native_swaps\":"<<recovery_native
- <<",\"rejected_list_failure_count\":"<<rejected_list_failures<<"}";
+ <<",\"rejected_list_failure_count\":"<<rejected_list_failures
+ <<",\"duplicate_swaps_forced\":"<<repeated_before<<",\"duplicate_swaps_comparable\":"<<repeated_after<<"}";
  eglMakeCurrent(egl,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);eglDestroySurface(egl,surface);eglDestroyContext(egl,ctx);eglTerminate(egl);return 0;
 }catch(const std::exception& e){std::cerr<<e.what();return 1;}}
 '''
@@ -107,7 +186,15 @@ def run():
     compiler = Path(environment["VCTOOLSINSTALLDIR"]) / "bin/Hostx64/x64/cl.exe"
     headers = include_headers(folder)
     (headers / "SDL3").mkdir(exist_ok=True)
-    fake = FAKE_SDL + "\ninline bool SDL_FlushRenderer(SDL_Renderer*){return true;}\ninline bool SDL_GetRenderLogicalPresentationRect(SDL_Renderer* r,SDL_FRect* rect){*rect={0,0,float(r->w),float(r->h)};return true;}\n"
+    fake = FAKE_SDL + r'''
+enum SDL_RendererLogicalPresentation{SDL_LOGICAL_PRESENTATION_DISABLED,SDL_LOGICAL_PRESENTATION_LETTERBOX,SDL_LOGICAL_PRESENTATION_STRETCH};
+namespace fake{inline int logical_width=0,logical_height=0;inline SDL_FRect logical_rect{};inline SDL_RendererLogicalPresentation logical_mode=SDL_LOGICAL_PRESENTATION_LETTERBOX;}
+inline bool SDL_GetRenderLogicalPresentation(SDL_Renderer* r,int* w,int* h,SDL_RendererLogicalPresentation* mode){
+ *w=fake::logical_width?fake::logical_width:r->w;*h=fake::logical_height?fake::logical_height:r->h;*mode=fake::logical_mode;return true;}
+inline bool SDL_FlushRenderer(SDL_Renderer*){return true;}
+inline bool SDL_GetRenderLogicalPresentationRect(SDL_Renderer* r,SDL_FRect* rect){
+ *rect=fake::logical_rect.w>0?fake::logical_rect:SDL_FRect{0,0,float(r->w),float(r->h)};return true;}
+'''
     (headers / "SDL3/SDL.h").write_text(fake, encoding="ascii")
     libraries = import_libraries(folder, environment)
     environment["PATH"] = str(ANGLE) + os.pathsep + environment["PATH"]
@@ -119,7 +206,7 @@ def run():
     assert shared.count("presentation.external_presented();") == 2
     report = {"timestamp": timestamp(), "device_accessed": False,
               "baseline_available": "before" in available_modes(baseline),
-              "scope": "Actual ANGLE EGL/GLES production Gles3Display + Presentation; SDL CPU pixel oracle; 1000 full RGBA comparisons and explicit swap counts; no hashes"}
+              "scope": "Actual ANGLE EGL/GLES production Gles3Display + Presentation; 1000 full RGBA comparisons and swap counts; movie rectangles with mismatched GPU/CPU sizes, no prior scene, native/double-size clients, disabled logical mode, letterbox offset and stretch"}
     for mode in available_modes(baseline):
         target = folder / mode
         for part in ("android", "core"):

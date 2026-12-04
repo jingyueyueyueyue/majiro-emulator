@@ -95,6 +95,14 @@ local function characters(text)
   for char in cstring(text):gmatch('[\1-\127\194-\244][\128-\191]*')do out[#out+1]=char end
   return out
 end
+local function character_count(text)
+  text=cstring(text)
+  -- ASCII byte positions are character positions. History and menu buffers
+  -- repeatedly slice the same ASCII-hex strings; avoid allocating a full
+  -- character table for every single byte they read.
+  if not text:find('[\128-\255]')then return #text end
+  return #characters(text)
+end
 local multibyte_lower={}
 local multibyte_upper={}
 do
@@ -183,24 +191,30 @@ function M.install(define,state,options)
     return a==b and 0 or (a<b and -1 or 1)
   end
   local function slice(text,start,count)
+    text=cstring(text)
+    if start%1==0 and count%1==0 and not text:find('[\128-\255]')then
+      start=math.max(0,start)
+      if start>=#text or count<=0 then return ''end
+      return text:sub(start+1,math.min(#text,start+math.max(0,count)))
+    end
     local chars=characters(text)
     start=math.max(0,start)
     local out={}
     for i=start+1,math.min(#chars,start+math.max(0,count))do out[#out+1]=chars[i]end
     return table.concat(out)
   end
-  define('$strlen',function(vm,args)assert(#args==1);return #characters(args[1])end)
+  define('$strlen',function(vm,args)assert(#args==1);return character_count(args[1])end)
   define('$strleft$',function(vm,args)
     assert(#args==2);if args[2]<0 then return cstring(args[1]) end
     return slice(args[1],0,args[2])
   end)
   define('$strright$',function(vm,args)
     assert(#args==2);if args[2]<0 then return cstring(args[1])end
-    local chars=characters(args[1]);return slice(args[1],math.max(0,#chars-args[2]),args[2])
+    return slice(args[1],math.max(0,character_count(args[1])-args[2]),args[2])
   end)
   define('$strmid$',function(vm,args)
     assert(#args==3);if args[2]<0 then return ''end
-    return slice(args[1],args[2],args[3]<0 and #characters(args[1])or args[3])
+    return slice(args[1],args[2],args[3]<0 and character_count(args[1])or args[3])
   end)
   define('$strstr',function(vm,args)
     assert(#args==2)
@@ -208,7 +222,7 @@ function M.install(define,state,options)
     local left,right=cstring(args[1]),cstring(args[2])
     if not options.string_search_case_sensitive then left,right=fold(left),fold(right)end
     local found=left:find(right,1,true)
-    return found and #characters(args[1]:sub(1,found-1)) or -1
+    return found and character_count(args[1]:sub(1,found-1)) or -1
   end)
   -- The syscall wrappers compare argument two to argument one. Bytecode
   -- string operators use the ordinary left/right ordering.

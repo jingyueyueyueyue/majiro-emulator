@@ -9,12 +9,24 @@ function M.install(define,state,options,screen)
   -- mix values from different host polls. No provider means poll_result=-1.
   local psp_latest={0,0,128,128,-1,0}
   local psp_latched
+  local psp_shortcut_buttons,psp_shortcut_deadline=0,nil
+  local psp_shortcut_masks={0x0008,0x1000}
   define(0xa4c9c1ea,function(vm,args)
     assert(#args==1 and type(args[1])=='number'and args[1]%1==0 and args[1]>=0 and args[1]<=5,
       'psp_controller_sample field must be0..5')
     local field=args[1]
     if field==0 then
       psp_latched={unpack(psp_latest)}
+      if psp_shortcut_deadline and options.now()<=psp_shortcut_deadline
+            and psp_latched[5]>0 and psp_latched[6]%512>=256 then
+        -- Deliver Shiori shortcuts in one original controller sample.
+        local buttons=psp_latched[2]
+        for _,mask in ipairs(psp_shortcut_masks)do
+          if psp_shortcut_buttons%(mask*2)>=mask and buttons%(mask*2)<mask then buttons=buttons+mask end
+        end
+        psp_latched[2]=buttons
+        psp_shortcut_deadline=nil
+      end
       local sequence=psp_latched[1]
       return sequence>=2147483648 and sequence-4294967296 or sequence
     end
@@ -23,9 +35,14 @@ function M.install(define,state,options,screen)
   end)
   local function psp_sample(event)
     local sample=event.psp_controller
+    if psp_shortcut_deadline and options.now()>psp_shortcut_deadline then psp_shortcut_deadline=nil end
     if sample==nil then
       psp_latest={psp_latest[1],0,128,128,-1,0}
       return
+    end
+    if sample.shortcut_buttons and sample.shortcut_buttons~=0 then
+      psp_shortcut_buttons=sample.shortcut_buttons
+      psp_shortcut_deadline=options.now()+350
     end
     local values={sample.sequence,sample.buttons,sample.analog_x,sample.analog_y,sample.poll_result,sample.source_flags}
     local bounds={{0,4294967295},{0,4294967295},{0,255},{0,255},{-2147483648,2147483647},{0,4294967295}}

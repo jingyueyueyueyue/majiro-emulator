@@ -20,15 +20,30 @@ static void command(const std::string& text){const auto result=majiro::pixels::c
 static std::string row(int page,int sx,int sy,int w,int h,double x,double y,double xs,double ys,int mode,int anti,int center){
     std::ostringstream out;out.precision(17);out<<page<<' '<<sx<<' '<<sy<<' '<<w<<' '<<h<<' '<<x<<' '<<y<<' '<<xs<<' '<<ys<<' '<<mode<<' '<<anti<<' '<<center;return out.str();
 }
-static void compare(const std::vector<std::string>& requests,bool expected_gpu=true){
-    majiro::pixels::display_lists(false);command("reset");for(const auto& r:requests)command(r);
+static void compare_frames(const std::function<void()>& render,const std::string& label,bool expected_gpu){
+    majiro::pixels::display_lists(false);command("reset");render();
     const auto expected=cpu_frame;
-    majiro::pixels::display_lists(true);command("reset");const auto before=gpu_submissions;for(const auto& r:requests)command(r);
+    majiro::pixels::display_lists(true);command("reset");render();
     const bool submitted=last_gpu;check(submitted==expected_gpu,"GPU fallback selection");
     if(submitted){std::string error;check(display.render(gpu_list,error),error);std::vector<uint8_t> actual;check(display.read(actual,error),error);
         actual=opaque(std::move(actual));check(materialize(gpu_list)==actual,"deferred border materialization differs from integer shader");if(actual!=expected){size_t at=0;while(at<actual.size()&&actual[at]==expected[at])++at;
-            throw std::runtime_error("GPU pixel mismatch byte "+std::to_string(at)+" expected "+std::to_string(expected[at])+" actual "+std::to_string(actual[at])+" last="+requests.back());}
+            throw std::runtime_error("GPU pixel mismatch byte "+std::to_string(at)+" expected "+std::to_string(expected[at])+" actual "+std::to_string(actual[at])+" in "+label);}
     }else check(cpu_frame==expected,"CPU replay bytes differ");
+}
+static void compare(const std::vector<std::string>& requests,bool expected_gpu=true){
+    compare_frames([&]{for(const auto& request:requests)command(request);},requests.back(),expected_gpu);
+}
+static void draw_raster(bool glyph){
+    if(glyph){
+        const majiro::pixels::GlyphPlacement placements[]={{0,-4,3},{0,10,5}};
+        majiro::pixels::glyph9_batch(4,2,3,placements,std::size(placements),0xabc123,197,1);
+    }else{
+        constexpr std::array<majiro::pixels::TriangleVertex,9> ring{{
+            {17,11,18},{15,15,50},{11,17,30},{7,15,45},{5,11,70},
+            {7,7,30},{11,5,18},{15,7,60},{17,11,18}
+        }};
+        majiro::pixels::fill_triangle_fan(4,1,{11,11,255},ring,0xabcdef);
+    }
 }
 int main(){try{
     EGLDisplay egl=eglGetDisplay(EGL_DEFAULT_DISPLAY);EGLint major=0,minor=0;
@@ -39,6 +54,28 @@ int main(){try{
     const EGLint surface_attributes[]={EGL_WIDTH,128,EGL_HEIGHT,128,EGL_NONE};auto surface=eglCreatePbufferSurface(egl,config,surface_attributes);
     check(context!=EGL_NO_CONTEXT&&surface!=EGL_NO_SURFACE&&eglMakeCurrent(egl,surface,surface,context),"make ES3 context current");
     std::string error;check(display.initialize(error),error);
+    {
+        IntegerDisplay composed;
+        auto pixels=std::make_shared<std::vector<uint8_t>>(960*544*4);
+        for(size_t at=0;at<pixels->size();++at)(*pixels)[at]=uint8_t(at*73);
+        Draw copy;
+        copy.kind=Draw::copy;
+        copy.texture={1,960,544,pixels,Texture::UploadOrigin::cpu_barrier};
+        unit_rectangle(copy,960,544,0,0,960,544,0,0);
+        DisplayList frame{960,544,0,1,{copy}};
+        std::vector<uint8_t> actual;
+        check(composed.render(frame,error)&&composed.read(actual,error)&&actual==*pixels,
+              "full CPU frame keeps exact RGBA");
+        check(composed.render(frame,error)&&composed.uploads==1&&composed.draws==0&&
+              composed.blits==0&&composed.bytes()==0,"composed frame reuses the framebuffer");
+        check(composed.render({960,544,0,2,{}},error),"clear after composed frame");
+        check(composed.render(frame,error)&&composed.read(actual,error)&&actual==*pixels&&
+              composed.uploads==2,"clear invalidates the last upload");
+        composed.invalidate();
+        check(composed.render(frame,error)&&composed.read(actual,error)&&actual==*pixels&&
+              composed.uploads==3,"device invalidation rebuilds the composed framebuffer");
+        composed.clear();
+    }
     std::mt19937 random(0x4d4a4f);std::map<std::string,majiro::Image> images;
     for(int n=0;n<6;++n){majiro::Image image;image.width=37;image.height=29;image.rgba.resize(37*29*4);
         for(auto& value:image.rgba)value=uint8_t(random());image.indices.resize(37*29);for(size_t p=0;p<image.indices.size();++p)image.indices[p]=image.rgba[p*4];images[std::to_string(n)]=std::move(image);}
@@ -99,6 +136,88 @@ int main(){try{
     for(const auto& request:{std::string("fill 9 32 32 32 32 0"),std::string("fill 1 0 0 37 29 255"),glyph_2x,
                              std::string("present 1 screen")})atlas_requests.push_back(request);
     compare(atlas_requests);++exact_frames;
+    {
+        majiro::Image hd_atlas;
+        hd_atlas.width=2048;hd_atlas.height=4096;
+        hd_atlas.rgba.resize(size_t(hd_atlas.width)*hd_atlas.height*4);
+        for(size_t at=0;at<hd_atlas.rgba.size();at+=4){
+            hd_atlas.rgba[at]=24;hd_atlas.rgba[at+1]=24;hd_atlas.rgba[at+2]=28;
+            hd_atlas.rgba[at+3]=uint8_t(at/4^(at/4/hd_atlas.width));
+        }
+        images.emplace("hd_atlas",std::move(hd_atlas));
+        compare({"load 2 1 hd_atlas","load 3 1 hd_atlas","create 4 37 29 0","create 7 37 29 0",
+                 "fill 4 0 0 37 29 112233","glyph9 4 2 3 0 -3 2 16777215 255 2",
+                 "glyph9 4 2 3 1 13 9 16777215 255 2","copy 4 0 0 37 29 7 0 0",
+                 "release 2","release 3","present 7 screen"});
+        check(gpu_list.draws.size()==1&&gpu_list.draws.front().kind==Draw::glyph_batch&&
+              gpu_list.draws.front().glyphs->positions.size()==2,
+              "first scalar HD glyph starts a packed batch that survives a full copy");
+        images.erase("hd_atlas");
+        ++exact_frames;
+    }
+    for(bool glyph:{false,true}){
+        compare_frames([&]{
+            for(const auto& request:setup)command(request);
+            command("fill 1 0 0 37 29 137");
+            command("copy 3 0 0 19 17 1 3 4");
+            command("copy 3 0 0 18 18 2 3 4");
+            command("fill 4 0 0 37 29 129");
+            draw_raster(glyph);
+            command("present 1 screen");
+        },"raster preserves unrelated deferred copy",true);
+        check(gpu_list.clear==137,"raster materialized an unrelated page");
+        ++exact_frames;
+        compare_frames([&]{
+            for(const auto& request:setup)command(request);
+            command("copy 3 0 0 18 18 2 3 4");
+            command("fill 4 0 0 37 29 129");
+            draw_raster(glyph);
+            command("present 4 screen");
+        },"raster reads deferred destination and atlas",true);
+        ++exact_frames;
+        compare_frames([&]{
+            for(const auto& request:setup)command(request);
+            command("alpha 4 7 1");
+            command("antidata 2 7");
+            command("blitmod 1 2 1 2 32 24 4294967295");
+            draw_raster(glyph);
+            command("get 1 0 0");
+            command("present 1 screen");
+        },"deferred replay preserves a reader of the raster destination mask",true);
+        ++exact_frames;
+    }
+    const auto read_copied_page=[&](bool gpu){
+        majiro::pixels::display_lists(gpu);
+        command("reset");
+        for(const auto& request:setup)command(request);
+        command("fill 1 0 0 37 29 144855");
+        command("blitmod 1 4 2 4 28 20 2543548587");
+        command("copy 1 0 0 37 29 2 0 0");
+        command("create 10 37 29 0");
+        command("copy 2 0 0 37 29 10 0 0");
+        command("release 2");
+        command("release 4");
+        command("fill 1 0 0 37 29 0");
+        command("fill 10 0 0 1 1 18972");
+        command("extfill 10 -4 -3 25 22 4390258 113");
+        command("extfill 10 11 7 20 28 35190 254");
+        command("extfill 10 0 0 37 29 4294967295 255");
+        return majiro::pixels::rgba_texture(10,37,29);
+    };
+    const auto raw_copy=read_copied_page(false);
+    check(std::any_of(raw_copy.begin(),raw_copy.end(),[](uint32_t pixel){return pixel>>24!=255;}),
+          "raw copy test needs nonopaque alpha");
+    check(read_copied_page(true)==raw_copy,"raw copy after release and partial overwrite differs");
+    {
+        auto requests=setup;
+        requests.emplace_back("fill 1 0 0 37 29 144855");
+        requests.emplace_back("copy 1 0 0 37 29 2 0 0");
+        requests.emplace_back("extfill 2 -4 -3 25 22 4390258 113");
+        requests.emplace_back("extfill 2 11 7 20 28 35190 254");
+        requests.emplace_back("present 2 screen");
+        compare(requests);++exact_frames;
+        check(gpu_list.draws.size()==2,"translucent fills should stay in the GPU list");
+    }
     for(const auto* replacement:{"copy 10 1 1 37 29 11 -1 -1","extcopy 10 1 1 37 29 11 -1 -1 0"}){
         auto requests=setup;
         requests.emplace_back("load 10 0 1");

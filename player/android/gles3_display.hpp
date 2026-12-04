@@ -15,16 +15,28 @@ class Gles3Display {
     GLuint cpu_video_=0;
     int cpu_video_width_=0,cpu_video_height_=0;
     struct Previous {EGLDisplay display;EGLContext context;EGLSurface draw,read;bool changed=false;};
+    bool make_current(EGLDisplay display,EGLSurface draw,EGLSurface read,EGLContext context){
+        const auto started=SDL_GetTicksNS();
+        const bool ok=eglMakeCurrent(display,draw,read,context);
+        context_switch_ns+=SDL_GetTicksNS()-started;
+        ++context_switch_calls;
+        return ok;
+    }
     bool enter(Previous& previous,std::string& error){
         if(context_==EGL_NO_CONTEXT){error="GLES display not initialized";return false;}
         if(eglGetCurrentContext()==context_)return true;
-        if(renderer_&&!SDL_FlushRenderer(renderer_)){error=SDL_GetError();return false;}
+        if(renderer_){
+            const auto started=SDL_GetTicksNS();
+            const bool flushed=SDL_FlushRenderer(renderer_);
+            renderer_flush_ns+=SDL_GetTicksNS()-started;
+            if(!flushed){error=SDL_GetError();return false;}
+        }
         previous={eglGetCurrentDisplay(),eglGetCurrentContext(),eglGetCurrentSurface(EGL_DRAW),eglGetCurrentSurface(EGL_READ),true};
         if(previous.display!=display_||previous.draw==EGL_NO_SURFACE||previous.read==EGL_NO_SURFACE){error="SDL EGL surface unavailable";previous.changed=false;return false;}
-        if(!eglMakeCurrent(display_,previous.draw,previous.read,context_)){error="make integer EGL context current: "+std::to_string(eglGetError());previous.changed=false;return false;}
+        if(!make_current(display_,previous.draw,previous.read,context_)){error="make integer EGL context current: "+std::to_string(eglGetError());previous.changed=false;return false;}
         return true;
     }
-    static void leave(const Previous& previous){if(previous.changed)eglMakeCurrent(previous.display,previous.draw,previous.read,previous.context);}
+    void leave(const Previous& previous){if(previous.changed)make_current(previous.display,previous.draw,previous.read,previous.context);}
     bool surface_size(int& width,int& height,std::string& error){
         const auto surface=eglGetCurrentSurface(EGL_DRAW);EGLint w=0,h=0;
         if(surface==EGL_NO_SURFACE||!eglQuerySurface(display_,surface,EGL_WIDTH,&w)||!eglQuerySurface(display_,surface,EGL_HEIGHT,&h)){
@@ -32,7 +44,13 @@ class Gles3Display {
         width=w;height=h;return true;
     }
     bool swap(std::string& error){
-        if(eglSwapBuffers(display_,eglGetCurrentSurface(EGL_DRAW))){++swaps;return true;}
+        const auto surface=eglGetCurrentSurface(EGL_DRAW);
+        const auto started=SDL_GetTicksNS();
+        const bool ok=eglSwapBuffers(display_,surface);
+        const auto duration_ns=SDL_GetTicksNS()-started;
+        swap_ns+=duration_ns;
+        if(swap_timing)swap_timing(duration_ns/1000);
+        if(ok){++swaps;return true;}
         error="swap integer EGL surface: "+std::to_string(eglGetError());return false;
     }
     std::array<float,4> output_view(int width,int height){
@@ -41,9 +59,20 @@ class Gles3Display {
             return {view.x,float(height)-view.y-view.h,view.w,view.h};
         return {0,0,float(width),float(height)};
     }
+    bool logical_size(int output_width,int output_height,int& width,int& height,std::string& error){
+        SDL_RendererLogicalPresentation mode;
+        if(!SDL_GetRenderLogicalPresentation(renderer_,&width,&height,&mode)){
+            error=SDL_GetError();return false;
+        }
+        if(mode==SDL_LOGICAL_PRESENTATION_DISABLED){width=output_width;height=output_height;}
+        if(width<=0||height<=0){error="invalid logical presentation dimensions";return false;}
+        return true;
+    }
 public:
     majiro::render::IntegerDisplay pixels;
     uint64_t swaps=0;
+    uint64_t swap_ns=0,context_switch_calls=0,context_switch_ns=0,renderer_flush_ns=0;
+    void (*swap_timing)(uint64_t duration_us)=nullptr;
     bool initialize(SDL_Renderer* renderer,std::string& error){
         if(context_!=EGL_NO_CONTEXT)return certified_;
         renderer_=renderer;
@@ -61,6 +90,10 @@ public:
         if(ok){
             ok=pixels.initialize(error);
             if(ok){
+                auto stats=std::tie(pixels.uploads,pixels.uploaded_bytes,pixels.sample_uploaded_bytes,
+                    pixels.frames,pixels.draws,pixels.evictions,pixels.blits,pixels.uploads_by_origin,
+                    pixels.bytes_by_origin,pixels.upload_ns,pixels.offscreen_ns);
+                const auto saved=std::apply([](auto... values){return std::make_tuple(values...);},stats);
                 auto bytes=std::make_shared<std::vector<uint8_t>>(std::initializer_list<uint8_t>{10,20,30,128});
                 majiro::render::Draw draw;draw.texture={1,1,1,bytes};draw.source_alpha=true;
                 majiro::render::unit_rectangle(draw,1,1,0,0,1,1,0,0);
@@ -85,8 +118,7 @@ public:
                     for(size_t p=3;p<result.size();p+=4)result[p]=255;
                     if(result!=reference){error="GLES3 retained/resize/CPU fallback self-test failed";ok=false;}
                 }
-                pixels.invalidate();pixels.uploads=pixels.uploaded_bytes=pixels.sample_uploaded_bytes=pixels.frames=pixels.draws=pixels.evictions=0;
-                pixels.blits=0;
+                pixels.invalidate();stats=saved;
             }
             if(!ok)pixels.clear();leave(previous);
         }
@@ -139,13 +171,17 @@ public:
                 glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
                 glPixelStorei(GL_UNPACK_ALIGNMENT,1);glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
+                const auto upload_started=SDL_GetTicksNS();
                 if(cpu_video_width_!=video_width||cpu_video_height_!=video_height){
                     glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,video_width,video_height,0,GL_RGBA,GL_UNSIGNED_BYTE,video->data());
                     cpu_video_width_=video_width;cpu_video_height_=video_height;
                 }else glTexSubImage2D(GL_TEXTURE_2D,0,0,0,video_width,video_height,GL_RGBA,GL_UNSIGNED_BYTE,video->data());
-                ++pixels.uploads;pixels.uploaded_bytes+=video->size();
-                const int logical_w=width>0?width:std::max(1,int(rectangle.x+rectangle.w));
-                const int logical_h=height>0?height:std::max(1,int(rectangle.y+rectangle.h));
+                pixels.upload_ns+=SDL_GetTicksNS()-upload_started;
+                pixels.record_upload(video->size(),majiro::render::Texture::UploadOrigin::dynamic);
+                // Movie rectangles belong to the current SDL client, even
+                // when the retained CPU scene has a different resolution.
+                int logical_w=0,logical_h=0;
+                if(!logical_size(w,h,logical_w,logical_h,error))return false;
                 if(!pixels.overlay(cpu_video_,video_width,video_height,rectangle.x,rectangle.y,rectangle.w,rectangle.h,
                     w,h,logical_w,logical_h,error,&view,true))return false;
             }
@@ -157,8 +193,10 @@ public:
         return with_context([&]{int w,h;if(!surface_size(w,h,error))return false;const auto view=output_view(w,h);
             if(!pixels.present(w,h,show_scene,error,&view))return false;
             if(!texture)return swap(error);
-            int logical_width=pixels.width(),logical_height=pixels.height();
-            if(!logical_width||!logical_height){logical_width=std::max(1,int(rectangle.x+rectangle.w));logical_height=std::max(1,int(rectangle.y+rectangle.h));}
+            // A previous GPU list may still be 960x544 while the movie
+            // client is 480x272. Texture storage cannot define this scale.
+            int logical_width=0,logical_height=0;
+            if(!logical_size(w,h,logical_width,logical_height,error))return false;
             return pixels.overlay(texture,width,height,rectangle.x,rectangle.y,rectangle.w,rectangle.h,w,h,logical_width,logical_height,error,&view)&&swap(error);},error);
     }
     void invalidate(){
