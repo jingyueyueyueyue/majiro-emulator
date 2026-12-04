@@ -120,6 +120,7 @@ struct Source {
     bool image_only=false;
     std::string scope="original";
     std::map<std::string,std::string> packaged_text_digests;
+    uint64_t base_offset=0;
 };
 struct Entry { size_t archive; majiro::Member member; std::string name; };
 std::vector<Source> sources;
@@ -326,6 +327,8 @@ std::string key(std::string name) {
 }
 std::vector<uint8_t> read_at(int descriptor, uint64_t offset, size_t size) {
     need(size <= 64u * 1024 * 1024, "resource read memory limit");
+    const uint64_t limit=uint64_t(std::numeric_limits<off_t>::max());
+    need(offset<=limit && size<=limit-offset, "resource read offset overflow");
     std::vector<uint8_t> result(size);
     size_t done = 0;
     while (done < size) {
@@ -381,7 +384,7 @@ std::vector<uint8_t> read_member(const std::string& name,majiro::TextSource* pro
         source={owner.scope,owner.name+"/"+normalized};
         const auto digest=owner.packaged_text_digests.find(normalized);
         if(digest!=owner.packaged_text_digests.end())packaged_digest=&digest->second;
-        raw=read_at(owner.descriptor,entry.member.offset,entry.member.size);
+        raw=read_at(owner.descriptor,owner.base_offset+entry.member.offset,entry.member.size);
     }
     if(majiro::text_resource_member(normalized)){
         verify_text_resource(name,raw,source,packaged_digest);
@@ -428,7 +431,7 @@ bool image_transparency(const std::string& name) {
                 if(alpha!=archive->second.end())return alpha->second;
             }
         }
-        data=read_at(owner.descriptor,entry.member.offset,std::min<size_t>(entry.member.size,33));
+        data=read_at(owner.descriptor,owner.base_offset+entry.member.offset,std::min<size_t>(entry.member.size,33));
     }else data=read_member(name);
     if(data.size()>=29&&data[25]!=4&&data[25]!=6)data=read_member(name);
     const bool result=majiro::png_has_transparency(data);
@@ -946,7 +949,7 @@ void load_packaged_png_alpha(const Source& source){
     for(const auto& member:source.archive.members){
         if(member.raw_name!="psp_image_alpha.bin")continue;
         need(member.size<=512u*1024,"packaged PNG alpha index exceeds its size limit");
-        auto raw=read_at(source.descriptor,member.offset,member.size);
+        auto raw=read_at(source.descriptor,source.base_offset+member.offset,member.size);
         std::istringstream input(std::string(raw.begin(),raw.end()));
         std::string row;
         need(bool(std::getline(input,row))&&row=="PSP-IMAGE-ALPHA-1","invalid packaged PNG alpha header");
@@ -966,7 +969,7 @@ std::string load_packaged_text_digests(Source& source){
     for(const auto& member:source.archive.members){
         if(member.raw_name!="psp_script_identity.bin")continue;
         need(member.size<=65536,"packaged script identity exceeds its size limit");
-        auto raw=read_at(source.descriptor,member.offset,member.size);
+        auto raw=read_at(source.descriptor,source.base_offset+member.offset,member.size);
         std::istringstream input(std::string(raw.begin(),raw.end()));
         auto valid_digest=[](const std::string& value){
             return value.size()==64&&value.find_first_not_of("0123456789abcdef")==std::string::npos;
@@ -999,7 +1002,7 @@ void pin_archive_text(Source& owner){
         if(!majiro::text_resource_member(normalized))continue;
         std::string digest;
         if(packaged_identity.empty()){
-            digest=hash(read_at(owner.descriptor,member.offset,member.size));
+            digest=hash(read_at(owner.descriptor,owner.base_offset+member.offset,member.size));
             identity+=normalized+"\n"+digest+"\n";
         }else{
             auto packaged=owner.packaged_text_digests.find(normalized);
@@ -1041,12 +1044,16 @@ int archive_control(lua_State* state){
             if(row=="ABSENT"){lua_pushinteger(state,0);return 1;}
             auto tab=row.find('\t');need(tab!=std::string::npos,"invalid dynamic archive descriptor");
             int fd=std::stoi(row.substr(0,tab));uint64_t bytes=std::stoull(row.substr(tab+1));
+            const auto offset_tab=row.find('\t',tab+1);
+            const uint64_t base_offset=offset_tab==std::string::npos?0:std::stoull(row.substr(offset_tab+1));
             try{
-                majiro::ReadAt read=[fd](uint64_t at,uint8_t* out,size_t count){
-                    auto data=read_at(fd,at,count);std::copy(data.begin(),data.end(),out);
+                need(bytes<=uint64_t(std::numeric_limits<off_t>::max()) &&
+                    base_offset<=uint64_t(std::numeric_limits<off_t>::max())-bytes, "archive offset overflow");
+                majiro::ReadAt read=[fd,base_offset](uint64_t at,uint8_t* out,size_t count){
+                    auto data=read_at(fd,base_offset+at,count);std::copy(data.begin(),data.end(),out);
                 };
                 auto archive=majiro::read_archive(read,bytes);
-                Source source{fd,bytes,std::move(archive),name,true,scope=="images",scope,{}};
+                Source source{fd,bytes,std::move(archive),name,true,scope=="images",scope,{},base_offset};
                 pin_archive_text(source);
                 sources.push_back(std::move(source));
             }catch(...){close(fd);throw;}
@@ -1157,7 +1164,7 @@ int image_metadata(lua_State* state) {
         bytes=java_read(name);if(bytes.size()>32)bytes.resize(32);
     }else{
         const auto& entry=members.at(key(name));
-        bytes=read_at(sources[entry.archive].descriptor,entry.member.offset,std::min<size_t>(entry.member.size,32));
+        bytes=read_at(sources[entry.archive].descriptor,sources[entry.archive].base_offset+entry.member.offset,std::min<size_t>(entry.member.size,32));
     }
     uint32_t w = resource.missing_page?1:0, h = resource.missing_page?1:0;
     auto little = [&](size_t i) { return uint32_t(bytes[i]) | uint32_t(bytes[i + 1]) << 8
@@ -1467,7 +1474,7 @@ int media_asset(lua_State* state) {
             const auto& source = sources[entry.archive];
             path = static_cast<jstring>(env->CallStaticObjectMethod(bridge,
                 method("cacheMediaRegion", "(Ljava/lang/String;IJJ)Ljava/lang/String;"),
-                filename, jint(source.descriptor), jlong(entry.member.offset), jlong(entry.member.size)));
+                filename, jint(source.descriptor), jlong(source.base_offset+entry.member.offset), jlong(entry.member.size)));
             checked_java();
         }
         env->DeleteLocalRef(filename);
@@ -1770,12 +1777,16 @@ void initialize_sources() {
         int fd = std::stoi(row.substr(first + 1, second - first - 1));
         const auto third=row.find('\t',second+1);
         uint64_t size = std::stoull(row.substr(second+1,third==std::string::npos?third:third-second-1));
-        const auto scope=third==std::string::npos?std::string("original"):row.substr(third+1);
+        const auto fourth=third==std::string::npos?std::string::npos:row.find('\t',third+1);
+        const auto scope=third==std::string::npos?std::string("original"):row.substr(third+1,fourth==std::string::npos?fourth:fourth-third-1);
+        const uint64_t base_offset=fourth==std::string::npos?0:std::stoull(row.substr(fourth+1));
         const bool image_only=scope=="images";
         need(scope=="original"||image_only||scope=="cp932"||scope=="cp936"||scope=="utf-8"||
             scope=="untyped_local","unknown archive resource scope");
-        majiro::ReadAt read = [fd](uint64_t at, uint8_t* out, size_t count) {
-            auto bytes = read_at(fd, at, count); std::copy(bytes.begin(), bytes.end(), out);
+        need(size<=uint64_t(std::numeric_limits<off_t>::max()) &&
+            base_offset<=uint64_t(std::numeric_limits<off_t>::max())-size, "archive offset overflow");
+        majiro::ReadAt read = [fd,base_offset](uint64_t at, uint8_t* out, size_t count) {
+            auto bytes = read_at(fd, base_offset+at, count); std::copy(bytes.begin(), bytes.end(), out);
         };
         auto archive = majiro::read_archive(read, size);
         size_t index = sources.size();
@@ -1785,7 +1796,7 @@ void initialize_sources() {
             members.emplace(key(name), Entry{index, member, name});
         }
         source_order.push_back(index);
-        sources.push_back(Source{fd, size, std::move(archive),row.substr(0,first),true,image_only,scope,{}});
+        sources.push_back(Source{fd, size, std::move(archive),row.substr(0,first),true,image_only,scope,{},base_offset});
         pin_archive_text(sources.back());
         load_packaged_png_alpha(sources.back());
     }
