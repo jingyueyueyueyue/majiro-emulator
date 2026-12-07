@@ -471,7 +471,11 @@ function M.install(define,state,options,graphics,providers,dispose_page)
   define('$sprite_priority_low_single',function(vm,args)return priority(vm,args,false,true)end)
   define('$sprite_paste',function(vm,args)
     assert(#args==2 or #args==4,'sprite_paste signature')
-    local s=sprite(vm,args[1]);update(s)
+    local s=sprite(vm,args[1])
+    -- Original 0x472640 checks the live page list before drawing. Chapter
+    -- teardown can still invoke its last hover callback after disposal.
+    if not state.pages[args[2]]then return 0 end
+    update(s)
     if (s.hidden or 0)~=0 or s.anti>=255 then return 0 end
     if s.extended then
       -- Like the original 0x4726F0/0x47271C, transformed sprites are

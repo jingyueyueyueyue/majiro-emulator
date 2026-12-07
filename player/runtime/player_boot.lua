@@ -224,10 +224,7 @@ local function profile_instruction(owner,kind,row)
   local offset=frame.entry_offset
   if offset==nil then
     -- Older VM checkpoints do not store the function's entry offset.
-    offset=0
-    for _,fn in ipairs(script.functions)do
-      if fn[2]<=row[1] and fn[2]>offset then offset=fn[2] end
-    end
+    offset=owner:function_entry(script,row[1])or 0
     frame.entry_offset=offset
   end
   local counts=mjo_profile.functions[script.name]

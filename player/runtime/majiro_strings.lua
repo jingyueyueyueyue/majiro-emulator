@@ -4,6 +4,8 @@ local function cstring(text)return text:match('^[^%z]*')end
 -- Native strings are byte strings, including old system paths containing
 -- malformed CP932 and duplicate CP932 mappings. Reserve plane-15 private-use
 -- characters for units which cannot make an exact decode/encode roundtrip.
+-- Raw translation patches also allocate aliases here. Their declared byte
+-- mapping takes priority; only otherwise unencodable units are native escapes.
 -- The representation survives the ordinary portable save codec and slicing.
 local native_unit='\243[\176-\191][\128-\191][\128-\191]'
 local function native_escape(code)
@@ -16,8 +18,13 @@ function M.native_encoder(encode)
     local out,position={},1
     for first,unit,last in text:gmatch('()('..native_unit..')()')do
       if first>position then out[#out+1]=encode(text:sub(position,first-1))end
-      local code=(unit:byte(2)-176)*4096+(unit:byte(3)-128)*64+unit:byte(4)-128
-      out[#out+1]=code<256 and string.char(code)or string.char(math.floor(code/256),code%256)
+      local ok,encoded=pcall(encode,unit)
+      if ok and type(encoded)=='string'and encoded~='?'then
+        out[#out+1]=encoded
+      else
+        local code=(unit:byte(2)-176)*4096+(unit:byte(3)-128)*64+unit:byte(4)-128
+        out[#out+1]=code<256 and string.char(code)or string.char(math.floor(code/256),code%256)
+      end
       position=last
     end
     if position<=#text then out[#out+1]=encode(text:sub(position))end

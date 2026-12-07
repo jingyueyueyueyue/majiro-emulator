@@ -554,6 +554,15 @@ function VM:load(name)
   if self.script_loaded then self.script_loaded(script.name)end
   return script
 end
+function VM:function_entry(script,pc)
+  local entry=script.main<=pc and script.main or nil
+  local directory=function_directory(script)
+  for at=5,#directory,8 do
+    local offset=read_u32(directory,at)
+    if offset<=pc and (entry==nil or offset>entry)then entry=offset end
+  end
+  return entry
+end
 function VM:enter(script,offset,args,wants_result,on_return)
   self.call_count=self.call_count+1;self.script_clock=self.script_clock+1
   self.script_uses[script.name]=self.script_clock

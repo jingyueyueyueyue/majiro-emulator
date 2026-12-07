@@ -1,5 +1,9 @@
 # Majiro 模拟器
 
+2026-12-05：历史重绘按原脚本的逐行 `CONSOLE_WROTE` 回调提交可见文字，修复《琉璃交错》从日志返回正文消失。`scripts/analysis/test_ruri_history_return.py` 已纳入统一验收，使用真实原生像素对比并覆盖日志入口、快捷键、连续进出和继续翻页；测试在电脑后台执行。
+
+2026-12-05：汉化补丁声明的私用区字节映射优先于原生字符串兼容转义，修复新增汉字被绘制为半宽的问题。`scripts/analysis/test_translation_alias_bytes.py` 对正式琉璃补丁执行 Lua 5.1／LuaJIT 全量替换、正文、回看和可移植保存检查，已纳入统一验收。
+
 2026-12-04：优化画面提交、字形绘制和剧本执行，减少重复渲染与数据复制，加快输入响应、存读档和历史记录处理。
 
 一款专为 **Android 手机和平板**打造的 Majiro 引擎视觉小说模拟器，让你在移动设备上也能舒适游玩经典的电脑端视觉小说。
@@ -28,6 +32,15 @@
   - 支持作为 **TyranorNext** 的第三方运行时模块被直接调用启动（包名 `com.tyranor.runtime.majiro`）。
 
 ## 项目目录
+
+- 2026-12-07 存档／性能审查：`player/core/page_checkpoint.hpp` 和 `majiro_save.lua` 使用按画页／像素位置推进的有界导出，正常多画页存档不再受单次导出 16 MiB 上限阻塞；每条数据命令继续保留原有限制，旧存档的 L／R／B 编码保持可读。`scripts/analysis/test_pixel_checkpoint_stream.py` 对 19.7 MB 场景执行桌面／Android 共用实现对拍，并在 Lua 5.1／LuaJIT 中冷启动读档后继续执行，已纳入集中验收和 Shiori 正式构建。
+- `VM:function_entry` 统一兼容紧凑函数目录及旧函数行表，供原版存档帧导入和旧帧性能诊断使用；`test_native_frame_resume.py` 覆盖两种 Lua、三种原版存档格式、提交失败回滚及紧凑目录。`test_player_pixel_transactions.py` 补充共享透明蒙版先分配、延迟释放和最后引用回收检查。审查报告位于工作区根 `reports/majiro_performance_review_20261207.md`，调试输出按日期存放于 `archive/`。
+- 章节菜单最后一次悬停回调可能在目标画页释放后执行；`$sprite_paste` 按原 EXE 的 live page list 检查拒绝无效目标。`test_player_page_lifetimes.py` 执行原版拒绝路径并与正式 provider 对照，`test_chapter_menu_dispatch.py` 改用真实像素会话验证章节导航。
+- 2026-12-07 最终完整离线验收：`run_emulator_audit.py --jobs 6` 的 204/204 套均通过，生产源码与测试在验证期间均未变化；证据归入 `archive/2026-12/20261207_105432_843224_emulator_audit/`。此次未执行真机游戏验证。
+
+- 2026-12-06 回调修复：`player/runtime/majiro_input.lua`、`majiro_syscalls.lua` 使用 VM 的 `function_map` 查询菜单及跨脚本函数，兼容不提供 `functions` 行表的紧凑原生加载器。`scripts/analysis/test_compact_area_callbacks.py` 以实际 VM 索引执行两种 Lua 运行时的 106 项回归，覆盖传统菜单、紧凑目录、同名函数首项、零偏移、缺失回调及跨脚本调用，已加入集中验收与 Shiori 构建检查。
+
+- 2026-12-05 后台恢复修复：`player/android/src/org/majiro/player/GameActivity.java`、`GameBridge.java` 通过内部请求唤起重绘，`game_host.cpp` 将该请求与游戏输入隔离。`player/android/gles3_display.hpp` 从 SDL 窗口读取当前 EGLSurface，并在共享上下文退出时同样恢复到新表面，避免最近任务切回后的旧表面引用。配套真机检查已同步至 Shiori 的 `scripts/analysis/verify_android_resume.py`；完整原生构建继续使用 `scripts/build/build_android_game.py`。
 
 - `scripts/analysis/test_ruri_scene_publication.py`：从合法 start 和公共点击驱动真实剧情 30 次翻页、读档界面，检查 `pic.mjo` 的五次源线程 yield 准备阶段不提前呈现；已纳入集中验收。VM 在同一宿主 slice 内继续有限的不同 yield 位置，重复轮询位置仍等待下一个 tick，多线程轮转和宿主预算继续生效。
 - `scripts/analysis/test_ruri_transaction_replay.py`、`test_ruri_pipeline_trace.py` 与 `ruri_source_session.py`：从《琉璃交错》原始 start 和公共输入驱动标题/按钮/正文，复现按钮高亮在设置透明度前被宿主预算截断并错误呈现的问题；分别记录真实脚本/图元边界与实际像素轨迹，保护用户游戏和存档。已接入集中验收。

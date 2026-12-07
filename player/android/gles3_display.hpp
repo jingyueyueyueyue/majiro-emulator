@@ -24,7 +24,22 @@ class Gles3Display {
     }
     bool enter(Previous& previous,std::string& error){
         if(context_==EGL_NO_CONTEXT){error="GLES display not initialized";return false;}
-        if(eglGetCurrentContext()==context_)return true;
+        // Android replaces the EGLSurface when returning from Recents. EGL's
+        // current-surface TLS may still name the destroyed surface even after
+        // an empty SDL flush. Query the window-owned surface for every entry.
+#if defined(__ANDROID__)
+        const auto window=renderer_?SDL_GetRenderWindow(renderer_):nullptr;
+        const auto surface=window?static_cast<EGLSurface>(SDL_GetPointerProperty(
+            SDL_GetWindowProperties(window),SDL_PROP_WINDOW_ANDROID_SURFACE_POINTER,nullptr)):EGL_NO_SURFACE;
+#else
+        const auto surface=eglGetCurrentSurface(EGL_DRAW);
+#endif
+        if(surface==EGL_NO_SURFACE){error="SDL Android EGL surface unavailable";return false;}
+        if(eglGetCurrentContext()==context_){
+            if(eglGetCurrentSurface(EGL_DRAW)==surface&&eglGetCurrentSurface(EGL_READ)==surface)return true;
+            if(make_current(display_,surface,surface,context_))return true;
+            error="rebind integer EGL surface: "+std::to_string(eglGetError());return false;
+        }
         if(renderer_){
             const auto started=SDL_GetTicksNS();
             const bool flushed=SDL_FlushRenderer(renderer_);
@@ -32,8 +47,11 @@ class Gles3Display {
             if(!flushed){error=SDL_GetError();return false;}
         }
         previous={eglGetCurrentDisplay(),eglGetCurrentContext(),eglGetCurrentSurface(EGL_DRAW),eglGetCurrentSurface(EGL_READ),true};
-        if(previous.display!=display_||previous.draw==EGL_NO_SURFACE||previous.read==EGL_NO_SURFACE){error="SDL EGL surface unavailable";previous.changed=false;return false;}
-        if(!make_current(display_,previous.draw,previous.read,context_)){error="make integer EGL context current: "+std::to_string(eglGetError());previous.changed=false;return false;}
+        if(previous.display!=display_||previous.context==EGL_NO_CONTEXT){error="SDL EGL context unavailable";previous.changed=false;return false;}
+        // Restore SDL to the replacement surface too; never bind the retired
+        // draw/read surface when leaving the shared presentation context.
+        previous.draw=surface;previous.read=surface;
+        if(!make_current(display_,surface,surface,context_)){error="make integer EGL context current: "+std::to_string(eglGetError());previous.changed=false;return false;}
         return true;
     }
     void leave(const Previous& previous){if(previous.changed)make_current(previous.display,previous.draw,previous.read,previous.context);}

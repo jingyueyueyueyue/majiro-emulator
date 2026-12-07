@@ -130,15 +130,22 @@ function M.install(define,state,options,providers,graphics)
   -- graphics journal. Transactions and host/platform operations are not data.
   local function snapshot(vm,compacted)
     if state.pixel_checkpoint then
-      local data=assert(options.graphics('checkpoint_export'),'pixel checkpoint provider missing')
-      assert(data:sub(1,3)=='OK\n','pixel checkpoint export failed: '..data)
-      local commands,offset={},4
-      while offset<=#data do
-        local ending=assert(data:find('\n',offset,true),'pixel checkpoint length missing')
-        local length=assert(tonumber(data:sub(offset,ending-1)),'pixel checkpoint length invalid')
-        assert(length>0 and length<55000 and ending+length<=#data,'pixel checkpoint truncated')
-        commands[#commands+1]=data:sub(ending+1,ending+length);offset=ending+length+1
-      end
+      local commands,page,pixel={},0,0
+      repeat
+        local data=assert(options.graphics('checkpoint_export '..page..' '..pixel),'pixel checkpoint provider missing')
+        local next_page,next_pixel,offset=data:match('^OK (%d+) (%d+)\n()')
+        assert(next_page and #data<55032,'pixel checkpoint export failed: '..data:sub(1,256))
+        next_page,next_pixel=tonumber(next_page),tonumber(next_pixel)
+        assert(next_page==0 and next_pixel==0 or next_page>page or
+          next_page==page and next_pixel>pixel,'pixel checkpoint cursor did not advance')
+        while offset<=#data do
+          local ending=assert(data:find('\n',offset,true),'pixel checkpoint length missing')
+          local length=assert(tonumber(data:sub(offset,ending-1)),'pixel checkpoint length invalid')
+          assert(length>0 and length%1==0 and length<55000 and ending+length<=#data,'pixel checkpoint truncated')
+          commands[#commands+1]=data:sub(ending+1,ending+length);offset=ending+length+1
+        end
+        page,pixel=next_page,next_pixel
+      until page==0
       state.graphics_journal=commands
     elseif not compacted then
       state.graphics_journal=graphics_checkpoint.compact(state.graphics_journal,state.pages)

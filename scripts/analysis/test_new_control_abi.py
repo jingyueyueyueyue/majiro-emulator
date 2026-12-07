@@ -142,15 +142,17 @@ def main():
     assert seen == [("count", 2), ("load", b"fixture.mjo"), ("resolve", hash_)]
     assert f.read(frame) == 0x10080032 and f.read(frame + 8) == 2
     vm = lua.eval("""function(hash)
-      local script={name='fixture.mjo',functions={{hash,50}}}
-      return {functions={},load=function(self,name)assert(name=='fixture.mjo')return script end,
-        argument_slice=function(self,args,first)local out={}
-          for i=first,#args do out[#out+1]=args[i]end return out end,
-        enter=function(self,s,offset,args,wants)self.observed={s.name,offset,args,wants}end}
+      local script={name='fixture.mjo',main=0,code={},functions={{hash,50}}}
+      local VM=assert(loadfile('player/runtime/majiro_vm.lua'))()
+      local vm=VM.new{opcodes={},syscall=function()error('unexpected syscall')end,
+        loader=function(name)assert(name=='fixture.mjo')return script end}
+      vm.enter=function(self,s,offset,args,wants)self.observed={s.name,offset,args,wants}end
+      return vm
     end""")(hash_)
     assert system["providers"]["$call_sub_str"](vm, lua.table_from(["fixture.mjo", "TARGET", 17, 23]), False) == (None, True)
     assert vm["observed"][1] == "fixture.mjo" and vm["observed"][2] == 50
-    assert list(vm["observed"][3].values()) == [17, 23] and vm["observed"][4] is False
+    assert [vm["observed"][3][i] for i in (1, 2)] == [17, 23] and vm["observed"][4] is False
+    assert [vm["observed"][3]["_types"][i] for i in (1, 2)] == [0, 0]
     rows.append({"sample": "kizoku", "hash": "edefb0b0", "argc": 4, "opcode": "syscallp",
                  "status": "passed", "cases": 1,
                  "scope": "real name hash, target filename, argc-2 payload and discard continuation",

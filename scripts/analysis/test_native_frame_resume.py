@@ -1,5 +1,6 @@
 """V1.103/V1.105 original writers -> native frame projection -> typed continuation."""
 from pathlib import Path
+from importlib import import_module
 import hashlib
 import json
 import struct
@@ -73,7 +74,7 @@ def original(sample, legacy, folder):
     return parsed, scripts
 
 
-def run_case(sample, legacy, folder, fault):
+def run_case(sample, legacy, folder, fault, compact=False):
     native, scripts = original(sample, legacy, folder)
     lua, module, system, vm, store, transport, original_script = base.fixture()
     codec = module("runtime/majiro_codec.lua")
@@ -90,6 +91,13 @@ def run_case(sample, legacy, folder, fault):
     system["state"]["events"]["HOT_RESET"] = lua.table_from([{
         "script": original_script["name"], "offset": 100, "hash": 101, "owner": 1}], recursive=True)
     tables = {s.name.lower(): lua.table_from(s.runtime_data(), recursive=True) for s in scripts}
+    if compact:
+        for script in tables.values():
+            rows=sorted(script['functions'].values(),key=lambda row:row[1])
+            # Lupa strings cross Python as UTF-8; build arbitrary directory
+            # bytes inside Lua instead of passing binary through text codecs.
+            script['function_directory']=lua.eval("function(rows)local out={}for _,r in ipairs(rows)do for _,n in ipairs(r)do out[#out+1]=string.char(n%256,math.floor(n/256)%256,math.floor(n/65536)%256,math.floor(n/16777216)%256)end end return table.concat(out)end")(lua.table_from([[row[1],row[2]]for row in rows],recursive=True))
+            script['functions']=None
     vm["loader"] = lambda name: codec["clone"](tables.get(name.lower(), original_script))
     manifest_scripts = {s.name.lower(): {"sha256": s.sha256, "version_identity": "a" * 64} for s in scripts}
     manifest_scripts[original_script["name"].lower()] = {"sha256": original_script["source_sha256"],
@@ -123,20 +131,57 @@ def run_case(sample, legacy, folder, fault):
         vm["step"](vm)
     assert vm["status"] == "finished" and vm["globals"][1][123] == 46
     return {"format": native["format"], "original_exe_sha256": sample["exe_sha256"],
-            "frames": 2, "stack_values": 5, "result": 46, "rollback_retry": fault, "status": "passed"}
+            "frames": 2, "stack_values": 5, "result": 46, "compact_functions":compact,
+            "rollback_retry": fault, "status": "passed"}
+
+
+def profile_compact(kind):
+    lua,_,_,vm,_,_,script=base.fixture()
+    boot=(ROOT/'player/runtime/player_boot.lua').read_text('utf8')
+    profile=boot[boot.index('local function profile_instruction'):boot.index('local function update_instruction_hook')]
+    lua.globals()['VM']=vm
+    result=lua.execute("""
+      local vm=VM
+      local frame=vm:frame();local script=frame.script
+      local function u32(n)return string.char(n%256,math.floor(n/256)%256,
+        math.floor(n/65536)%256,math.floor(n/16777216)%256)end
+      script.function_directory=u32(100)..u32(12)..u32(200)..u32(0)..u32(300)..u32(8)
+      script.functions=nil
+      assert(vm:function_entry(script,0)==0 and vm:function_entry(script,11)==8
+        and vm:function_entry(script,12)==12)
+      frame.entry_offset=nil
+      local online=nil
+      local mjo_profile={functions={},entries=0,overflow=0}
+    """+profile+"""
+      assert(profile_instruction(vm,'ldc.i',{11})==false)
+      assert(frame.entry_offset==8 and mjo_profile.functions[script.name]['8']==1)
+      assert(script.functions==nil)
+      return true
+    """)
+    assert result
+    return {'runtime':kind,'compact_old_frame_profiling':'passed'}
 
 
 def main():
     folder = archive_dir("native_frame_resume")
     samples = read_json(ROOT / "reports/opcode_dispatch.json")["samples"]
     rows = []
-    for name, legacy in (("kizoku",True),("narci_himeko", True), ("narci_onetwo", False)):
-        sample = next(s for s in samples if s["sample"] == name)
-        for fault in (False, True):
-            rows.append(run_case(sample, legacy, folder, fault))
+    profiles=[]
+    original_lua=base.create_lua
+    try:
+        for kind in ('lua51','luajit21'):
+            base.create_lua=lambda:import_module('lupa.'+kind).LuaRuntime(unpack_returned_tuples=True)
+            profiles.append(profile_compact(kind))
+            for name, legacy in (("kizoku",True),("narci_himeko", True), ("narci_onetwo", False)):
+                sample = next(s for s in samples if s["sample"] == name)
+                for fault in (False, True):
+                    for compact in (False,True):
+                        row=run_case(sample, legacy, folder, fault,compact)
+                        row['runtime']=kind;rows.append(row)
+    finally:base.create_lua=original_lua
     report = {"status": "passed", "timestamp": timestamp(), "cases": rows, "device_accessed": False,
               "original_writers_executed": True, "v105_original_reader_executed": True,
-              "evidence": str(folder.relative_to(ROOT))}
+              "compact_old_frame_profiling":profiles,"evidence": str(folder.relative_to(ROOT))}
     write_json(folder / "report.json", report)
     write_json(ROOT / "reports/native_frame_resume_tests.json", report)
     print("Native frames: 6 V1.102/V1.103/V1.105 writer/restore/continue/rollback cases passed")

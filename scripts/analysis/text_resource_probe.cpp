@@ -29,7 +29,7 @@ fs::path root,project;
 std::string translation_mode;
 struct PatchLayer{std::string directory,kind,encoding;};
 std::vector<PatchLayer> patch_layers;
-struct Source{int descriptor;std::string name,scope;std::map<std::string,std::string> packaged_text_digests;};
+struct Source{int descriptor;std::string name,scope;std::map<std::string,std::string> packaged_text_digests;uint64_t base_offset=0;};
 struct Entry{size_t archive;majiro::Member member;std::string name;};
 std::vector<Source> sources;
 std::vector<fs::path> descriptors;

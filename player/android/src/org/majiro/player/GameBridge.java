@@ -241,6 +241,8 @@ public final class GameBridge {
     }
     public static String translationMode(){return launchTextMode!=null?launchTextMode:TranslationSettings.load(context).mode;}
     public static void requestOriginalMenu(){gameButtons.getAndUpdate(value->value|2);}
+    // Internal host request; native removes this bit before game input.
+    public static void requestPresentationRedraw(){gameButtons.getAndUpdate(value->value|(1<<10));}
     public static int consumeGameButtons(){return gameButtons.getAndSet(0);}
     public static void requestGameKey(int key){GameTouchKeys.request(key);}
     public static int consumeGameKeys(){return GameTouchKeys.consume();}

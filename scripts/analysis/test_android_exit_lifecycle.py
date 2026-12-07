@@ -123,13 +123,14 @@ public class Activity{
 }""",
 "org/majiro/player/GameBridge.java": """package org.majiro.player;
 public class GameBridge{
- public static int opens,pauses,resumes,closes,cancelledMedia,menus,keys,commands,lastKey,lastCommand;
+ public static int opens,pauses,resumes,closes,cancelledMedia,menus,keys,commands,lastKey,lastCommand,redraws;
  public static RuntimeException openFailure;public static Exception launchError;
  public static void open(android.app.Activity a,String u,String r){opens++;if(openFailure!=null)throw openFailure;}
  public static void launchFailed(Exception error){launchError=error;}
  public static void pause(){pauses++;}public static void resume(){resumes++;}
  public static void close(){closes++;}public static void cancelPendingMedia(){cancelledMedia++;}
  public static void requestOriginalMenu(){menus++;}
+ public static void requestPresentationRedraw(){redraws++;}
  public static void requestGameKey(int key){keys++;lastKey=key;}
  public static void requestWindowMenu(int command){commands++;lastCommand=command;}
 }""",
@@ -186,6 +187,9 @@ public class ExitLifecycleTest{
   check(GameBridge.keys==1&&GameBridge.lastKey==33,"history key routed");
   check(GameBridge.commands==1&&GameBridge.lastCommand==3,"save event routed");
   first.onPause();first.onResume();
+  check(GameBridge.redraws==1,"resume requests retained scene redraw");
+  first.onWindowFocusChanged(false);first.onWindowFocusChanged(true);
+  check(GameBridge.redraws==2,"focus restoration requests redraw without game input");
   check(GameBridge.pauses==1&&GameBridge.resumes==1&&first.pauses==1&&first.resumes==1,
         "pause/resume reaches both bridge and SDL");
   Looper.ui=false;first.requestExit();

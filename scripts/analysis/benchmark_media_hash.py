@@ -17,11 +17,13 @@ def main():
     relative = "player/android/src/org/majiro/player/MediaCache.java"
     source = ROOT / relative
     harness = ROOT / "scripts/analysis/MediaHashChecks.java"
-    baseline = subprocess.run(["git", "show", "HEAD:" + relative], cwd=ROOT,
+    baseline_revision = subprocess.run(["git", "rev-parse", "709330c^"], cwd=ROOT,
+                                       check=True, capture_output=True, text=True).stdout.strip()
+    baseline = subprocess.run(["git", "show", baseline_revision + ":" + relative], cwd=ROOT,
                               check=True, capture_output=True).stdout
     current = source.read_bytes()
     report = {"status": "running", "timestamp": timestamp(), "device_accessed": False,
-              "baseline": "git HEAD " + relative, "current": relative,
+              "baseline": "git " + baseline_revision + " " + relative, "current": relative,
               "source_sha256": {"before": hashlib.sha256(baseline).hexdigest(),
                                 "after": hashlib.sha256(current).hexdigest(),
                                 "harness": sha256(harness)},

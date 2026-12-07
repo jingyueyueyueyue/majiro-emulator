@@ -25,7 +25,8 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"build"))
 from deploy_player_android import payload
 from majiro_arc import Archive
 from majiro_mjo import Script
-from majiro_patch import Patch
+from majiro_patch import Patch,tunnel_table
+from types import SimpleNamespace
 from majiro_image import Decoder,image_key
 from port_common import ROOT,archive_dir,read_json,sha256,timestamp,write_json
 from lua_bridge import create_lua,table_value
@@ -67,6 +68,17 @@ class Resource:
         with self.path.open("rb")as stream:return stream.read(count)
 
 
+class DeployedPatch(Patch):
+    """Use the exact deployed translation lock, without an old source ZIP path."""
+    def __init__(self,files):
+        self.lock=read_json(files['patches/patch.lock.json'])
+        self.members=[SimpleNamespace(name=row['name'],sha256=row['sha256'])
+                      for row in self.lock['overrides']]
+        self.tunnel=tunnel_table(self.lock['tunnel_characters'])
+        self.relocations=read_json(files['patches/relocations.json'])
+        self.stack_repairs=read_json(files['patches/stack_repairs.json'])
+
+
 class Startup:
     def __init__(self,game,files,mode,maximum=1500000,seconds=25):
         self.game,self.files,self.requested_mode=game,files,mode
@@ -86,7 +98,7 @@ class Startup:
         self.archive_scopes={key(row["path"]):row["scope"]for row in selected["archives"]}
         self.duplicate_archives=set(map(key,policy["duplicates"]))
         self.image_only_archives={name for name,scope in self.archive_scopes.items()if scope=="images"}
-        self.patch=Patch()if self.manifest.get("raw_metadata")else None
+        self.patch=(DeployedPatch(files)if 'patches/patch.lock.json'in files else Patch())if self.manifest.get("raw_metadata")else None
         self.counts=Counter();self.resource_reads=[];self.host_events=[];self.derived=set();self.writes={}
         self.audio_cache={};self.image_cache={};self.durations={};self.dialogs=[]
         self.active_archives=[];self.profile_hashes=[]

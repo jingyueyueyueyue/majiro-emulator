@@ -172,10 +172,14 @@ static void collect_released() {
         if(it==pages.end()||mask_refs[id])continue;
         const Page page=std::move(it->second);
         if(page.antidata&&mask_refs[page.antidata])--mask_refs[page.antidata];
-        if(page.owns_alpha&&page.antidata){
+        if(page.antidata){
             auto alpha=pages.find(page.antidata);
-            if(alpha!=pages.end()&&!alpha->second.release_requested){
-                alpha->second.release_requested=true;
+            if(alpha!=pages.end()){
+                if(page.owns_alpha)alpha->second.release_requested=true;
+                // A released mask may have been visited before its final
+                // owner. Revisit when that reference disappears, regardless
+                // of handle order or whether the owner allocated the mask.
+                if(alpha->second.release_requested&&!mask_refs[page.antidata])
                 pending.push_back(page.antidata);
             }
         }
@@ -883,7 +887,14 @@ static std::string run(const std::string& request) {
     if(op=="create"){int id,w,h,a;require(bool(in>>id>>w>>h>>a),"create arguments");
         int depth=32;in>>depth;require(depth==8||depth==32,"invalid pixel depth");
         auto p=allocate(w,h,a!=0);p.depth=depth;put(id,std::move(p));return "OK";}
-    if(op=="checkpoint_export")return majiro::checkpoint::export_pages(pages);
+    if(op=="checkpoint_export"){
+        in>>std::ws;
+        if(in.eof())return majiro::checkpoint::export_pages(pages);
+        int id;size_t offset;
+        require(bool(in>>id>>offset),"checkpoint cursor arguments");
+        in>>std::ws;require(in.eof(),"checkpoint cursor trailing arguments");
+        return majiro::checkpoint::export_chunk(pages,id,offset);
+    }
     if(op=="page_state"){
         int id,w,h,depth,mode,mask,owned,released,alpha;std::string palette;
         require(bool(in>>id>>w>>h>>depth>>mode>>mask>>owned>>released>>alpha>>palette),

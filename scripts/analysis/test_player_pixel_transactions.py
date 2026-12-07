@@ -55,6 +55,22 @@ def run():
         command("checkpoint_begin")
         command("antidata 1 0")
         command("pixel 3 0 0","ERR")
+        # A mask allocated before its owners sorts before them in the map.
+        # Releasing its last owner must revisit that already-pending mask.
+        for owned in (False,True):
+            command("reset")
+            command("create 10 2 1 0")
+            if owned:command("alpha 10 3 0")
+            else:
+                command("create 3 2 1 0 8")
+                command("antidata 10 3")
+            command("create 11 2 1 0")
+            command("antidata 11 3")
+            command("release 3")
+            command("release 10")
+            command("pixel 3 0 0")
+            command("release 11")
+            command("pixel 3 0 0","ERR")
         command("checkpoint_rollback")
         assert command("pixel 1 0 0")=="OK 1 2 3 192"
         assert command("pixel 3 0 0")=="OK 63 63 63 255"

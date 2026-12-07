@@ -116,9 +116,9 @@ public:
                 // Large untouched gaps between UI panels are one bulk compare.
                 // Sparse one-row effects retain the cheaper row scan instead
                 // of repeatedly reading half a band to locate one pixel.
-                const auto offset = size_t(band) * pitch;
-                if (prior_changed_rows >= 8 && std::memcmp(previous.data() + offset,
-                    next.data() + offset, size_t(band_end - band) * pitch) == 0) continue;
+                const auto band_offset = size_t(band) * pitch;
+                if (prior_changed_rows >= 8 && std::memcmp(previous.data() + band_offset,
+                    next.data() + band_offset, size_t(band_end - band) * pitch) == 0) continue;
                 int left = width, right = 0, first = bottom, last = top;
                 int changed_rows = 0;
                 for (int y = band; y < band_end; ++y) {
@@ -218,6 +218,8 @@ public:
 #if defined(__ANDROID__) || defined(MAJIRO_GLES3_TEST)
         if(reuse&&!native_failed_&&has_frame_&&list_on_screen_&&list_&&
            majiro::render::same_display_inputs(*list_,list))return true;
+#else
+        (void)reuse;
 #endif
         // Retain CPU-owned sources before touching EGL. Recovery can rebuild
         // the exact scene even if the context has already been lost.

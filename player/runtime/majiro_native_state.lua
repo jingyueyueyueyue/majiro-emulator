@@ -94,9 +94,8 @@ function M.plan(native,manifest,baseline,live_vm,options,decode,value,reset_obje
   local frames,stack,stack_types={},{},{}
   assert(#native.frames==native.frame_depth+1 and #native.frames<=1001,'native frame count differs')
   local function layout(script,pc)
-    local entry=script.main<=pc and script.main or -1
-    for _,fn in ipairs(script.functions)do if fn[2]<=pc and fn[2]>entry then entry=fn[2]end end
-    assert(entry>=0 and script.positions[entry],'native frame has no function boundary')
+    local entry=live_vm:function_entry(script,pc)
+    assert(entry and script.positions[entry],'native frame has no function boundary')
     local allocated,declared={},{}
     for i=script.positions[entry],#script.code do
       local row=script.code[i]

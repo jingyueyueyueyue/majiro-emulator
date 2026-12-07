@@ -2531,6 +2531,8 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
                 const auto packed=uint64_t(env->CallStaticLongMethod(bridge,method("pollHost","()J")));
                 checked_java();
                 const int requested=int(packed&0xffffu);
+                constexpr int redraw_request=1<<10;
+                if(requested&redraw_request){presentation.redraw();++shared_scene_epoch;}
                 constexpr int psp_skip_request=1<<8;
                 constexpr int psp_backlog_request=1<<9;
                 if(requested&psp_skip_request)psp_shortcut_buttons|=0x0008;
@@ -2538,11 +2540,11 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
                 const int keys=int((packed>>16)&0xffffu);
                 window_command=int((packed>>32)&0xffffu);
                 const uint16_t error_sequence=uint16_t((packed>>48)&0xffffu);
-                buttons|=requested&~(psp_skip_request|psp_backlog_request);
+                buttons|=requested&~(psp_skip_request|psp_backlog_request|redraw_request);
                 const int virtual_keys[]={13,27,37,38,39,40,33,34};
                 for(int index=0;index<8;++index)
                     if(keys&(1<<index))pressed.push_back(virtual_keys[index]);
-                if(requested||keys||window_command)++input_activity;
+                if((requested&~redraw_request)||keys||window_command)++input_activity;
                 if(error_sequence!=last_media_error_sequence){
                     last_media_error_sequence=error_sequence;
                     auto media_error=static_cast<jstring>(env->CallStaticObjectMethod(

@@ -9,6 +9,7 @@ import time
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / directory)
                 for directory in ("analysis", "build", "convert")]
 from audit_startup_resources import Startup
+from desktop_pixel_session import PixelSession
 from deploy_player_android import games, payload
 from port_common import ROOT, archive_dir, sha256, timestamp, write_json
 
@@ -55,8 +56,8 @@ def click_id(session, identifier):
     return drive(session, dict(pointer, buttons=1))
 
 
-def run_case(game, files, mode, chapter, input_source=None):
-    session = Startup(game, files, mode, 2000000, 40)
+def run_case(game, files, mode, chapter, folder, input_source=None):
+    session = PixelSession(game, files, mode, folder, 2000000, 60)
     if input_source is not None:
         original_module = session.module
         session.module = lambda name: (input_source if name == "runtime/majiro_input.lua"
@@ -100,7 +101,7 @@ def main():
         "timestamp": timestamp(), "status": "running", "cases": [],
         "runtime_sha256": before, "device_accessed": False, "player_saves_used": False,
         "translation_content_modified": False, "full_routes_verified": False,
-        "scope": "production player_boot/VM/input with actual chapter/menu scripts and decoded resources; graphics metadata host",
+        "scope": "production player_boot/VM/input with actual chapter/menu scripts, decoded resources and native pixel checkpoints",
         "evidence": str(folder.relative_to(ROOT)),
     }
     input_source = args.input_runtime.read_text(encoding="utf8") if args.input_runtime else None
@@ -114,7 +115,7 @@ def main():
                 row = {"game": title, "mode": mode, "chapter": chapter}
                 try:
                     row.update(status="passed", navigation=run_case(
-                        samples[title], source, mode, chapter, input_source))
+                        samples[title], source, mode, chapter, folder/title/mode/chapter, input_source))
                 except Exception as error:
                     row.update(status="failed", error=str(error))
                 report["cases"].append(row)

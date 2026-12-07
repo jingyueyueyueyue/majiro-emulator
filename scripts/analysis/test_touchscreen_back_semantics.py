@@ -125,6 +125,7 @@ def run(root: Path, evidence: Path) -> dict:
  public static void pause(){pauses++;}public static void resume(){resumes++;}public static void close(){closes++;}
  public static void cancelPendingMedia(){cancelledMedia++;}
  public static void requestOriginalMenu(){backs++;}
+ public static void requestPresentationRedraw(){}
  public static void requestGameKey(int key){GameTouchKeys.request(key);}
  public static void requestWindowMenu(int command){GameWindowCommands.request(command);}
 }"""
@@ -179,7 +180,7 @@ public class GameSettingsOverlay{
     assert injection.index("if(!paused)") < injection.index('method("pollHost","()J")')
     assert "const int requested=int(packed&0xffffu);" in injection
     assert "const int keys=int((packed>>16)&0xffffu);" in injection
-    assert 'if(requested||keys||window_command)++input_activity;' in injection
+    assert 'if((requested&~redraw_request)||keys||window_command)++input_activity;' in injection
     assert "window_command=int((packed>>32)&0xffffu);" in injection
     production = {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
                   for path in files[-3:]}

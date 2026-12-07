@@ -54,6 +54,29 @@ def oracle_sprite_release(automatic,owned):
 
 def run():
     rows=[]
+    oracle=Original();diagnostics=[]
+    page,_,_=original_page(oracle,2,1,bytes((30,20,10,255))*2)
+    sprite=oracle.memory(bytes(0x630));oracle.machine.mem_write(sprite,struct.pack('<I',page))
+    oracle.machine.mem_write(0x5bab28,struct.pack('<I',sprite))
+    def diagnostic(uc,address,size,unused):
+        sp=uc.reg_read(oracle.reg.UC_X86_REG_ESP)
+        diagnostics.append(address)
+        uc.reg_write(oracle.reg.UC_X86_REG_EIP,int.from_bytes(oracle.read(sp,4),'little'))
+        uc.reg_write(oracle.reg.UC_X86_REG_ESP,sp+4)
+    oracle.machine.hook_add(unicorn.UC_HOOK_CODE,diagnostic,begin=0x441150,end=0x441150)
+    oracle.syscall(0x472640,[sprite,0xdead],invalid_pages=True)
+    assert diagnostics==[0x441150]
+    native=Pixels()
+    lua,_,_,system=registered_providers(overrides={'graphics':native})
+    vm=lua.table();vm['frame']=lambda self:None
+    call=lambda name,*args:system['providers'][name](vm,lua.table_from(args))
+    source=call('$page_create',2,1);target=call('$page_create',2,1)
+    ident=call('$sprite_create',source)
+    call('$page_release',target)
+    assert call('$sprite_paste',ident,target)==0
+    assert native(f'pixel {source} 0 0').startswith('OK')
+    rows.append({'sprite_paste_released_destination':True,'original_rejects_before_draw':True,
+                 'native_source_retained':True})
     for attached in(False,True):
         for masked in(False,True):
             expected=oracle_release(attached,masked);commands=[]

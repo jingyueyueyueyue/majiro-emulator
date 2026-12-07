@@ -54,6 +54,66 @@ inline unsigned unbase64(char value) {
 }
 // Data commands are bounded independently of the number/size of live pages.
 // Literal blocks preserve arbitrary pixels; runs keep cleared pages small.
+template<class Entry, class Append> size_t export_block(const Entry& entry, size_t at, Append append) {
+    const auto& page = entry.second;
+    const size_t count = page.rgba.size() / 4;
+    require(at <= count && at % 4096 == 0, "invalid checkpoint pixel cursor");
+    if (at == 0) {
+        std::string palette;
+        for (auto color : page.palette) hex(palette, color);
+        append("page_state " + std::to_string(entry.first) + " " + std::to_string(page.w) +
+            " " + std::to_string(page.h) + " " + std::to_string(page.depth) + " " +
+            std::to_string(page.drawmode) + " " + std::to_string(page.antidata) + " " +
+            std::to_string(page.owns_alpha) + " " + std::to_string(page.release_requested) +
+            " " + std::to_string(page.alpha) + " " + palette);
+    }
+    if (at == count) return at;
+    const size_t begin = at, end = std::min(count, at + 4096);
+    std::string data;
+    while (at < end) {
+        const auto value = pixel(page, at);
+        size_t run = 1;
+        while (at + run < end && pixel(page, at + run) == value) ++run;
+        if (run >= 3) {
+            data += "R" + std::to_string(run) + ":";
+            hex(data, value); at += run;
+        } else {
+            const size_t first = at;
+            at += run;
+            while (at < end) {
+                if (at + 2 < end && pixel(page, at) == pixel(page, at + 1) &&
+                    pixel(page, at) == pixel(page, at + 2)) break;
+                ++at;
+            }
+            if (at - first < 2) {
+                data += "L" + std::to_string(at - first) + ":";
+                for (size_t i = first; i < at; ++i) hex(data, pixel(page, i));
+            } else literal(data, page, first, at);
+        }
+    }
+    append("page_pixels " + std::to_string(entry.first) + " " +
+           std::to_string(begin) + " " + data);
+    return at;
+}
+// The legacy one-shot API remains bounded. Production saves consume one block
+// at a time: graphics objects are already stored as independent bounded batches,
+// so the total resident scene must not be restricted to one transport buffer.
+template<class Map> std::string export_chunk(const Map& pages, int id, size_t offset) {
+    auto entry = id == 0 ? pages.begin() : pages.find(id);
+    require(id >= 0 && (id != 0 || offset == 0), "invalid checkpoint page cursor");
+    require(entry != pages.end() || (id == 0 && pages.empty()), "unknown checkpoint page cursor");
+    std::string body;
+    if (entry != pages.end()) {
+        offset = export_block(*entry, offset, [&](const std::string& command) {
+            require(command.size() < 55000, "checkpoint pixel command too large");
+            body += std::to_string(command.size()) + "\n" + command;
+        });
+        if (offset == entry->second.rgba.size() / 4) { ++entry; offset = 0; }
+    }
+    require(body.size() < 55000, "checkpoint pixel chunk too large");
+    return "OK " + std::to_string(entry == pages.end() ? 0 : entry->first) + " " +
+        std::to_string(offset) + "\n" + body;
+}
 template<class Map> std::string export_pages(const Map& pages) {
     std::string result = "OK\n";
     auto append = [&](const std::string& command) {
@@ -63,45 +123,9 @@ template<class Map> std::string export_pages(const Map& pages) {
         result += std::to_string(command.size()) + "\n" + command;
     };
     for (const auto& entry : pages) {
-        const auto& page = entry.second;
-        std::string palette;
-        for (auto color : page.palette) hex(palette, color);
-        append("page_state " + std::to_string(entry.first) + " " + std::to_string(page.w) +
-            " " + std::to_string(page.h) + " " + std::to_string(page.depth) + " " +
-            std::to_string(page.drawmode) + " " + std::to_string(page.antidata) + " " +
-            std::to_string(page.owns_alpha) + " " + std::to_string(page.release_requested) +
-            " " + std::to_string(page.alpha) + " " + palette);
-        const size_t count = page.rgba.size() / 4;
+        const size_t count = entry.second.rgba.size() / 4;
         size_t at = 0;
-        while (at < count) {
-            const size_t begin = at, end = std::min(count, at + 4096);
-            std::string data;
-            while (at < end) {
-                const auto value = pixel(page, at);
-                size_t run = 1;
-                while (at + run < end && pixel(page, at + run) == value) ++run;
-                if (run >= 3) {
-                    data += "R" + std::to_string(run) + ":";
-                    hex(data, value); at += run;
-                } else {
-                    const size_t first = at;
-                    at += run;
-                    while (at < end) {
-                        if (at + 2 < end && pixel(page, at) == pixel(page, at + 1) &&
-                            pixel(page, at) == pixel(page, at + 2)) break;
-                        ++at;
-                    }
-                    // A tiny hex literal is cheaper than a padded base64
-                    // group. Preserve run encoding and the old L decoder.
-                    if (at - first < 2) {
-                        data += "L" + std::to_string(at - first) + ":";
-                        for (size_t i = first; i < at; ++i) hex(data, pixel(page, i));
-                    } else literal(data, page, first, at);
-                }
-            }
-            append("page_pixels " + std::to_string(entry.first) + " " +
-                   std::to_string(begin) + " " + data);
-        }
+        do { at = export_block(entry, at, append); } while (at < count);
     }
     return result;
 }

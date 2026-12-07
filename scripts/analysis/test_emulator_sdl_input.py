@@ -43,14 +43,19 @@ def original_wheel():
     return {"exe_sha256":sample["exe_sha256"],"cases":rows}
 
 
+def virtual_key_block(text):
+    start = text.index("const int virtual_keys[]=")
+    end = "pressed.push_back(virtual_keys[index]);"
+    return text[start:text.index(end, start) + len(end)]
+
+
 def run(host_only=False):
     source = ROOT/"player/android/game_host.cpp"
     source_hash = sha256(source)
     text = source.read_text("utf8")
     start = text.index("            while (SDL_PollEvent(&event))")
     block = text[start:text.index("            if(quit)break;", start)]
-    virtual_start = text.index("                const int virtual_keys[]=")
-    virtual_block = text[virtual_start:text.index("                if(requested||keys||window_command)", virtual_start)]
+    virtual_block = virtual_key_block(text)
     constants = sorted(set(re.findall(r"\bSDL(?:K)?_[A-Z_0-9]+\b", block)))
     stub = r"""
 #include <cassert>

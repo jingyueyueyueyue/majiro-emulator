@@ -9,6 +9,7 @@ import sys
 sys.path[:0]=[str(Path(__file__).resolve().parents[1]/name) for name in ("build","convert")]
 from build_player_core import msvc_environment
 from port_common import ROOT, timestamp, write_json
+from test_emulator_sdl_input import virtual_key_block
 
 MAIN=r'''
 int main(){
@@ -55,8 +56,7 @@ def main():
             result[side]={"available":False,"reason":"Historical baseline is optional for a fresh checkout"};continue
         host=path.read_text("utf8");start=host.index("            while (SDL_PollEvent(&event))")
         loop=host[start:host.index("            if(quit)break;",start)]
-        start=host.index("                const int virtual_keys[]=")
-        virtual=host[start:host.index("                if(requested||keys||window_command)",start)]
+        virtual=virtual_key_block(host)
         constants=sorted(set(re.findall(r"\bSDL(?:K)?_[A-Z_0-9]+\b",loop+stub)))
         definitions="\n".join(f"constexpr int {name}={1000+i};" for i,name in enumerate(constants))
         source=target_dir/(side+".cpp");binary=target_dir/(side+".exe")

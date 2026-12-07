@@ -126,6 +126,15 @@ function M.install(define,state,options,emit)
   end)
   define('$console_num_hist_wipe',function(vm,args)assert(#args==0);return #c.history end)
   local function redraw(vm,action)
+    if action.regions then
+      local region=action.regions[action.index]
+      local done=action.done;action.done=nil
+      if action.regions[action.index+1]then
+        done={kind='host',name='console_redraw',regions=action.regions,index=action.index+1,done=done}
+      end
+      emit(vm,'CONSOLE_WROTE',region,done)
+      return
+    end
     local entry=action.entry
     local font=c.font_spec or entry.font_spec
     local area=c.configuration or entry.configuration
@@ -133,7 +142,7 @@ function M.install(define,state,options,emit)
     -- NAME_DISP owns the name line and advances the history cursor before
     -- the body. Use its resulting font, colors and position.
     local voice_top=c.y
-    local part,steps='',{};local x,y=c.x,c.y
+    local part,steps='',{};local x,y=c.x,c.y;local regions={}
     local function segment()
       if part==''then return end
       c.page[#c.page+1]={text=part,x=x,y=y}
@@ -143,6 +152,7 @@ function M.install(define,state,options,emit)
         table.concat(steps,' '),text)
       local reply=options.graphics(request)
       assert(reply:sub(1,2)=='OK','history glyph rendering failed')
+      regions[#regions+1]={area[1],x,y,c.x-x,font[2],1}
       part='';steps={}
     end
     for char in entry.text:gmatch('[%z\1-\127\194-\244][\128-\191]*')do
@@ -164,6 +174,14 @@ function M.install(define,state,options,emit)
         name=entry.voice,alt_name=entry.voice_alt or''}
     end
     c.visible=true;c.raster_only=true;state.dirty=true;notify(vm,'redraw')
+    -- Source hooks publish the working page into the visible message sprite.
+    -- Publish the same line rectangles as proc, with the original redraw
+    -- zero-time flag. Transfer the serializable result continuation so it
+    -- resumes only after every source callback has returned.
+    if #regions>0 then
+      local done=action.done;action.done=nil
+      redraw(vm,{regions=regions,index=1,done=done})
+    end
   end
   define('$console_redraw',function(vm,args,wants)
     assert(#args==1)

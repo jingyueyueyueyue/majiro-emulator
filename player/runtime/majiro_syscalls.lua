@@ -926,8 +926,8 @@ function M.new(options)
     -- Original 0x4387A0 hashes the function string as CP932, loads the
     -- named file, then resolves that function in the target file first.
     assert(#args>=2 and type(args[1])=='string'and type(args[2])=='string')
-    local script=vm:load(args[1]);local hash=strings.hash(args[2]);local offset
-    for _,fn in ipairs(script.functions)do if fn[1]==hash then offset=fn[2];break end end
+    local script=vm:load(args[1]);local hash=strings.hash(args[2])
+    local fn=script.function_map[hash];local offset=fn and fn.offset
     if not offset then
       local fn=vm.functions[hash]
       if fn then script,offset=fn.script,fn.offset end
@@ -941,8 +941,8 @@ function M.new(options)
   define('$call_sub',function(vm,args,wants)
     assert(#args>=2 and type(args[1])=='string'and type(args[2])=='number'
       and args[2]%1==0,'call_sub signature')
-    local script=vm:load(args[1]);local hash=args[2]%4294967296;local offset
-    for _,fn in ipairs(script.functions)do if fn[1]==hash then offset=fn[2];break end end
+    local script=vm:load(args[1]);local hash=args[2]%4294967296
+    local fn=script.function_map[hash];local offset=fn and fn.offset
     if not offset then
       local fn=vm.functions[hash]
       if fn then script,offset=fn.script,fn.offset end

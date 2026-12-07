@@ -76,6 +76,17 @@ function M.install(define,state,options,screen)
     t.areas=t.areas or {}
     return t
   end
+  local function callback_offset(script,hash)
+    -- VM:load indexes both compact native directories and legacy row tables.
+    -- Compact hosts need not expose the optional, materialized functions list.
+    if script.function_map then
+      local fn=script.function_map[hash]
+      return fn and fn.offset or nil
+    end
+    for _,fn in ipairs(script.functions)do
+      if fn[1]==hash then return fn[2]end
+    end
+  end
   define('$areaevent_reset',function(vm,args)
     assert(#args==0)
     local t=areas(vm);t.areas={};t.area_defaults={};t.area_focus=nil;return 0
@@ -189,11 +200,8 @@ function M.install(define,state,options,screen)
         if not script and options.resource_names and options.resource_names['pausemenu.mjo']then
           script=vm:load('pausemenu.mjo')
         end
-        for _,fn in ipairs(script and script.functions or{})do
-          if fn[1]==3638675204 then
-            chapter_menu={script=script,offset=fn[2]};break
-          end
-        end
+        local offset=script and callback_offset(script,3638675204)
+        if offset then chapter_menu={script=script,offset=offset}end
         if chapter_menu then
           hash=nil
           input.buttons=0;input.pressed[13],input.pressed[32]=nil,nil
@@ -214,8 +222,8 @@ function M.install(define,state,options,screen)
     state.active_ui_script=vm:frame().script.name
     local calls={}
     for _,callback in ipairs(callbacks)do
-      local script=assert(vm.scripts[callback.script]);local offset
-      for _,fn in ipairs(script.functions)do if fn[1]==callback.hash then offset=fn[2];break end end
+      local script=assert(vm.scripts[callback.script])
+      local offset=callback_offset(script,callback.hash)
       if not offset then vm:fail('area callback not present')end
       calls[#calls+1]={script=script.name,offset=offset,args=callback.args}
     end
