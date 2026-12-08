@@ -33,6 +33,7 @@
 
 ## 项目目录
 
+- `resources/font/`：原生像素与存档回归使用的 `SourceHanSansSC-Regular.otf` 及许可证。2026-12-08 从工作区 `port-restoration/project/resources/font/` 恢复缺失依赖并核对字节；来源与摘要见工作区 `archive/2026-12/20261208_cs2_transition_repair/20261208_font_dependency_restore.json`。
 - 2026-12-07 存档／性能审查：`player/core/page_checkpoint.hpp` 和 `majiro_save.lua` 使用按画页／像素位置推进的有界导出，正常多画页存档不再受单次导出 16 MiB 上限阻塞；每条数据命令继续保留原有限制，旧存档的 L／R／B 编码保持可读。`scripts/analysis/test_pixel_checkpoint_stream.py` 对 19.7 MB 场景执行桌面／Android 共用实现对拍，并在 Lua 5.1／LuaJIT 中冷启动读档后继续执行，已纳入集中验收和 Shiori 正式构建。
 - `VM:function_entry` 统一兼容紧凑函数目录及旧函数行表，供原版存档帧导入和旧帧性能诊断使用；`test_native_frame_resume.py` 覆盖两种 Lua、三种原版存档格式、提交失败回滚及紧凑目录。`test_player_pixel_transactions.py` 补充共享透明蒙版先分配、延迟释放和最后引用回收检查。审查报告位于工作区根 `reports/majiro_performance_review_20261207.md`，调试输出按日期存放于 `archive/`。
 - 章节菜单最后一次悬停回调可能在目标画页释放后执行；`$sprite_paste` 按原 EXE 的 live page list 检查拒绝无效目标。`test_player_page_lifetimes.py` 执行原版拒绝路径并与正式 provider 对照，`test_chapter_menu_dispatch.py` 改用真实像素会话验证章节导航。

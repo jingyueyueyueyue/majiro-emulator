@@ -1,6 +1,15 @@
 -- Majiro execution core, Lua 5.1. Unsupported semantics stop at their source.
 -- No coroutine stack is saved; all execution frames are explicit.
 local M = {}
+local SET_SYSON_SELECT,SELECT_MODE_SET=0xf084921e,0x50e31171
+-- Portable selection policy, not a reconstruction of the missing function.
+-- Prefer any original definition and require the game's real mode setter.
+M.script_function_fallbacks={
+  [SET_SYSON_SELECT]={name='$set_syson_select@MENU',argc=0,
+    target_hash=SELECT_MODE_SET,target_name='$select_mode_set@MENU',target_args={0},
+    scope='ordinary_call_only',policy='selection right-click: default system menu',
+    original_equivalence_proven=false},
+}
 local VM = {}; VM.__index = VM
 local U32 = 4294967296
 local COMPARISONS = {cle=true,clt=true,cge=true,cgt=true,ceq=true,cne=true}
@@ -696,6 +705,19 @@ end
 function VM:call(hash,args,wants_result,on_return)
   hash=unsigned(hash)
   local fn=self:resolve(hash)
+  if not fn and hash==SET_SYSON_SELECT then
+    local setter=self:resolve(SELECT_MODE_SET)
+    if setter then
+      local kind,count=type(args),nil
+      if args==nil then count=0
+      elseif kind=='number'then count=args
+      elseif kind=='table'then count=#args end
+      if count~=0 then self:fail('$set_syson_select@MENU compatibility requires 0 arguments')end
+      -- Enter the real source frame directly, preserving return continuations
+      -- and checkpoint identity without inventing a missing-script frame.
+      fn,args=setter,{0,_types={0}}
+    end
+  end
   if not fn then self:fail(string.format('unresolved function %08x',hash)) end
   self:enter(fn.script,fn.offset,args,wants_result,on_return)
 end
