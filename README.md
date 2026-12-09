@@ -1,5 +1,7 @@
 # Majiro 模拟器
 
+2026-12-09：恢复 `$movie_wait` 的鼠标跳过参数（缺省 1，0 禁止，非零允许）和正式模式 Escape＋Backspace 组合键。等待优先处理影片输入，结束时清除点击，保留原脚本对首次播放和 PSP 控制器的管理。`scripts/analysis/test_movie_wait_skip.py` 已纳入统一验收及 Shiori 打包检查，对照原版 x86 的 192 组实际执行结果。
+
 2026-12-05：历史重绘按原脚本的逐行 `CONSOLE_WROTE` 回调提交可见文字，修复《琉璃交错》从日志返回正文消失。`scripts/analysis/test_ruri_history_return.py` 已纳入统一验收，使用真实原生像素对比并覆盖日志入口、快捷键、连续进出和继续翻页；测试在电脑后台执行。
 
 2026-12-05：汉化补丁声明的私用区字节映射优先于原生字符串兼容转义，修复新增汉字被绘制为半宽的问题。`scripts/analysis/test_translation_alias_bytes.py` 对正式琉璃补丁执行 Lua 5.1／LuaJIT 全量替换、正文、回看和可移植保存检查，已纳入统一验收。

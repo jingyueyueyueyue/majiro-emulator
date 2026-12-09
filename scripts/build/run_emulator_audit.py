@@ -27,6 +27,8 @@ EXTRA_SUITES = (
     "test_player_tile_code_integrity", "test_sprite_argument_forms", "test_tile_actions",
     "test_chapter_menu_dispatch",
     "test_text_codec",
+    "test_pc_font_patch",
+    "test_movie_wait_skip",
     "test_translation_alias_bytes",
     "test_ruri_history_return",
     "test_android_external_launch",

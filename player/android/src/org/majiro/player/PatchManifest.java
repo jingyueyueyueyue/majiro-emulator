@@ -21,6 +21,12 @@ final class PatchManifest {
     String rawMetadata="",textPath="",textKind="",imageDirectory="",fontDirectory="patches/fonts",vmEncoding="cp932";
     boolean legacy,explicit;
     int schema=1;
+    private String pcFontConfiguration="";
+    static PatchManifest pcFont(String configuration){
+        PatchManifest result=new PatchManifest();
+        result.explicit=true;result.pcFontConfiguration=configuration;
+        return result;
+    }
     final java.util.TreeMap<String,String> archiveEncodings=new java.util.TreeMap<String,String>();
     final java.util.TreeMap<String,String> resourceHashes=new java.util.TreeMap<String,String>();
     final java.util.TreeMap<String,String> metadataHashes=new java.util.TreeMap<String,String>();
@@ -183,7 +189,7 @@ final class PatchManifest {
         }
     }
     boolean hasText(){
-        return !rawMetadata.isEmpty()||!textPath.isEmpty()||!layers.isEmpty()||!archiveEncodings.isEmpty();
+        return !pcFontConfiguration.isEmpty()||!rawMetadata.isEmpty()||!textPath.isEmpty()||!layers.isEmpty()||!archiveEncodings.isEmpty();
     }
     void validateIsolation(TextMode.Resources resources)throws Exception{
         java.util.HashSet<String> declared=new java.util.HashSet<String>(localArchives);
@@ -205,11 +211,13 @@ final class PatchManifest {
         JSONArray declarations=new JSONArray();
         for(Layer layer:layers)declarations.put(new JSONObject().put("directory",layer.directory)
             .put("kind",layer.kind).put("encoding",layer.encoding));
-        return new JSONObject().put("schema",schema).put("legacy",legacy).put("raw_metadata",rawMetadata)
+        JSONObject result=new JSONObject().put("schema",schema).put("legacy",legacy).put("raw_metadata",rawMetadata)
             .put("text_adapter",new JSONObject().put("kind",textKind).put("path",textPath))
             .put("script_layers",declarations).put("resource_hashes",new JSONObject(resourceHashes))
             .put("metadata_hashes",new JSONObject(metadataHashes))
             .put("vm_encoding",vmEncoding)
-            .put("image_directory",imageDirectory).put("font_directory",fontDirectory).toString();
+            .put("image_directory",imageDirectory).put("font_directory",fontDirectory);
+        if(!pcFontConfiguration.isEmpty())result.put("pc_font_patch",new JSONObject(pcFontConfiguration));
+        return result.toString();
     }
 }

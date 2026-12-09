@@ -627,13 +627,39 @@ function M.install(define,state,options)
     end
     return 0
   end)
+  media.poll_movie_wait=function(vm)
+    local wait=vm.waiting
+    if not wait or wait.kind~='movie'or state.psp_display_owner then return false end
+    local spec=media.movie
+    local input=state.input
+    -- Original 0x44AFB0: the optional argument (default 1) gates mouse
+    -- cancellation. Production mode's Escape+Backspace chord is separate.
+    -- The source owns movie_stop;
+    -- completing this wait must not stop or replace the decoder itself.
+    local finished=not spec or(wait.generation and spec.generation~=wait.generation)
+      or options.movie('status',spec)==0
+    local cancel=input and((wait.mouse_skip~=false and input.buttons~=0)
+      or((input.pressed[27]or input.down[27])and(input.pressed[8]or input.down[8])))
+    if finished or cancel then
+      vm.waiting=nil
+      if input then
+        input.buttons=0
+        input.pressed[27],input.pressed[8],input.pressed[33],input.pressed[34]=nil,nil,nil,nil
+      end
+    end
+    -- Movie input precedes stale text-selection callbacks, including when
+    -- the source deliberately forbids a mouse skip on its first playback.
+    return true
+  end
   define('$movie_wait',function(vm,args)
     assert(#args<=1)
     if media.movie then
       if not options.movie then vm:fail('movie provider missing')end
-      if options.movie('status',media.movie)~=0 then
+      if options.movie('status',media.movie)~=0 or not state.psp_display_owner then
         vm.waiting={kind='movie',generation=media.movie.generation,
+          mouse_skip=args[1]==nil or args[1]~=0,
           until_ms=media.movie.started+media.movie.duration_ms}
+        media.poll_movie_wait(vm)
       end
     end
     return 0

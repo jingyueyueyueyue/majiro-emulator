@@ -14,6 +14,8 @@
 
 资源从用户选择的游戏目录按需读取；游戏 ARC、EXE 和汉化资料可作为共同只读研究输入。实际存档、缓存和程序状态按模拟器自己的游戏身份隔离。APK 内部使用 `runtime/` 逻辑路径，但打包来源必须是本目录的 `runtime/`。
 
+原 PC FONTCHANGER 替字汉化可直接采用根目录的 ARC、hook.ini 和配套 TTF，在自动／本地汉化模式读取；不需要重新生成中文 MJO 或运行 Windows DLL。首个支持的配置为 `LOADDLL=FONTCHANGER.dll`、`CHARSET=128`、`A/IA/W=1`、`IW=0`、宽高比例 100，字重从 WEIGHT 读取。已有 patches/manifest.json 优先，其他字符集／模式不自动猜测。原字节身份在 VM 和保存时保留，绘制前才恢复字体码位；字体与配置摘要绑定文本身份。`scripts/analysis/test_pc_font_patch.py` 使用 SUMIRE／煌乙女转换前输入，纳入集中验收及 Shiori 正式构建门禁。2026-12-09 仅交付源码与离线验证，未构建安装包。
+
 加载 ARC 时，自动将游戏根目录与声明的本地补丁目录作文件大小及逐字节比较，重复的本地补丁不再作为原版资源加载。日语、在线与本地汉化模式共享此分层规则；不同内容的更新包正常保留。不使用游戏指纹、游戏白名单或认证，也不改写用户资源。回归入口为 `scripts/analysis/test_archive_layers.py`，已纳入主测试流程。
 
 统一构建与回归入口为 `python -B -X utf8 scripts/build/run_emulator_audit.py --build --package`。它先构建同源核心与像素提供器，运行原 EXE 差分、正式 Java/Lua 配置、存档故障注入和宿主契约检查，通过后打包。`--suite` 可只复查指定测试；按上次耗时优先调度长测试，报告同时绑定生产源码与测试源码。

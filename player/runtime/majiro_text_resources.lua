@@ -134,6 +134,16 @@ function M.new(mode,config,host,modules)
   end
   if mode=='local'then
     assert(not config.legacy,'local text requires an explicit manifest')
+    local pc=config.pc_font_patch
+    if pc then
+      assert(pc.kind=='fontchanger_cp932_v1'and digest(pc.hook_sha256)and digest(pc.font_sha256),
+        'invalid PC font patch descriptor')
+      assert((not config.raw_metadata or config.raw_metadata=='')and
+        (not config.text_adapter or not config.text_adapter.path or config.text_adapter.path=='')and
+        not next(config.script_layers or{})and not next(config.resource_hashes or{}),
+        'PC font patch conflicts with a simulator text layer')
+      api.metadata_digest='\npc-font-cp932-v1\n'..pc.hook_sha256..'\n'..pc.font_sha256
+    end
     if config.raw_metadata and config.raw_metadata~=''then
       api.raw_data=load(config.raw_metadata)
       api.raw=modules('runtime/majiro_patch.lua').new(api.raw_data,host.decode_bytes)
@@ -156,7 +166,7 @@ function M.new(mode,config,host,modules)
       assert(not api.required[name]and digest(sha),'conflicting text resource hashes')
       api.required[name]={hash=sha,kind='encoded_text'}
     end
-    assert(next(api.required),'local text layer has no verified resource inventory')
+    assert(next(api.required)or pc,'local text layer has no verified resource inventory')
     local present={}
     for _,row in ipairs(host.patch_resource_names())do
       local directory,name=row:match('^([^\t]+)\t([^\t]+)$')

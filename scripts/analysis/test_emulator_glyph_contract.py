@@ -20,6 +20,8 @@ public class GameBridge{
  static int fontQualityMode=0;static Typeface customTypeface;static boolean patchTypefaceChecked;
  static int fileReads;static boolean fontPresent=true;
  static String mode="local";static String translationMode(){return mode;}
+ static String displayPcFontText(String text){return text;}
+ static Typeface resolvePcFontFace(Typeface face){return face;}
  static HashMap<String,Typeface> privateTypefaces=new HashMap<>();
  static GlyphCache glyphCache=new GlyphCache(32,8L*1024*1024);
  static class Context{File getCacheDir(){return new File(".");}}

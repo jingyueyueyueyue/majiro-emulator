@@ -1272,6 +1272,7 @@ function M.new(options)
     if state.media.update_pending then state.media.update_pending(vm)end
     sprites.update()
     vm:each_thread(function()
+      if state.media.poll_movie_wait and state.media.poll_movie_wait(vm)then return end
       -- A host instruction-budget slice can end inside a source function.
       -- Keep a click pending until that thread yields to its source scheduler;
       -- otherwise unwinding an ancestor hook can skip half of a picture
