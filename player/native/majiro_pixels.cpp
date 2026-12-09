@@ -895,7 +895,7 @@ static std::string run(const std::string& request) {
         in>>std::ws;require(in.eof(),"checkpoint cursor trailing arguments");
         return majiro::checkpoint::export_chunk(pages,id,offset);
     }
-    if(op=="page_state"){
+    if(op=="page_state"||op=="page_meta"){
         int id,w,h,depth,mode,mask,owned,released,alpha;std::string palette;
         require(bool(in>>id>>w>>h>>depth>>mode>>mask>>owned>>released>>alpha>>palette),
                 "checkpoint page arguments");
@@ -903,10 +903,12 @@ static std::string run(const std::string& request) {
             released>=0&&released<=1&&alpha>=0&&alpha<=1&&palette.size()==2048&&
             (!owned||mask>0)&&(!mask||depth==32),
             "invalid checkpoint page metadata");
-        auto p=allocate(w,h,alpha!=0);p.depth=depth;p.drawmode=mode;p.antidata=mask;
+        auto p=op=="page_state"?allocate(w,h,alpha!=0):get(id);
+        require(p.w==w&&p.h==h,"checkpoint resource dimensions changed");
+        p.alpha=alpha!=0;p.depth=depth;p.drawmode=mode;p.antidata=mask;
         p.owns_alpha=owned!=0;p.release_requested=released!=0;
         size_t at=0;for(auto& color:p.palette)color=majiro::checkpoint::unhex(palette,at);
-        put(id,std::move(p));return "OK";
+        if(op=="page_meta")pages.at(id)=std::move(p);else put(id,std::move(p));return "OK";
     }
     if(op=="page_pixels"){
         int id;size_t offset;std::string data;
@@ -918,6 +920,20 @@ static std::string run(const std::string& request) {
         // Page vectors, palettes, alpha associations and pending releases
         // all have value semantics. Keep a full independent transaction.
         checkpoint_pages=pages;checkpoint_active=true;return "OK";
+    }
+    if(op=="checkpoint_compare"){
+        require(checkpoint_active,"graphics checkpoint transaction missing");
+        if(pages.size()!=checkpoint_pages.size())return "OK 0";
+        for(const auto& entry:checkpoint_pages){
+            const auto found=pages.find(entry.first);
+            if(found==pages.end())return "OK 0";
+            const auto& a=entry.second;const auto& b=found->second;
+            if(a.w!=b.w||a.h!=b.h||a.depth!=b.depth||a.drawmode!=b.drawmode||
+               a.antidata!=b.antidata||a.owns_alpha!=b.owns_alpha||
+               a.release_requested!=b.release_requested||a.alpha!=b.alpha||
+               a.palette!=b.palette||a.rgba!=b.rgba)return "OK 0";
+        }
+        return "OK 1";
     }
     if(op=="checkpoint_rollback"){
         require(checkpoint_active,"graphics checkpoint transaction missing");

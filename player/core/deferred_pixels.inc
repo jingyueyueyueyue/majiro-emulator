@@ -77,7 +77,7 @@ static void gpu_software_write(const std::string& operation,const std::string& r
         return;
     }
     if(operation=="get"||operation=="pixel"||operation=="stats"||operation=="perf"||
-       operation=="session"||operation=="checkpoint_export"||operation=="checkpoint_begin"||
+       operation=="session"||operation=="checkpoint_export"||operation=="checkpoint_begin"||operation=="checkpoint_compare"||
        operation=="checkpoint_commit"||operation=="batch"||operation=="png"||operation=="cachebmp"||
        operation=="drawmode"||
        operation=="fontfile"||operation=="font_dialog"||operation=="sha256"||

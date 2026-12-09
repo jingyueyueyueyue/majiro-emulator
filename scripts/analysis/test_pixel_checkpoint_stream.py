@@ -33,7 +33,7 @@ def stream(native):
         if page==0:return result,maximum,total
 
 
-def fixture(kind,native,files):
+def fixture(kind,native,files,asset=None):
     lua=import_module('lupa.'+kind).LuaRuntime(unpack_returned_tuples=True)
     clock={'ms':0}
     def module(name):
@@ -50,13 +50,16 @@ def fixture(kind,native,files):
         if op=='save_delete':files.pop(name,None);return 'OK'
         raise AssertionError(op)
     codec=module('runtime/majiro_codec.lua')
-    store=module('runtime/majiro_store.lua')['new'](codec,host,'a'*64)
+    policy=lua.table_from({'progress_codec':module('runtime/majiro_progress.lua')}) if asset else None
+    store=module('runtime/majiro_store.lua')['new'](codec,host,'a'*64,lua.table(),policy)
     options=lua.table_from({'names':module('resources/scripts/syscall_names.lua'),
         'width':1280,'height':720,'source_identity':'a'*64,'pixel_checkpoint':True,
         'config_files':{},'config_lines':{},'environment':{},'resource_names':{}},recursive=True)
     options['modules']=module;options['graphics']=native;options['store']=store
     options['now']=lambda:clock['ms'];options['set_clock']=lambda value:clock.update(ms=value)
     options['cp932']=lambda text:text.encode('cp932');options['audio']=lambda *args:True
+    if asset:
+        options['asset']=lambda name,alpha:lua.table_from(asset,recursive=True)if name==asset['name']else None
     system=module('runtime/majiro_syscalls.lua')['new'](options)
     vm=lua.eval("""function(mod,ops,system)
       local script={name='large-scene.mjo',main=0,source_sha256=string.rep('b',64),
@@ -66,7 +69,19 @@ def fixture(kind,native,files):
       vm:begin(script.name);return vm
     end""")(module('runtime/majiro_vm.lua'),module('resources/scripts/opcodes.lua'),system)
     def call(name,*args):return system['providers'][name](vm,lua.table_from(args))
-    return lua,system,vm,call
+    return lua,system,vm,call,store
+
+
+def stored_commands(store,record):
+    commands=[]
+    for obj in record['graphics'].values():
+        data=store['get'](store,obj)
+        if data.startswith('MJS1\n'):data=store['codec']['decode'](data)
+        assert data.startswith('batch\n');at=6
+        while at<len(data):
+            end=data.index('\n',at);size=int(data[at:end]);at=end+1
+            commands.append(data[at:at+size]);at+=size
+    return commands
 
 
 def run():
@@ -98,7 +113,7 @@ def run():
         rows=[]
         for kind in ('lua51','luajit21'):
             native('reset');files={}
-            lua,system,vm,call=fixture(kind,native,files)
+            lua,system,vm,call,store=fixture(kind,native,files)
             pages=[]
             for _ in range(4):
                 page=call('$page_create',w,h);pages.append(page)
@@ -108,7 +123,7 @@ def run():
             call('$save_point');assert call('$do_save',1)==0
             # Start a new runtime and provider, using only persisted chunks.
             native=Pixels(initialize_font=False)
-            fresh,loaded,vm2,load=fixture(kind,native,files)
+            fresh,loaded,vm2,load,loaded_store=fixture(kind,native,files)
             load('$do_load',1)
             assert vm2['globals'][1][123]==456
             actual,max_load,total_load=stream(native)
@@ -116,13 +131,68 @@ def run():
             vm2['run'](vm2,10);assert vm2['status']=='finished'
             rows.append({'runtime':kind,'cold_load_and_continue':True,'pages':len(pages),
                          'stored_chunks':len(files),'largest_reply':max_load,'scene_bytes':total_load})
+        resource_image=folder/'resource.png'
+        Image.frombytes('RGBA',(64,64),rng.randbytes(64*64*4)).save(resource_image)
+        asset={'name':'scene','file':str(resource_image),'width':64,'height':64,'source_depth':32}
+        def resource_roundtrip(kind,migrate=False,mutate=False):
+            native=Pixels(initialize_font=False);files={}
+            lua,system,vm,call,store=fixture(kind,native,files,asset)
+            page=call('$page_create_file','scene')
+            if mutate:assert native(f'set {page} 0 0 16711680')=='OK'
+            call('$save_point');assert call('$do_save',1)==0
+            expected=stream(native)[0]
+            record=system['state']['save_catalog']['slot_00001']
+            assert record['storage_format']==3
+            commands=stored_commands(store,record)
+            if mutate:
+                assert any(value.startswith('page_pixels ')for value in commands)
+                assert system['state']['save_recipe_stats']['fallback']==1
+            else:
+                assert any(value.startswith(('load ','load8 ','page_meta '))for value in commands),(commands,dict(system['state']['save_recipe_stats'].items())if system['state']['save_recipe_stats']else None)
+                assert not any(value.startswith(('page_pixels ','page_state '))for value in commands)
+            if migrate:
+                legacy=lua.table()
+                for i,command in enumerate(expected,1):
+                    batch='batch\n'+str(len(command.encode()))+'\n'+command
+                    legacy[i]=store['put'](store,store['codec']['encode'](batch))
+                packet=store['codec']['decode'](store['get'](store,record['snapshot']))
+                progress=lua.execute(player_path('runtime/majiro_progress.lua').read_text('utf8'))
+                packet['state']['progress']=progress['unpack'](packet['state']['progress'])
+                packet['progress_format']=None
+                packet['state']['missing_picture_queries']=lua.table_from({'obsolete':'cache'})
+                record['snapshot']=store['put'](store,store['codec']['encode'](packet))
+                record['graphics']=legacy;record['storage_format']=2
+                for _ in range(10000):
+                    if system['saves']['stats']()['upgrade_done']:break
+                    system['saves']['maintenance_step']()
+                else:raise AssertionError('save migration exceeded its step budget')
+                record=system['state']['save_catalog']['slot_00001']
+                commands=stored_commands(store,record)
+                assert record['storage_format']==3
+                assert not any(value.startswith(('page_pixels ','page_state '))for value in commands)
+                packet=store['codec']['decode'](store['get'](store,record['snapshot']))
+                assert packet['progress_format']==1 and packet['state']['missing_picture_queries']is None
+                assert system['saves']['stats']()['upgraded_slots']==1
+            native=Pixels(initialize_font=False)
+            fresh,loaded,vm2,load,loaded_store=fixture(kind,native,files,asset)
+            load('$do_load',1)
+            actual=stream(native)[0]
+            assert actual==expected
+            return {'runtime':kind,'legacy_migrated':migrate,'dynamic_pixel_fallback':mutate,
+                    'cold_pixel_match':True,'stored_files':len(files),
+                    'stored_bytes':sum(len(value.encode())for value in files.values()),
+                    'graphics_commands':len(commands)}
+        resource_rows=[resource_roundtrip(kind)for kind in('lua51','luajit21')]
+        resource_rows.append(resource_roundtrip('lua51',migrate=True))
+        resource_rows.append(resource_roundtrip('luajit21',mutate=True))
         # Empty scenes terminate, and the old one-shot format still works.
         native('reset');assert stream(native)[0]==[]
         native('create 1 1 1 0');assert native('checkpoint_export').startswith('OK\n')
         report={'status':'passed','timestamp':timestamp(),'device_accessed':False,
             'scope':'production desktop and generated Android pixels; codec/store cold slots in Lua 5.1 and LuaJIT',
             'legacy_failure_reproduced':True,'scene_bytes':total,'commands':len(commands),
-            'maximum_transport_reply':max(maximum,max_portable),'cases':rows,'evidence':str(folder)}
+            'maximum_transport_reply':max(maximum,max_portable),'cases':rows,
+            'resource_reconstruction':resource_rows,'evidence':str(folder)}
         write_json(folder/'report.json',report);write_json(ROOT/'reports/pixel_checkpoint_stream.json',report)
         print(json.dumps(report));return report
     finally:portable.close()

@@ -46,6 +46,18 @@ function M.new(store,host,json,resources,validate)
     assert(size==descriptor.bytes,'legacy object is truncated')
     return table.concat(pieces)
   end
+  local function profile(root,index)
+    if type(index.profile)=='table'then return index.profile end
+    if type(index.profile_objects)~='table'then return nil end
+    assert(store.progress_codec,'legacy profile decoder unavailable')
+    local result={}
+    for field,descriptor in pairs(index.profile_objects)do
+      local value=codec.decode(object(root,descriptor))
+      if field=='progress'then value=store.progress_codec.unpack(value)end
+      result[field]=value
+    end
+    return result
+  end
   function api.recover()
     local value=host('save_legacy_catalog')
     assert(value:sub(1,8)=='OK data\n','legacy catalog unavailable')
@@ -77,7 +89,7 @@ function M.new(store,host,json,resources,validate)
              and modified>0 and (not newest_audio_time or modified>newest_audio_time)
              and old.schema==1 and type(old.identity)=='string'
              and #old.identity==64 and source.name=='index_'..old.identity..'.mjs'then
-            local audio=portable_audio(old.profile)
+            local audio=portable_audio(profile(source.root,old))
             if audio then newest_audio,newest_audio_time=audio,modified end
           end
           if not api.accepts(old.identity)and not same_directory_root then return end
@@ -108,7 +120,14 @@ function M.new(store,host,json,resources,validate)
                   end
                   graphics[#graphics+1]=data
                 end
-                validate(packet,commands)
+                local checked=packet
+                if packet.progress_format==1 then
+                  assert(store.progress_codec,'legacy progress decoder unavailable')
+                  checked=codec.clone(packet)
+                  checked.state.progress=store.progress_codec.unpack(checked.state.progress)
+                  checked.progress_format=nil
+                end
+                validate(checked,commands)
                 if record.thumbnail then
                   assert(host('save_legacy_copy '..source.root..' '..record.thumbnail)=='OK',
                     'legacy thumbnail copy failed')
@@ -124,8 +143,11 @@ function M.new(store,host,json,resources,validate)
               end
             end
           end
-          if needs_profile and not profile_recovered and all_valid and type(old.profile)=='table'then
-            candidate.profile=codec.clone(old.profile);profile_recovered=true
+          if needs_profile and not profile_recovered and all_valid then
+            local recovered_profile=profile(source.root,old)
+            if type(recovered_profile)=='table'then
+              candidate.profile=codec.clone(recovered_profile);profile_recovered=true
+            end
           end
           -- A receipt is published in the same atomic index as recovered slots.
           -- Deleted recovered slots therefore stay deleted on later launches.

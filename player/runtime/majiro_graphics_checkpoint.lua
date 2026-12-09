@@ -11,25 +11,25 @@ local function operands(op,n)
   elseif op=='thumbnail'or op=='alphatable'then return n[2],n[1]end
   return n[1]
 end
-function M.compact(commands,live)
-  -- A native page checkpoint already contains exact pixels, palettes and
-  -- attachment ownership. Its data commands are not drawing operations.
-  for _,command in ipairs(commands)do
-    if command:match('^page_state ')then
-      local result={};for i,value in ipairs(commands)do result[i]=value end
-      return result
+function M.compact(commands,live,verified_candidate)
+  if not verified_candidate then
+    for _,command in ipairs(commands)do
+      if command:match('^page_state ')then
+        local result={};for i,value in ipairs(commands)do result[i]=value end
+        return result
+      end
     end
   end
   local rows,sizes,masks={},{},{}
   for id,page in pairs(live)do sizes[id]={page.width,page.height}end
   for i,command in ipairs(commands)do
-    local op=command:match('^(%w+)')
+    local op=command:match('^(%S+)')
     local numbers={}
     for number in command:sub(#op+1):gmatch('[-+]?%d+%.?%d*')do
       numbers[#numbers+1]=tonumber(number)
       if #numbers>=14 then break end
     end
-    if op=='create'then sizes[numbers[1]]={numbers[2],numbers[3]}end
+    if op=='create'or op=='page_state'then sizes[numbers[1]]={numbers[2],numbers[3]}end
     -- A handle can be released and recreated at a different size. Keep the
     -- dimensions at this operation, never the last generation's dimensions.
     -- Loads have no dimensions in the journal, so retain their dependencies
@@ -56,7 +56,7 @@ function M.compact(commands,live)
   for i=#rows,1,-1 do
     local row=rows[i];local op,n=row.op,row.n
     local id=n[1]
-    if op=='create'or op=='load'or op=='load8'then
+    if op=='create'or op=='page_state'or op=='load'or op=='load8'then
       if allocate[id]then keep[i]=true;allocate[id]=nil;pixels[id]=nil end
     elseif op=='alpha'then
       local mask=n[2]

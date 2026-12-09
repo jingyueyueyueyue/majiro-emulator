@@ -83,3 +83,11 @@
 - Narcissu 菫
 - Narcissu Zero
 - そして煌めく乙女と秘密^5
+
+## 存档空间优化（2026-12-09）
+
+- `player/runtime/majiro_store_gc.lua`（Shiori 位于 `engine-majiro/src/main/assets/runtime/`）按全部存档身份索引验证引用，再分批回收失效块与缩略图。损坏／缺失对象会停止清理；不会清空用户有效槽位。
+- Android `SaveChunkIO.java` 在磁盘透明压缩新块并逐批压缩旧有效块，保持 Lua 字节和 SHA-256 内容地址，兼容旧明文块；旧版应用不支持读取新压缩块。
+- `storage_format=3` 保留 VM、变量、调用栈与回看状态，图形优先保存经完整页面指纹验证的资源／绘制候选，不再重复保存可重建像素；不一致时保留原像素。旧槽由正常维护 tick 原子重建，验证或发布失败不替换旧槽。
+- 已读位置按脚本稀疏位图编码，profile 字段独立成对象；图形命令按页面边界分块，避免定长切分导致整段失效。外部导存档使用 schema 2，并继续读取 schema 1。`test_pixel_checkpoint_stream.py` 同时覆盖新档、旧档迁移、动态像素回退及 Lua 5.1／LuaJIT 冷读。
+- 引擎 `scripts/analysis/test_save_maintenance.py`、`SaveChunkIOChecks.java` 和 `test_save_upgrade.py` 进入集中验收；Shiori／琉璃直装构建执行相同门禁。调试和验证输出直接归入当月 `archive/`。

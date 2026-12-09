@@ -38,7 +38,7 @@ final class PspSavedataStore {
     }
     private static byte[] read(File file)throws Exception{
         if(!file.isFile()||file.length()>32L*1024*1024)throw new IOException("save file missing or oversized");
-        return Files.readAllBytes(file.toPath());
+        return file.getName().endsWith(".mjb") ? SaveChunkIO.read(file) : Files.readAllBytes(file.toPath());
     }
     private static File child(File root,String name)throws Exception{
         File path=new File(root,name).getCanonicalFile();

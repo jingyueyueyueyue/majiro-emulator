@@ -72,7 +72,8 @@ local last_invalidation_state
 local vm
 local online
 local codec=module('runtime/majiro_codec.lua')
-local store=module('runtime/majiro_store.lua').new(codec,HOST.storage,identity,{},{partition_foreign=true})
+local store=module('runtime/majiro_store.lua').new(codec,HOST.storage,identity,{},{partition_foreign=true,
+  progress_codec=module('runtime/majiro_progress.lua')})
 store.path=function(name)return 'save://'..name end
 local compatibility_module=module('runtime/majiro_save_compatibility.lua')
 compatibility_module.log=function(message)
@@ -94,6 +95,10 @@ if HOST.debug_output and(recovery.recovered>0 or recovery.rejected>0 or recovery
   HOST.debug_output('save recovery: '..module('runtime/majiro_json.lua').encode(recovery),'',0)
 end
 local persisted=store:load_index().profile or {}
+local save_maintenance=module('runtime/majiro_store_gc.lua').new(store,HOST.storage,function(message)
+  if HOST.debug_output then HOST.debug_output(message,'',0)end
+end)
+store.maintenance=save_maintenance
 if store.foreign_identity and HOST.debug_output then
   HOST.debug_output('Previous script-set save index preserved; using separate current index','',0)
 end
@@ -333,6 +338,8 @@ function PLAYER_TICK(now,event)
   if state.persist_dirty and now-last_flush>=2000 then
     system.saves.flush(vm);last_flush=now
   end
+  save_maintenance:step()
+  system.saves.maintenance_step()
   if vm.status=='waiting'and vm.section_script_count>section_cache_limit then
     vm:trim_scripts(section_cache_limit,os.clock()+0.002)
   end
@@ -359,6 +366,7 @@ function PLAYER_SHUTDOWN()
   system.state.media.channels={}
   finish(function()HOST.movie('stop',{})end)
   if HOST.translation then finish(function()HOST.translation('clear','')end)end
+  save_maintenance:close()
   options.online_translation=nil;online=nil
   system.state.shutdown_requested=true;vm.status='finished'
   if #failures>0 then error(table.concat(failures,'; '),0)end
@@ -537,6 +545,7 @@ function PLAYER_STATUS()
     translation=online and online.stats or nil,
     last_syscall=vm.last_syscall and{hash=vm.last_syscall.hash,opcode=vm.last_syscall.opcode}or nil,
     memory_kib=collectgarbage('count'),save_stats=system.saves.stats(),
+    save_maintenance=save_maintenance:status(),
     frontbuffer=state.frontbuffer,invalidate_depth=state.invalidate_depth,
     invalidation_enabled=state.invalidate,submitted_frames=submitted_frames,last_present_reply=last_present_reply}
 end

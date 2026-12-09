@@ -51,6 +51,11 @@ public final class SaveMigrationChecks {
         }
         check(new String(Files.readAllBytes(legacy.resolve("index.mjs")),"UTF-8").equals("old index"),
             "legacy index modified");
+        byte[] raw=new byte[56000];java.util.Arrays.fill(raw,(byte)'4');
+        Files.write(legacy.resolve(hash+".mjb"),raw);
+        Files.write(current.resolve(hash+".mjb"),SaveChunkIO.encode(raw));
+        migration.copy(1,hash+".mjb");
+        check(java.util.Arrays.equals(migration.read(0,hash+".mjb"),raw),"compressed migration read/collision mismatch");
         System.out.println("{\"status\":\"passed\",\"checks\":"+checks+"}");
     }
 }

@@ -5,7 +5,7 @@ local replay_operations={create=true,load=true,load8=true,alpha=true,antidata=tr
   text=true,glyphs=true,paste=true,modify=true,thumbnail=true,release=true,drawmode=true,
   reverse=true,revmulcopy=true,mulcopy=true,overlayfill=true,mosaic=true,
   thumbrect=true,fuchidori=true,tablecopy=true,smoothframe=true,
-  page_state=true,page_pixels=true,blitmod=true,glyph9=true,fadetablecopy=true}
+  page_state=true,page_meta=true,page_pixels=true,blitmod=true,glyph9=true,fadetablecopy=true}
 function M.validate_checkpoint(packet,commands)
   assert(type(packet)=='table'and packet.schema==1 and type(packet.state)=='table'
     and type(packet.vm)=='table'and type(commands)=='table','invalid checkpoint structure')
@@ -60,8 +60,8 @@ function M.install(define,state,options,providers,graphics)
   local index=store and store:load_index()or{schema=1,identity=options.source_identity,slots={}}
   state.save_catalog=index.slots
   local function publish(candidate)
-    if store then store:commit(candidate)end
-    index=candidate;state.save_catalog=index.slots
+    if store then store:commit(candidate);index=store:load_index()else index=candidate end
+    state.save_catalog=index.slots
   end
   local checkpoint
   local function key(slot)
@@ -125,11 +125,101 @@ function M.install(define,state,options,providers,graphics)
     return 0
   end)
   local excluded={names=true,calls=true,graphics_journal=true,save_catalog=true,restoring=true,
-    media_providers=true,tiles_actions=true,tiles_analysis=true}
+    media_providers=true,tiles_actions=true,tiles_analysis=true,checking_recipe=true,save_recipe_stats=true,
+    missing_picture_queries=true}
   -- Exactly the replayable mutations recorded by the independent syscall
   -- graphics journal. Transactions and host/platform operations are not data.
+  local function resource_recipe(commands,pages)
+    local result,replaced={},0
+    local resources={}
+    for _,command in ipairs(commands)do
+      local op,id=command:match('^(%S+) (%d+)');id=tonumber(id)
+      local page=id and pages[id]
+      if op=='page_state'and page and page.asset and options.asset then
+        local ok,asset=pcall(options.asset,page.asset.name or page.asset.file,page.alpha==true)
+        if ok and asset and asset.file and asset.width==page.width and asset.height==page.height then
+          result[#result+1]=string.format('%s %d %d %s',page.depth==8 and'load8'or'load',id,page.alpha and 1 or 0,asset.file)
+          result[#result+1]=command:gsub('^page_state ','page_meta ')
+          resources[id]=true;replaced=replaced+1
+        else result[#result+1]=command end
+      elseif op~='page_pixels'or not resources[id]then result[#result+1]=command end
+    end
+    return result,replaced
+  end
+  local function send_commands(commands)
+    local pieces={'batch\n'};local bytes=6
+    local function flush()
+      if bytes>6 then assert(options.graphics(table.concat(pieces))=='OK','checkpoint replay failed')end
+      pieces={'batch\n'};bytes=6
+    end
+    for _,command in ipairs(commands)do
+      local item=#command..'\n'..command
+      assert(#item<60000,'graphics command exceeds replay bound')
+      if bytes+#item>55000 then flush()end
+      pieces[#pieces+1]=item;bytes=bytes+#item
+    end
+    flush()
+  end
+  local function graphics_fingerprint()
+    local result={};local page,pixel=0,0
+    repeat
+      local data=assert(options.graphics('checkpoint_export '..page..' '..pixel),'pixel checkpoint provider missing')
+      local next_page,next_pixel=data:match('^OK (%d+) (%d+)\n')
+      assert(next_page and #data<55032,'pixel checkpoint fingerprint failed')
+      next_page,next_pixel=tonumber(next_page),tonumber(next_pixel)
+      assert(next_page==0 and next_pixel==0 or next_page>page or
+        next_page==page and next_pixel>pixel,'pixel checkpoint cursor did not advance')
+      result[#result+1]=store.digest(data)
+      assert(#result<=1048576,'pixel checkpoint fingerprint exceeds bound')
+      page,pixel=next_page,next_pixel
+    until page==0
+    return result
+  end
+  local function verify_recipe(commands,recipe)
+    if options.graphics('checkpoint_begin')~='OK'then return false end
+    state.checking_recipe=true
+    local ok,equal=pcall(function()
+      assert(options.graphics('reset_pages')=='OK')
+      send_commands(commands)
+      local expected=graphics_fingerprint()
+      assert(options.graphics('reset_pages')=='OK')
+      send_commands(recipe)
+      local actual=graphics_fingerprint()
+      if #expected~=#actual then return false end
+      for i,value in ipairs(expected)do if actual[i]~=value then return false end end
+      return true
+    end)
+    local rolled=options.graphics('checkpoint_rollback')
+    state.checking_recipe=nil
+    assert(rolled=='OK','save reconstruction rollback failed')
+    state.dirty=true
+    return ok and equal
+  end
+  local function storage_recipe(commands,pages,candidate)
+    if not state.pixel_checkpoint or state.restoring then return commands,false end
+    local recipe,replaced
+    if candidate then recipe,replaced=candidate,1
+    else recipe,replaced=resource_recipe(graphics_checkpoint.compact(commands,pages,true),pages)end
+    if not candidate and #recipe==#commands and replaced==0 or #recipe>20000 then return commands,false end
+    local reconstructed=verify_recipe(commands,recipe)
+    state.save_recipe_stats=state.save_recipe_stats or{reconstructed=0,fallback=0}
+    local field=reconstructed and'reconstructed'or'fallback'
+    state.save_recipe_stats[field]=state.save_recipe_stats[field]+1
+    return reconstructed and recipe or commands,reconstructed
+  end
+  local recipe_cache=setmetatable({},{__mode='k'})
+  local recipe_candidates=setmetatable({},{__mode='k'})
+  local function storage_graphics(point)
+    local cached=recipe_cache[point]
+    if cached then return cached end
+    local commands=storage_recipe(point.graphics,point.state.pages,recipe_candidates[point])
+    recipe_cache[point]=commands
+    return commands
+  end
   local function snapshot(vm,compacted)
-    if state.pixel_checkpoint then
+    local exported
+    if state.pixel_checkpoint and not state.restoring then
+      state.graphics_journal=resource_recipe(graphics_checkpoint.compact(state.graphics_journal,state.pages,true),state.pages)
       local commands,page,pixel={},0,0
       repeat
         local data=assert(options.graphics('checkpoint_export '..page..' '..pixel),'pixel checkpoint provider missing')
@@ -146,8 +236,8 @@ function M.install(define,state,options,providers,graphics)
         end
         page,pixel=next_page,next_pixel
       until page==0
-      state.graphics_journal=commands
-    elseif not compacted then
+      exported=commands
+    elseif not state.pixel_checkpoint and not compacted then
       state.graphics_journal=graphics_checkpoint.compact(state.graphics_journal,state.pages)
     end
     local saved={}
@@ -167,7 +257,8 @@ function M.install(define,state,options,providers,graphics)
       end
     end
     packet.graphics={}
-    for i,request in ipairs(state.graphics_journal)do packet.graphics[i]=request end
+    if exported then recipe_candidates[packet]=state.graphics_journal end
+    for i,request in ipairs(exported or state.graphics_journal)do packet.graphics[i]=request end
     return packet
   end
   local function capture(vm,args,wants)
@@ -205,10 +296,42 @@ function M.install(define,state,options,providers,graphics)
     end
     publish()
   end
-  local function graphics_objects(commands)
+  local function graphics_objects(commands,pause)
     local objects={}
-    command_batches(commands,function(batch)objects[#objects+1]=store:put(codec.encode(batch))end)
+    -- An object ends at an allocation/page boundary, so inserting a new page
+    -- cannot shift all following chunks. Shared objects implement base+delta
+    -- without a slot depending on another slot's continued existence.
+    local segment={};local bytes=6
+    local function flush()
+      command_batches(segment,function(batch)objects[#objects+1]=store:put(batch)end)
+      segment={};bytes=6
+      if pause and #objects>0 then pause()end
+    end
+    for _,command in ipairs(commands)do
+      local op=command:match('^(%S+)')
+      if #segment>0 and(op=='create'or op=='load'or op=='load8'or op=='page_state'or bytes+#command+16>28000)then flush()end
+      segment[#segment+1]=command;bytes=bytes+#command+16
+    end
+    flush()
     return objects
+  end
+  local function read_graphics(objects,pause)
+    local commands={}
+    for _,object in ipairs(objects)do
+      local data=store:get(object)
+      local batch=data:sub(1,5)=='MJS1\n'and codec.decode(data)or data
+      assert(batch:sub(1,6)=='batch\n','invalid graphics checkpoint')
+      local offset=7
+      while offset<=#batch do
+        local ending=assert(batch:find('\n',offset,true))
+        local length=assert(tonumber(batch:sub(offset,ending-1)))
+        assert(length>0 and length%1==0 and ending+length<=#batch,'truncated graphics command')
+        commands[#commands+1]=batch:sub(ending+1,ending+length)
+        offset=ending+length+1
+      end
+      if pause then pause()end
+    end
+    return commands
   end
   local function profile(vm)
     local tokens={}
@@ -228,8 +351,11 @@ function M.install(define,state,options,providers,graphics)
     local data={schema=checkpoint.schema,identity=checkpoint.identity,clock=checkpoint.clock,
       wall_clock=checkpoint.wall_clock,
       vm=checkpoint.vm,state=checkpoint.state,archives=checkpoint.archives}
+    data=codec.clone(data)
+    data.state.progress=options.modules('runtime/majiro_progress.lua').pack(data.state.progress)
+    data.progress_format=1
     local object=store:put(codec.encode(data))
-    local graphic_objects=graphics_objects(checkpoint.graphics)
+    local graphic_objects=graphics_objects(storage_graphics(checkpoint))
     local thumbnail='thumb_'..store:object_key(object)..'.png'
     local thumbnail_page=state.current_thumbnail
     if thumbnail_page and not store.exists(thumbnail)then
@@ -240,6 +366,7 @@ function M.install(define,state,options,providers,graphics)
     local time=options.wall_time and options.wall_time()or os.date('%Y/%m/%d %H:%M:%S')
     local candidate=codec.clone(index)
     candidate.slots[slot]={time=time,info=checkpoint.state.savepoint.label,snapshot=object,
+      storage_format=3,
       graphics=graphic_objects,thumbnail=page and thumbnail or nil,
       thumbnail_width=page and page.width,thumbnail_height=page and page.height}
     candidate.profile=profile(vm)
@@ -466,6 +593,11 @@ function M.install(define,state,options,providers,graphics)
   local function staged_restore(vm,packet,commands,persistent,native_rebuild)
     assert(not vm.modal_dialog and not vm.external_checker,'load owner request is pending')
     assert(options.set_clock,'checkpoint clock restore is unavailable')
+    if packet.progress_format==1 then
+      packet=codec.clone(packet)
+      packet.state.progress=options.modules('runtime/majiro_progress.lua').unpack(packet.state.progress)
+      packet.progress_format=nil
+    end
     M.validate_checkpoint(packet,commands)
     local compacted=graphics_checkpoint.compact(commands,packet.state.pages)
     -- Stage private script copies so the live loader cannot change or fail
@@ -513,7 +645,8 @@ function M.install(define,state,options,providers,graphics)
       if native_rebuild then
         rebuild_native(vm,native_rebuild,transaction)
         state.pixel_checkpoint=true
-        checkpoint=snapshot(vm)
+        local restoring=state.restoring;state.restoring=false
+        checkpoint=snapshot(vm);state.restoring=restoring
       end
       -- Commit only after every fallible state/VM/clock/media operation.
       assert(options.graphics('checkpoint_commit')=='OK','load graphics commit failed')
@@ -575,21 +708,7 @@ function M.install(define,state,options,providers,graphics)
     if not store then vm:fail('persistent load storage is unavailable')end
     local packet=codec.decode(store:get(saved.snapshot))
     assert(packet.schema==1 and store:accepts_identity(packet.identity),'save source identity changed')
-    local commands={}
-    for _,object in ipairs(saved.graphics)do
-      local data=store:get(object)
-      local batch=data:sub(1,5)=='MJS1\n'and codec.decode(data)or data
-      assert(batch:sub(1,6)=='batch\n','invalid graphics checkpoint')
-      local offset=7
-      while offset<=#batch do
-        local ending=assert(batch:find('\n',offset,true))
-        local length=assert(tonumber(batch:sub(offset,ending-1)))
-        assert(length>0 and length%1==0 and ending+length<=#batch,'truncated graphics command')
-        commands[#commands+1]=batch:sub(ending+1,ending+length)
-        offset=ending+length+1
-      end
-    end
-    return staged_restore(vm,packet,commands)
+    return staged_restore(vm,packet,read_graphics(saved.graphics))
   end)
   local function external(vm,action,data)
     if not options.external_save then vm:fail('external save document provider unavailable')end
@@ -605,8 +724,8 @@ function M.install(define,state,options,providers,graphics)
     if not checkpoint then vm:fail('no source save point is available')end
     local packet=codec.clone(checkpoint)
     packet.graphics=nil
-    local encoded=codec.encode{format='MajiroPlayerExternalSave',schema=1,
-      identity=options.source_identity,packet=packet,graphics=checkpoint.graphics}
+    local encoded=codec.encode{format='MajiroPlayerExternalSave',schema=2,
+      identity=options.source_identity,packet=packet,graphics=storage_graphics(checkpoint)}
     return external(vm,'save',encoded)and 0 or -1
   end)
   define('$do_extload',function(vm,args)
@@ -614,8 +733,8 @@ function M.install(define,state,options,providers,graphics)
     local encoded=external(vm,'load')
     if not encoded then return -1 end
     local exported=codec.decode(encoded)
-    assert(exported.format=='MajiroPlayerExternalSave'and exported.schema==1,
-      'external document is not a portable player save; native Windows import is separate')
+    assert(exported.format=='MajiroPlayerExternalSave'and(exported.schema==1 or exported.schema==2),
+      'external document is not a supported portable player save; native Windows import is separate')
     assert(exported.packet.identity==exported.identity and(exported.identity==options.source_identity
       or(options.compatible_save_identity and options.compatible_save_identity(exported.identity))),
       'external save script identity changed')
@@ -626,7 +745,7 @@ function M.install(define,state,options,providers,graphics)
       'external save clock missing')
     for _,command in ipairs(commands)do
       assert(type(command)=='string'and #command<60000,'invalid external graphics command')
-      local op=command:match('^(%w+)')
+      local op=command:match('^(%S+)')
       assert(op and op~='png'and op~='present'and op~='fontfile'and op~='font_dialog'
         and not op:match('^save_'),'external checkpoint contains a side effect')
       assert(not command:find('save://',1,true)and not command:find('..',1,true),
@@ -659,7 +778,50 @@ function M.install(define,state,options,providers,graphics)
   end)
   local native_importer
   local native_plans=setmetatable({},{__mode='k'})
+  local upgrade_worker,upgrade_done,upgrade_error
+  local upgraded_slots,retained_pixels=0,0
+  local function upgrade()
+    -- Rewrite only the selected identity. Every slot is published atomically
+    -- after byte verification; GC retains old objects until that publication.
+    if index.profile and not index.profile_objects then publish(codec.clone(index));coroutine.yield()end
+    local names={};for name in pairs(index.slots)do names[#names+1]=name end
+    table.sort(names)
+    for _,name in ipairs(names)do
+      local old=codec.clone(index.slots[name])
+      if old and old.storage_format~=3 then
+        local packet=codec.decode(store:get(old.snapshot))
+        assert(packet.schema==1 and store:accepts_identity(packet.identity),'migration identity mismatch')
+        assert(type(packet.state)=='table'and type(packet.state.pages)=='table','migration state is invalid')
+        local commands=read_graphics(old.graphics,coroutine.yield)
+        local optimized,reconstructed=storage_recipe(commands,packet.state.pages)
+        if not reconstructed then retained_pixels=retained_pixels+1 end
+        local next_slot=codec.clone(old)
+        next_slot.graphics=graphics_objects(optimized,coroutine.yield)
+        if packet.progress_format~=1 then
+          packet.state.progress=options.modules('runtime/majiro_progress.lua').pack(packet.state.progress)
+          packet.progress_format=1
+        end
+        packet.state.missing_picture_queries=nil
+        local data=codec.encode(packet);next_slot.snapshot=store:put(data)
+        assert(store:get(next_slot.snapshot)==data,'migration snapshot verification failed')
+        next_slot.storage_format=3
+        if codec.encode(index.slots[name])==codec.encode(old)then
+          local candidate=codec.clone(index);candidate.slots[name]=next_slot;publish(candidate)
+          upgraded_slots=upgraded_slots+1
+        end
+        coroutine.yield()
+      end
+    end
+    upgrade_done=true
+  end
   return {key=key,capture=capture,
+    maintenance_step=function()
+      if not store or upgrade_done or upgrade_error then return end
+      if store.maintenance and store.maintenance.phase~='ready'then return end
+      upgrade_worker=upgrade_worker or coroutine.create(upgrade)
+      local ok,why=coroutine.resume(upgrade_worker)
+      if not ok then upgrade_error=tostring(why)end
+    end,
     external_index_deleted=function()
       assert(store and store.external_index_deleted,'external save deletion store is unavailable')
       index=store:external_index_deleted();state.save_catalog=index.slots;checkpoint=nil
@@ -692,6 +854,8 @@ function M.install(define,state,options,providers,graphics)
       local candidate=codec.clone(index);candidate.profile=profile(vm)
       publish(candidate);state.persist_dirty=false
     end,
-    stats=function()return {checkpoint=checkpoint~=nil,journal=#state.graphics_journal}end}
+    stats=function()return {checkpoint=checkpoint~=nil,journal=#state.graphics_journal,
+      upgrade_done=upgrade_done==true,upgrade_error=upgrade_error,
+      upgraded_slots=upgraded_slots,retained_pixels=retained_pixels}end}
 end
 return M

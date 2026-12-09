@@ -6,6 +6,8 @@ function M.new(codec,host,identity,compatible_identities,policy)
   policy=policy or{}
   local index_name='index.mjs'
   local compatible={}
+  local progress_codec=policy.progress_codec
+  store.progress_codec=progress_codec
   for _,value in ipairs(compatible_identities or{})do compatible[value]=true end
   function store:accepts_identity(value)
     return value==identity or compatible[value]==true
@@ -29,6 +31,7 @@ function M.new(codec,host,identity,compatible_identities,policy)
     local parts={}
     for at=1,#data,maximum do
       local chunk=data:sub(at,at+maximum-1);local key=digest(chunk)
+      if self.maintenance then self.maintenance:protect(key..'.mjb')end
       if not exists(key..'.mjb')or read(key..'.mjb')~=chunk then write(key..'.mjb',chunk)end
       parts[#parts+1]=key
     end
@@ -82,6 +85,16 @@ function M.new(codec,host,identity,compatible_identities,policy)
     -- Known proofreading revisions retain raw source hashes and offsets.
     -- Normalize the next index publication without rewriting slot objects.
     index.identity=identity
+    if index.profile_objects then
+      assert(index.profile==nil,'ambiguous save profile')
+      assert(progress_codec,'save progress decoder unavailable')
+      index.profile={}
+      for field,object in pairs(index.profile_objects)do
+        local value=codec.decode(self:get(object))
+        if field=='progress'and progress_codec then value=progress_codec.unpack(value)end
+        index.profile[field]=value
+      end
+    end
     self.index_object=descriptor
     self.loaded_index=codec.clone(index)
     return index
@@ -107,13 +120,25 @@ function M.new(codec,host,identity,compatible_identities,policy)
   end
   function store:commit(index)
     assert(index.identity==identity,'save source identity mismatch')
-    local object=self:put(codec.encode(index))
+    local physical=codec.clone(index)
+    if physical.profile and progress_codec then
+      physical.profile_objects={}
+      for field,value in pairs(physical.profile)do
+        if field=='progress'then value=progress_codec.pack(value)end
+        physical.profile_objects[field]=self:put(codec.encode(value))
+      end
+      physical.profile=nil
+    end
+    local object=self:put(codec.encode(physical))
     write(index_name,codec.encode(object))
     self.loaded_index=codec.clone(index)
+    self.loaded_index.profile_objects=physical.profile_objects
     local old=self.index_object;self.index_object=object
+    if self.maintenance then self.maintenance:committed(self.loaded_index,object);return end
     if old and not policy.partition_foreign then
       local used={}
       for _,key in ipairs(object.parts)do used[key]=true end
+      for _,obj in pairs(physical.profile_objects or{})do for _,key in ipairs(obj.parts)do used[key]=true end end
       for _,slot in pairs(index.slots)do
         for _,key in ipairs(slot.snapshot.parts)do used[key]=true end
         for _,part in ipairs(slot.graphics or{})do
@@ -124,9 +149,13 @@ function M.new(codec,host,identity,compatible_identities,policy)
     end
   end
   function store:collect(old,index)
+    if self.maintenance then return end -- commit already queues the complete reference delta
     if not old or policy.partition_foreign then return end
     local used={}
     for _,key in ipairs(self.index_object and self.index_object.parts or{})do used[key]=true end
+    for _,obj in pairs(self.loaded_index and self.loaded_index.profile_objects or{})do
+      for _,key in ipairs(obj.parts)do used[key]=true end
+    end
     for _,slot in pairs(index.slots)do
       for _,key in ipairs(slot.snapshot.parts)do used[key]=true end
       for _,object in ipairs(slot.graphics or{})do

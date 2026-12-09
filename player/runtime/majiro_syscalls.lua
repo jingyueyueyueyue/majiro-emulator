@@ -73,19 +73,20 @@ function M.new(options)
     reverse=true,revmulcopy=true,mulcopy=true,overlayfill=true,mosaic=true,
     thumbrect=true,fuchidori=true,tablecopy=true,smoothframe=true,
     page_state=true,page_pixels=true,blitmod=true,glyph9=true,fadetablecopy=true}
-  if raw_graphics then options.graphics=function(request)
-    local reply=raw_graphics(request)
-    if not state.pixel_checkpoint and not state.restoring and type(reply)=='string'and reply:sub(1,2)=='OK'and
+  local function remember_graphics(request,reply)
+    if not state.restoring and not state.checking_recipe and type(reply)=='string'and reply:sub(1,2)=='OK'and
        pixel_mutations[request:match('^(%w+)')]then
       state.graphics_journal[#state.graphics_journal+1]=request
       local journal_limit=state.graphics_journal_limit or 20000
       state.graphics_journal_limit=journal_limit
-      if #state.graphics_journal>=journal_limit and state.compact_graphics_journal then
+      if not state.pixel_checkpoint and #state.graphics_journal>=journal_limit and state.compact_graphics_journal then
         state.compact_graphics_journal()
         state.graphics_journal_limit=#state.graphics_journal+20000
       end
     end
-    return reply
+  end
+  if raw_graphics then options.graphics=function(request)
+    local reply=raw_graphics(request);remember_graphics(request,reply);return reply
   end end
   local providers={}
   local result_types={}
@@ -222,6 +223,9 @@ function M.new(options)
       if type(result)~='string'or result:sub(1,2)~='OK'then
         vm:fail('page operation failed: '..tostring(result))
       end
+      local request={operation}
+      for _,value in ipairs(values)do request[#request+1]=string.format('%.0f',value)end
+      remember_graphics(table.concat(request,' '),result)
       local target=(operation=='copy'or operation=='extcopy')and values[6]or nil
       if not target or display_depends_on(target)then state.dirty=true end
       return result

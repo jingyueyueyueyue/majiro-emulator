@@ -45,11 +45,12 @@ def main():
     vm["globals"][1][123]=456
     call("$save_point");assert call("$do_extsave")==0
     original=external["document"]
+    assert codec["decode"](original)["schema"]==2
     vm["globals"][1][123]=999
     call("$do_extload")
     assert vm["globals"][1][123]==456 and not graphics["staged"]
     checks=["external export/import retains checkpoint and source identity"]
-    legacy=codec["decode"](original);legacy["identity"]="d"*64;legacy["packet"]["identity"]="d"*64
+    legacy=codec["decode"](original);legacy["schema"]=1;legacy["identity"]="d"*64;legacy["packet"]["identity"]="d"*64
     external["document"]=codec["encode"](legacy)
     vm["globals"][1][123]=999
     call("$do_extload")

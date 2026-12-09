@@ -57,6 +57,7 @@ public final class GameBridge {
         new java.util.concurrent.atomic.AtomicInteger();
     private static File gameFiles;
     private static SaveMigration saveMigration;
+    private static SaveObjectCatalog saveObjectCatalog;
     private static PspSavedataStore pspSavedata;
     private static String legacySaveIdentity;
     private static volatile String mediaError;
@@ -215,6 +216,8 @@ public final class GameBridge {
         if (!gameFiles.isDirectory() && !gameFiles.mkdirs()) throw new IllegalStateException("save directory");
         File companion=new File(context.getFilesDir(),savePrefix+identity+(textMode.equals("local")?"/original":""));
         saveMigration=new SaveMigration(gameFiles,companion);
+        if(saveObjectCatalog!=null)saveObjectCatalog.close();
+        saveObjectCatalog=new SaveObjectCatalog(gameFiles);
         HashMap<String,String> saveTitles=new HashMap<>();
         for(GameLibrary.Entry entry:new GameLibrary(context).all()){
             String key=entry.id.length()>=24?entry.id.substring(0,24):entry.id;
@@ -570,6 +573,7 @@ public final class GameBridge {
         if (name.startsWith("save://")) {
             File file = saved(name.substring(7));
             if (!file.isFile()) return null;
+            if(file.getName().endsWith(".mjb"))return SaveChunkIO.read(file);
             try (InputStream input = new FileInputStream(file)) { return readBounded(input); }
         }
         PatchManifest manifest=patches();
@@ -1071,8 +1075,21 @@ public final class GameBridge {
     }
     public static void diagnosticOutput(String text, String script, int offset) throws Exception {
         String line = script + "@" + Integer.toHexString(offset) + ": " + text + "\n";
-        try (FileOutputStream output = new FileOutputStream(new File(gameFiles, "debugout.log"), true)) {
-            output.write(line.getBytes(StandardCharsets.UTF_8));
+        File log=new File(gameFiles,"debugout.log");
+        byte[] bytes=line.getBytes(StandardCharsets.UTF_8);
+        if (log.length()+Math.min(bytes.length,1024*1024)>1024*1024) {
+            File previous=new File(gameFiles,"debugout.previous.log");
+            if(log.length()>1024*1024) {
+                byte[] tail=new byte[1024*1024];
+                try(java.io.RandomAccessFile input=new java.io.RandomAccessFile(log,"r")) {
+                    input.seek(input.length()-tail.length);input.readFully(tail);
+                }
+                SaveChunkIO.replace(previous,tail);java.nio.file.Files.delete(log.toPath());
+            } else java.nio.file.Files.move(log.toPath(),previous.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+        try (FileOutputStream output = new FileOutputStream(log, true)) {
+            output.write(bytes,0,Math.min(bytes.length,1024*1024));
         }
         android.util.Log.i("MajiroScript", line);
     }
@@ -1152,6 +1169,13 @@ public final class GameBridge {
         int newline = request.indexOf('\n');
         String head = newline < 0 ? request : request.substring(0, newline);
         String body = newline < 0 ? "" : request.substring(newline + 1);
+        if(head.equals("save_gc_begin"))return saveObjectCatalog.begin();
+        if(head.equals("save_gc_close")){saveObjectCatalog.close();return "OK";}
+        if(head.startsWith("save_gc_indexes "))return saveObjectCatalog.indexes(head.substring(16));
+        if(head.startsWith("save_gc_check "))return saveObjectCatalog.check(head.substring(14));
+        if(head.startsWith("save_gc_next "))return saveObjectCatalog.next(head.substring(13));
+        if(head.startsWith("save_gc_delete "))return saveObjectCatalog.delete(head.substring(15),body);
+        if(head.startsWith("save_gc_pack "))return saveObjectCatalog.pack(head.substring(13),body);
         if (head.equals("sha256"))
             return "OK " + hex(MessageDigest.getInstance("SHA-256").digest(body.getBytes(StandardCharsets.UTF_8)));
         if(head.equals("save_legacy_identity")){
@@ -1174,6 +1198,7 @@ public final class GameBridge {
         if (action.equals("save_exists")) return file.isFile() ? "OK 1" : "OK 0";
         if (action.equals("save_read")) {
             if (!file.isFile()) return "OK absent";
+            if (name.endsWith(".mjb")) return "OK data\n"+new String(SaveChunkIO.read(file),StandardCharsets.UTF_8);
             try (InputStream input = new FileInputStream(file)) {
                 return "OK data\n" + new String(readBounded(input), StandardCharsets.UTF_8);
             }
@@ -1181,15 +1206,17 @@ public final class GameBridge {
         if (action.equals("save_delete")) {
             if (file.exists() && !file.delete()) throw new IllegalStateException("save deletion failed");
             syncSaveDirectory();
+            saveObjectCatalog.changed(name);
             return "OK";
         }
         if (action.equals("save_write")) {
-            File pending = saved(name + ".writing");
-            try (FileOutputStream output = new FileOutputStream(pending)) {
-                output.write(body.getBytes(StandardCharsets.UTF_8)); output.getFD().sync();
+            if(name.endsWith(".mjb")) {
+                SaveChunkIO.replace(file,SaveChunkIO.encode(body.getBytes(StandardCharsets.UTF_8)));
+                syncSaveDirectory();return "OK";
             }
-            Os.rename(pending.getAbsolutePath(), file.getAbsolutePath());
+            SaveChunkIO.replace(file,body.getBytes(StandardCharsets.UTF_8));
             syncSaveDirectory();
+            saveObjectCatalog.changed(name);
             return "OK";
         }
         throw new IllegalArgumentException("unknown storage operation: " + action);
@@ -1199,12 +1226,15 @@ public final class GameBridge {
         if (!name.startsWith("save://")) throw new IllegalArgumentException("PNG outside save directory");
         Bitmap bitmap = Bitmap.createBitmap(argb, width, height, Bitmap.Config.ARGB_8888);
         File destination = saved(name.substring(7)), pending = saved(name.substring(7) + ".writing");
-        try (FileOutputStream output = new FileOutputStream(pending)) {
-            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 0, output))
-                throw new IllegalStateException("PNG encode failed");
-            output.getFD().sync();
-        } finally { bitmap.recycle(); }
-        Os.rename(pending.getAbsolutePath(), destination.getAbsolutePath());
+        try {
+            try (FileOutputStream output = new FileOutputStream(pending)) {
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 0, output))
+                    throw new IllegalStateException("PNG encode failed");
+                output.getFD().sync();
+            }
+            Os.rename(pending.getAbsolutePath(), destination.getAbsolutePath());
+            syncSaveDirectory();
+        } finally { bitmap.recycle();java.nio.file.Files.deleteIfExists(pending.toPath()); }
     }
 
     public static String cacheMedia(String name, byte[] bytes) throws Exception {

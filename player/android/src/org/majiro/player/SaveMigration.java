@@ -66,7 +66,7 @@ final class SaveMigration {
         File source=file(root,name);
         if(!source.isFile())return null;
         if(source.length()>32*1024*1024)throw new IOException("legacy save exceeds read limit");
-        return Files.readAllBytes(source.toPath());
+        return name.endsWith(".mjb") ? SaveChunkIO.read(source) : Files.readAllBytes(source.toPath());
     }
 
     void copy(int root,String name) throws Exception {
@@ -76,6 +76,11 @@ final class SaveMigration {
         if(!source.isFile())throw new IOException("legacy save object missing: "+name);
         if(source.equals(destination))return;
         if(destination.exists()){
+            if(name.endsWith(".mjb")){
+                if(!Arrays.equals(SaveChunkIO.read(source),SaveChunkIO.read(destination)))
+                    throw new IOException("legacy save object collision: "+name);
+                return;
+            }
             try(FileInputStream left=new FileInputStream(source);FileInputStream right=new FileInputStream(destination)){
                 if(!ArchiveLayerPolicy.sameContent(left,right))
                     throw new IOException("legacy save object collision: "+name);

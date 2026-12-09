@@ -21,6 +21,8 @@ def main():
     parser.add_argument("--recovery",action="store_true",
         help="Build a separately signed, co-installable recovery app; keep the original installation intact")
     args=parser.parse_args()
+    subprocess.run([sys.executable,"-B","-X","utf8",
+                    str(ROOT/"scripts/analysis/test_save_maintenance.py")],cwd=ROOT,check=True)
     tools = read_json(ROOT / "reports/android_toolchain.json")
     native = read_json(ROOT / "reports/player_core_build.json")
     if tools["status"] != "ready" or native["android"] != "cross_compiled":
@@ -271,6 +273,7 @@ def main():
     destination = ROOT / ("resources/player/android/majiro-Recovery.apk"if args.recovery else
                           "resources/player/android/majiro-Emulator.apk")
     atomic_bytes(destination, signed.read_bytes())
+    destination.with_suffix('.sha256').write_text(sha256(destination)+'  '+destination.name+'\n',encoding='utf8')
     report = {
         "status": "built_and_package_verified", "timestamp": timestamp(),
         "application_id":application_id,"recovery_variant":args.recovery,

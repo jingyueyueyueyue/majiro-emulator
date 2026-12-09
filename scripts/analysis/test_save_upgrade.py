@@ -193,7 +193,7 @@ def run():
     production=ROOT/"player/android/src/org/majiro/player"
     commands=[
         [java/"javac.exe","-encoding","UTF-8","-cp",jar,"-d",classes,
-         production/"SaveMigration.java",production/"ArchiveLayerPolicy.java",
+         production/"SaveMigration.java",production/"SaveChunkIO.java",production/"ArchiveLayerPolicy.java",
          ROOT/"scripts/analysis/SaveMigrationChecks.java"],
         [java/"java.exe","-cp",str(classes)+";"+str(jar),"org.majiro.player.SaveMigrationChecks",folder/"files"],
     ]

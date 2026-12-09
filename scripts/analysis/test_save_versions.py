@@ -106,7 +106,8 @@ def fixture(version, files, identity, native, legacy_files=None, legacy_identity
             files.pop(name, None)
             return "OK"
         raise AssertionError(action)
-    store = module("runtime/majiro_store.lua")["new"](codec, host, identity)
+    policy=lua.table_from({"progress_codec":module("runtime/majiro_progress.lua")})if version["kind"]=="current"else None
+    store = module("runtime/majiro_store.lua")["new"](codec, host, identity,lua.table(),policy)
     clock, document, audio = {"now": 100}, {"value": ""}, []
     def media_asset(name):
         return lua.table_from({"file": "/fresh/" + name, "duration_ms": 1000})
