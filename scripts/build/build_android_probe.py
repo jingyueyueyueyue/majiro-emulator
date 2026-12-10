@@ -22,9 +22,9 @@ def main():
         help="Build a separately signed, co-installable recovery app; keep the original installation intact")
     args=parser.parse_args()
     subprocess.run([sys.executable,"-B","-X","utf8",
-                    str(ROOT/"scripts/analysis/test_save_maintenance.py")],cwd=ROOT,check=True)
+                    str(ROOT/"scripts/tests/test_save_maintenance.py")],cwd=ROOT,check=True)
     subprocess.run([sys.executable,"-B","-X","utf8",
-                    str(ROOT/"scripts/analysis/test_save_slot_compaction.py")],cwd=ROOT,check=True)
+                    str(ROOT/"scripts/tests/test_save_slot_compaction.py")],cwd=ROOT,check=True)
     tools = read_json(ROOT / "reports/android_toolchain.json")
     native = read_json(ROOT / "reports/player_core_build.json")
     if tools["status"] != "ready" or native["android"] != "cross_compiled":
@@ -188,7 +188,7 @@ def main():
         apk.write(ROOT / "references/player/lua/COPYRIGHT", "assets/licenses/Lua.txt")
         # The independently generated parser fixtures travel with this debug
         # APK, so the same JNI API can be checked on a real ARM64 device.
-        sys.path.insert(0, str(ROOT / "scripts/analysis"))
+        sys.path.insert(0, str(ROOT / "scripts/tests"))
         from test_formats import arc, mjo
         code = struct.pack("<HiH", 0x800, 0, 0x82B)
         for version in (1, 2, 3):

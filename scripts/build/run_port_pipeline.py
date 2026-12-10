@@ -54,8 +54,8 @@ def feedback_summary(report):
 def finish_cleanup():
     """Retry only housekeeping after every game/build check already passed."""
     report = read_json(ROOT / "reports/port_pipeline.json")
-    trailing = {"compact_evidence": "scripts/analysis/compact_evidence.py",
-                "space": "scripts/analysis/storage_audit.py"}
+    trailing = {"compact_evidence": "scripts/tests/compact_evidence.py",
+                "space": "scripts/tests/storage_audit.py"}
     assert report["status"] == "failed"
     assert all(stage["status"] == "passed" for stage in report["stages"]
                if stage["name"] not in trailing), "game/build stages require a normal pipeline run"
@@ -104,7 +104,7 @@ def main():
         ("references", "scripts/build/fetch_references.py", ["--verify-only"] if args.verify_only else []),
     ]
     if(ROOT/"localization/patch.lock.json").exists():
-        checks.append(("translation","scripts/analysis/inspect_translation.py",[]))
+        checks.append(("translation","scripts/tests/inspect_translation.py",[]))
     checks.append(("source_integrity"if args.verify_only else"prepare_sources","scripts/build/prepare_sources.py",
                    ["--verify-only"]if args.verify_only else []))
     if not args.verify_only:
@@ -112,116 +112,116 @@ def main():
     checks.append(("all_assets", "scripts/build/prepare_all_assets.py",
                    ["--verify-only"] if args.verify_only else []))
     if(ROOT/"localization/patch.lock.json").exists():
-        checks.append(("translation_runtime","scripts/analysis/test_translation.py",[]))
+        checks.append(("translation_runtime","scripts/tests/test_translation.py",[]))
     if(ROOT/"localization/proofread_map.json").exists():
-        checks.append(("proofread_roundtrip","scripts/analysis/test_proofread.py",[]))
+        checks.append(("proofread_roundtrip","scripts/tests/test_proofread.py",[]))
     if(ROOT/"localization/choice_review.json").exists():
-        checks.append(("choice_text","scripts/analysis/audit_choice_text.py",[]))
+        checks.append(("choice_text","scripts/tests/audit_choice_text.py",[]))
     if(ROOT/"localization/ui_images.json").exists():
         checks.append(("localized_ui","scripts/build/build_localized_ui.py",
                        ["--verify-only"]if args.verify_only else []))
-        checks.append(("localized_ui_pixels","scripts/analysis/test_ui_images.py",[]))
+        checks.append(("localized_ui_pixels","scripts/tests/test_ui_images.py",[]))
     checks.extend([
-        ("formats", "scripts/analysis/test_formats.py", []),
-        ("vm", "scripts/analysis/test_vm.py", []),
-        ("event_handlers", "scripts/analysis/test_event_handlers.py", []),
-        ("opcode_execution", "scripts/analysis/test_opcode_execution.py", []),
-        ("branch4", "scripts/analysis/test_branch4.py", []),
-        ("missing_picture_flags", "scripts/analysis/test_missing_picture_flags.py", []),
-        ("runtime_paths", "scripts/analysis/audit_runtime_paths.py", []),
-        ("script_calls", "scripts/analysis/test_script_calls.py", []),
-        ("root_return", "scripts/analysis/test_root_return.py", []),
-        ("chapter_return", "scripts/analysis/test_chapter_return.py", ["--all"]),
-        ("persistent_globals", "scripts/analysis/test_persistent_globals.py", []),
-        ("audio_paths", "scripts/analysis/test_audio_paths.py", []),
-        ("audio_absence", "scripts/analysis/test_audio_absence.py", []),
-        ("audio_transport", "scripts/analysis/test_audio_transport.py", []),
-        ("voice_semantics", "scripts/analysis/test_voice_semantics.py", []),
-        ("music_menu", "scripts/analysis/test_music_menu.py", ["--verify-only"]if args.verify_only else []),
-        ("array_indices", "scripts/analysis/test_array_indices.py", []),
-        ("text_controls", "scripts/analysis/test_text_controls.py", []),
-        ("string_matching", "scripts/analysis/test_strmatch.py", []),
-        ("comma_fields", "scripts/analysis/test_strsplit.py", []),
-        ("viewed_pictures", "scripts/analysis/test_picture_progress.py", []),
-        ("script_read_records", "scripts/analysis/test_script_read.py", []),
-        ("resource_keys", "scripts/analysis/test_resource_keys.py", []),
-        ("playback_modes", "scripts/analysis/test_playback_modes.py", []),
-        ("fast_response", "scripts/analysis/test_fast_response.py", []),
-        ("fast_pacing", "scripts/analysis/test_fast_pacing.py", []),
-        ("ui_guards", "scripts/analysis/test_ui_guards.py", []),
-        ("screen_semantics", "scripts/analysis/test_screen_semantics.py", []),
-        ("virtual_time", "scripts/analysis/test_virtual_time.py", []),
-        ("expired_handles", "scripts/analysis/test_expired_handles.py", []),
-        ("images", "scripts/analysis/test_images.py", []),
-        ("pixels", "scripts/analysis/test_native_pixels.py", []),
-        ("original_blend", "scripts/analysis/test_original_blend.py", []),
-        ("original_swap", "scripts/analysis/test_original_swap.py", []),
-        ("original_effects", "scripts/analysis/test_original_effects.py", []),
-        ("remaining_pixel_calls", "scripts/analysis/test_remaining_pixel_calls.py", []),
-        ("text_raster", "scripts/analysis/test_text_raster.py", []),
-        ("draw_modes", "scripts/analysis/test_drawmodes.py", []),
-        ("save_store", "scripts/analysis/test_save_store.py", []),
-        ("save_graphics", "scripts/analysis/test_graphics_checkpoint.py", []),
-        ("save_roundtrip", "scripts/analysis/test_saves.py", ["--verify-only"]if args.verify_only else []),
-        ("presentation", "scripts/analysis/test_presentation.py", []),
-        ("render_benchmark","scripts/analysis/benchmark_presenter.py",["--label","optimized","--operation","renderfast"]),
-        ("presenter_pixels","scripts/analysis/test_presenter_speed.py",[]),
-        ("source_exe", "scripts/analysis/inspect_native_calls.py", []),
-        ("bootstrap", "scripts/analysis/probe_bootstrap.py", ["--verify-only"] if args.verify_only else []),
-        ("opening_path","scripts/analysis/probe_title_paths.py",["--choice","1"]+(["--verify-only"]if args.verify_only else [])),
-        ("settings_path","scripts/analysis/probe_title_paths.py",["--choice","3"]+(["--verify-only"]if args.verify_only else [])),
-        ("settings_controls","scripts/analysis/test_settings.py",["--verify-only"]if args.verify_only else []),
-        ("story_settings_return","scripts/analysis/probe_ui_paths.py",
+        ("formats", "scripts/tests/test_formats.py", []),
+        ("vm", "scripts/tests/test_vm.py", []),
+        ("event_handlers", "scripts/tests/test_event_handlers.py", []),
+        ("opcode_execution", "scripts/tests/test_opcode_execution.py", []),
+        ("branch4", "scripts/tests/test_branch4.py", []),
+        ("missing_picture_flags", "scripts/tests/test_missing_picture_flags.py", []),
+        ("runtime_paths", "scripts/tests/audit_runtime_paths.py", []),
+        ("script_calls", "scripts/tests/test_script_calls.py", []),
+        ("root_return", "scripts/tests/test_root_return.py", []),
+        ("chapter_return", "scripts/tests/test_chapter_return.py", ["--all"]),
+        ("persistent_globals", "scripts/tests/test_persistent_globals.py", []),
+        ("audio_paths", "scripts/tests/test_audio_paths.py", []),
+        ("audio_absence", "scripts/tests/test_audio_absence.py", []),
+        ("audio_transport", "scripts/tests/test_audio_transport.py", []),
+        ("voice_semantics", "scripts/tests/test_voice_semantics.py", []),
+        ("music_menu", "scripts/tests/test_music_menu.py", ["--verify-only"]if args.verify_only else []),
+        ("array_indices", "scripts/tests/test_array_indices.py", []),
+        ("text_controls", "scripts/tests/test_text_controls.py", []),
+        ("string_matching", "scripts/tests/test_strmatch.py", []),
+        ("comma_fields", "scripts/tests/test_strsplit.py", []),
+        ("viewed_pictures", "scripts/tests/test_picture_progress.py", []),
+        ("script_read_records", "scripts/tests/test_script_read.py", []),
+        ("resource_keys", "scripts/tests/test_resource_keys.py", []),
+        ("playback_modes", "scripts/tests/test_playback_modes.py", []),
+        ("fast_response", "scripts/tests/test_fast_response.py", []),
+        ("fast_pacing", "scripts/tests/test_fast_pacing.py", []),
+        ("ui_guards", "scripts/tests/test_ui_guards.py", []),
+        ("screen_semantics", "scripts/tests/test_screen_semantics.py", []),
+        ("virtual_time", "scripts/tests/test_virtual_time.py", []),
+        ("expired_handles", "scripts/tests/test_expired_handles.py", []),
+        ("images", "scripts/tests/test_images.py", []),
+        ("pixels", "scripts/tests/test_native_pixels.py", []),
+        ("original_blend", "scripts/tests/test_original_blend.py", []),
+        ("original_swap", "scripts/tests/test_original_swap.py", []),
+        ("original_effects", "scripts/tests/test_original_effects.py", []),
+        ("remaining_pixel_calls", "scripts/tests/test_remaining_pixel_calls.py", []),
+        ("text_raster", "scripts/tests/test_text_raster.py", []),
+        ("draw_modes", "scripts/tests/test_drawmodes.py", []),
+        ("save_store", "scripts/tests/test_save_store.py", []),
+        ("save_graphics", "scripts/tests/test_graphics_checkpoint.py", []),
+        ("save_roundtrip", "scripts/tests/test_saves.py", ["--verify-only"]if args.verify_only else []),
+        ("presentation", "scripts/tests/test_presentation.py", []),
+        ("render_benchmark","scripts/tests/benchmark_presenter.py",["--label","optimized","--operation","renderfast"]),
+        ("presenter_pixels","scripts/tests/test_presenter_speed.py",[]),
+        ("source_exe", "scripts/tests/inspect_native_calls.py", []),
+        ("bootstrap", "scripts/tests/probe_bootstrap.py", ["--verify-only"] if args.verify_only else []),
+        ("opening_path","scripts/tests/probe_title_paths.py",["--choice","1"]+(["--verify-only"]if args.verify_only else [])),
+        ("settings_path","scripts/tests/probe_title_paths.py",["--choice","3"]+(["--verify-only"]if args.verify_only else [])),
+        ("settings_controls","scripts/tests/test_settings.py",["--verify-only"]if args.verify_only else []),
+        ("story_settings_return","scripts/tests/probe_ui_paths.py",
             ["--scene","config"]+(["--verify-only"]if args.verify_only else [])),
-        ("history_return","scripts/analysis/probe_ui_paths.py",
+        ("history_return","scripts/tests/probe_ui_paths.py",
             ["--scene","history"]+(["--verify-only"]if args.verify_only else [])),
-        ("display_fidelity","scripts/analysis/test_display_fidelity.py",["--verify-only"]if args.verify_only else []),
-        ("dialogue_layout","scripts/analysis/test_dialogue_layout.py",["--verify-only"]if args.verify_only else []),
-        ("speaker_metadata","scripts/analysis/test_speaker_metadata.py",[]),
-        ("menu_composition","scripts/analysis/test_menu_composition.py",["--verify-only"]if args.verify_only else []),
-        ("menu_transitions","scripts/analysis/test_menu_transitions.py",["--verify-only"]if args.verify_only else []),
-        ("story_200_pages","scripts/analysis/run_story_campaign.py",["--pages","200"]+(["--verify-only"]if args.verify_only else [])),
-        ("title_render","scripts/analysis/test_title_render.py",[]),
+        ("display_fidelity","scripts/tests/test_display_fidelity.py",["--verify-only"]if args.verify_only else []),
+        ("dialogue_layout","scripts/tests/test_dialogue_layout.py",["--verify-only"]if args.verify_only else []),
+        ("speaker_metadata","scripts/tests/test_speaker_metadata.py",[]),
+        ("menu_composition","scripts/tests/test_menu_composition.py",["--verify-only"]if args.verify_only else []),
+        ("menu_transitions","scripts/tests/test_menu_transitions.py",["--verify-only"]if args.verify_only else []),
+        ("story_200_pages","scripts/tests/run_story_campaign.py",["--pages","200"]+(["--verify-only"]if args.verify_only else [])),
+        ("title_render","scripts/tests/test_title_render.py",[]),
     ])
     earned=ROOT/"reports/ending_extras_tests.json"
     if earned.exists():
         checkpoint=read_json(earned)["checkpoint"]
         if (ROOT/checkpoint/"index.mjs").is_file():
-            checks.append(("ending_extras","scripts/analysis/probe_ending_extras.py",
+            checks.append(("ending_extras","scripts/tests/probe_ending_extras.py",
                 ["--checkpoint",checkpoint]+(["--verify-only"]if args.verify_only else [])))
     if not args.verify_only:
         checks.append(("windows_build", "scripts/build/build_windows.py", []))
     checks.extend([
         ("windows_integrity", "scripts/build/build_windows.py", ["--verify-only"]),
-        ("workspace_dependencies", "scripts/analysis/audit_workspace_dependencies.py", []),
-        ("artemis_native", "scripts/analysis/verify_native.py", []),
-        ("artemis_opening","scripts/analysis/verify_native.py",["--scenario","start"]),
-        ("artemis_settings","scripts/analysis/verify_native.py",["--scenario","config"]),
-        ("artemis_dialogue","scripts/analysis/verify_dialogue_native.py",[]),
-        ("artemis_menu_composition","scripts/analysis/verify_menu_native.py",[]),
-        ("artemis_confirmation","scripts/analysis/verify_confirmation_native.py",[]),
-        ("artemis_fullscreen","scripts/analysis/verify_fullscreen.py",[]),
-        ("artemis_save_restart","scripts/analysis/verify_saves_native.py",[]),
-        ("artemis_chapter_return","scripts/analysis/verify_chapter_return_native.py",["--all"]),
-        ("artemis_movie","scripts/analysis/verify_movie.py",[]),
-        ("artemis_audio","scripts/analysis/verify_audio.py",[]),
-        ("artemis_voice","scripts/analysis/verify_voice_native.py",[]),
-        ("artemis_fast","scripts/analysis/verify_fast_native.py",[]),
-        ("artemis_audio_loop","scripts/analysis/verify_audio_loop.py",[]),
-        ("title_performance","scripts/analysis/verify_performance.py",["--scene","title","--duration","6000"]),
-        ("startup_performance","scripts/analysis/verify_performance.py",["--scene","intro","--duration","7000"]),
-        ("opening_performance","scripts/analysis/verify_performance.py",["--scene","start","--duration","23000"]),
-        ("coast_transition","scripts/analysis/verify_performance.py",["--scene","coast","--duration","10500"]),
-        ("settings_transition_native","scripts/analysis/verify_performance.py",["--scene","menu_config","--duration","3000"]),
-        ("pause_menu_performance","scripts/analysis/verify_performance.py",["--scene","menu_pause","--duration","3000"]),
-        ("save_transition_native","scripts/analysis/verify_performance.py",["--scene","menu_save","--duration","3000"]),
-        ("load_transition_native","scripts/analysis/verify_performance.py",["--scene","menu_load","--duration","3000"]),
-        ("compact_evidence", "scripts/analysis/compact_evidence.py", []),
-        ("space", "scripts/analysis/storage_audit.py", []),
+        ("workspace_dependencies", "scripts/tests/audit_workspace_dependencies.py", []),
+        ("artemis_native", "scripts/tests/verify_native.py", []),
+        ("artemis_opening","scripts/tests/verify_native.py",["--scenario","start"]),
+        ("artemis_settings","scripts/tests/verify_native.py",["--scenario","config"]),
+        ("artemis_dialogue","scripts/tests/verify_dialogue_native.py",[]),
+        ("artemis_menu_composition","scripts/tests/verify_menu_native.py",[]),
+        ("artemis_confirmation","scripts/tests/verify_confirmation_native.py",[]),
+        ("artemis_fullscreen","scripts/tests/verify_fullscreen.py",[]),
+        ("artemis_save_restart","scripts/tests/verify_saves_native.py",[]),
+        ("artemis_chapter_return","scripts/tests/verify_chapter_return_native.py",["--all"]),
+        ("artemis_movie","scripts/tests/verify_movie.py",[]),
+        ("artemis_audio","scripts/tests/verify_audio.py",[]),
+        ("artemis_voice","scripts/tests/verify_voice_native.py",[]),
+        ("artemis_fast","scripts/tests/verify_fast_native.py",[]),
+        ("artemis_audio_loop","scripts/tests/verify_audio_loop.py",[]),
+        ("title_performance","scripts/tests/verify_performance.py",["--scene","title","--duration","6000"]),
+        ("startup_performance","scripts/tests/verify_performance.py",["--scene","intro","--duration","7000"]),
+        ("opening_performance","scripts/tests/verify_performance.py",["--scene","start","--duration","23000"]),
+        ("coast_transition","scripts/tests/verify_performance.py",["--scene","coast","--duration","10500"]),
+        ("settings_transition_native","scripts/tests/verify_performance.py",["--scene","menu_config","--duration","3000"]),
+        ("pause_menu_performance","scripts/tests/verify_performance.py",["--scene","menu_pause","--duration","3000"]),
+        ("save_transition_native","scripts/tests/verify_performance.py",["--scene","menu_save","--duration","3000"]),
+        ("load_transition_native","scripts/tests/verify_performance.py",["--scene","menu_load","--duration","3000"]),
+        ("compact_evidence", "scripts/tests/compact_evidence.py", []),
+        ("space", "scripts/tests/storage_audit.py", []),
     ])
     if earned.exists():
         checks.insert(next(i for i,row in enumerate(checks)if row[0]=="compact_evidence"),
-            ("artemis_extras","scripts/analysis/verify_extras_native.py",[]))
+            ("artemis_extras","scripts/tests/verify_extras_native.py",[]))
     stages = []
     failed = False
     for label, script, options in checks:

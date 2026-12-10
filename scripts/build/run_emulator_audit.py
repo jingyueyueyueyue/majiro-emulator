@@ -8,7 +8,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "scripts/analysis"), str(ROOT / "scripts/convert")]
+sys.path[:0] = [str(ROOT / "scripts/tests"), str(ROOT / "scripts/convert")]
 from port_common import archive_dir, read_json, sha256, timestamp, write_json
 from audit_player_semantics import source_identity
 from run_player_semantics import SUITES as SEMANTIC_SUITES
@@ -81,7 +81,7 @@ def main():
         parser.error("--package-main requires --package")
     if args.case:
         name = args.case
-        sys.argv = [str(ROOT / "scripts/analysis" / (name + ".py"))]
+        sys.argv = [str(ROOT / "scripts/tests" / (name + ".py"))]
         module = importlib.import_module(name)
         entry = getattr(module, "main", None) or getattr(module, "run")
         result = entry()
@@ -97,7 +97,7 @@ def main():
     previous = read_json(destination) if destination.is_file() else {}
     costs = {row["name"]: row.get("seconds", 0) for row in previous.get("tests", [])}
     test_inputs = {str(path.relative_to(ROOT)): sha256(path)
-                   for directory in ("analysis", "build", "convert")
+                   for directory in ("tests", "build", "convert")
                    for path in sorted((ROOT / "scripts" / directory).rglob("*"))
                    if path.is_file() and path.suffix in (".py", ".java", ".cpp", ".hpp", ".h", ".inc")}
     execution_order = sorted(selected, key=lambda name: costs.get(name, 0), reverse=True)
@@ -117,7 +117,7 @@ def main():
         try:
             with log.open("wb") as stream:
                 script_arguments = (["scripts/build/run_emulator_audit.py", "--case", name]
-                                    if relative.startswith("scripts/analysis/") else [relative, *extra])
+                                    if relative.startswith("scripts/tests/") else [relative, *extra])
                 result = subprocess.run([sys.executable, "-B", "-X", "utf8",
                                          *script_arguments],
                                         cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, timeout=1800)
@@ -153,7 +153,7 @@ def main():
         if source_identity() != identity:
             raise RuntimeError("emulator sources changed during centralized build")
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        pending = {pool.submit(execute, name, "scripts/analysis/" + name + ".py"): name
+        pending = {pool.submit(execute, name, "scripts/tests/" + name + ".py"): name
                    for name in execution_order}
         for future in as_completed(pending):
             row = future.result()

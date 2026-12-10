@@ -11,7 +11,7 @@ from pathlib import Path
 import capstone
 import pefile
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"analysis"))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tests"))
 from original_x86 import Original
 from native_function import NativeFunctions
 from port_common import ROOT,write_json,timestamp

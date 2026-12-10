@@ -5,7 +5,7 @@ from pathlib import Path
 import struct
 import sys
 from PIL import Image
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"analysis"))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tests"))
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"convert"))
 from test_game_icons import pillow_icon
 from port_common import ROOT,atomic_bytes,read_json,sha256,timestamp,write_json

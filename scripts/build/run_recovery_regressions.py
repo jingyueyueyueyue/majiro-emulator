@@ -65,7 +65,7 @@ def main():
     def run(name):
         began=time.monotonic();began_ns=time.time_ns();log=folder/(name+".txt")
         try:
-            result=subprocess.run([sys.executable,"-B","-X","utf8","scripts/analysis/"+name+".py"],
+            result=subprocess.run([sys.executable,"-B","-X","utf8","scripts/tests/"+name+".py"],
                                   cwd=ROOT,capture_output=True,timeout=300)
             log.write_bytes(result.stdout+result.stderr)
             row={"name":name,"returncode":result.returncode,"status":"passed"if not result.returncode else"failed",

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "analysis"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from audit_player_semantics import source_identity
 from port_common import ROOT, archive_dir, read_json, timestamp, write_json
 
@@ -176,7 +176,7 @@ def main():
     def execute(name):
         log = folder / f"{folder.name[:8]}_{name}.txt"
         command = [sys.executable, "-B", "-X", "utf8", *(
-            ["scripts/analysis/audit_player_semantics.py"] if name=="audit_player_semantics" else
+            ["scripts/tests/audit_player_semantics.py"] if name=="audit_player_semantics" else
             ["scripts/build/run_emulator_audit.py","--case",name])]
         began = time.monotonic()
         with log.open("wb") as output:

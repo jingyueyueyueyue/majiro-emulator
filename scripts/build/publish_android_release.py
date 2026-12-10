@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 
-sys.path[:0]=[str(Path(__file__).resolve().parents[1]/part)for part in ("analysis","convert")]
+sys.path[:0]=[str(Path(__file__).resolve().parents[1]/part)for part in ("tests","convert")]
 from port_common import ROOT,archive_dir,read_json,sha256,timestamp,write_json
 from audit_player_semantics import source_identity
 

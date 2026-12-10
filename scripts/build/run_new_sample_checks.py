@@ -10,16 +10,16 @@ from port_common import ROOT, archive_dir, timestamp, write_json, sha256
 
 def main():
     stages = (
-        "scripts/analysis/test_new_graphics_abi.py",
-        "scripts/analysis/test_new_sprite_sequences.py",
-        "scripts/analysis/test_new_ui_abi.py",
-        "scripts/analysis/test_new_control_abi.py",
-        "scripts/analysis/test_new_archive_abi.py",
-        "scripts/analysis/test_cross_thread_events.py",
-        "scripts/analysis/test_sprite_variable_geometry.py",
-        "scripts/analysis/test_sprite_argument_forms.py",
-        "scripts/analysis/inspect_save_composition.py",
-        "scripts/analysis/summarize_new_abi_evidence.py",
+        "scripts/tests/test_new_graphics_abi.py",
+        "scripts/tests/test_new_sprite_sequences.py",
+        "scripts/tests/test_new_ui_abi.py",
+        "scripts/tests/test_new_control_abi.py",
+        "scripts/tests/test_new_archive_abi.py",
+        "scripts/tests/test_cross_thread_events.py",
+        "scripts/tests/test_sprite_variable_geometry.py",
+        "scripts/tests/test_sprite_argument_forms.py",
+        "scripts/tests/inspect_save_composition.py",
+        "scripts/tests/summarize_new_abi_evidence.py",
     )
     folder = archive_dir("new_sample_checks")
     rows = []

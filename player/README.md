@@ -14,13 +14,13 @@
 
 资源从用户选择的游戏目录按需读取；游戏 ARC、EXE 和汉化资料可作为共同只读研究输入。实际存档、缓存和程序状态按模拟器自己的游戏身份隔离。APK 内部使用 `runtime/` 逻辑路径，但打包来源必须是本目录的 `runtime/`。
 
-原 PC FONTCHANGER 替字汉化可直接采用根目录的 ARC、hook.ini 和配套 TTF，在自动／本地汉化模式读取；不需要重新生成中文 MJO 或运行 Windows DLL。首个支持的配置为 `LOADDLL=FONTCHANGER.dll`、`CHARSET=128`、`A/IA/W=1`、`IW=0`、宽高比例 100，字重从 WEIGHT 读取。已有 patches/manifest.json 优先，其他字符集／模式不自动猜测。原字节身份在 VM 和保存时保留，绘制前才恢复字体码位；字体与配置摘要绑定文本身份。`scripts/analysis/test_pc_font_patch.py` 使用 SUMIRE／煌乙女转换前输入，纳入集中验收及 Shiori 正式构建门禁。2026-12-09 仅交付源码与离线验证，未构建安装包。
+原 PC FONTCHANGER 替字汉化可直接采用根目录的 ARC、hook.ini 和配套 TTF，在自动／本地汉化模式读取；不需要重新生成中文 MJO 或运行 Windows DLL。首个支持的配置为 `LOADDLL=FONTCHANGER.dll`、`CHARSET=128`、`A/IA/W=1`、`IW=0`、宽高比例 100，字重从 WEIGHT 读取。已有 patches/manifest.json 优先，其他字符集／模式不自动猜测。原字节身份在 VM 和保存时保留，绘制前才恢复字体码位；字体与配置摘要绑定文本身份。`scripts/tests/test_pc_font_patch.py` 使用 SUMIRE／煌乙女转换前输入，纳入集中验收及 Shiori 正式构建门禁。2026-12-09 仅交付源码与离线验证，未构建安装包。
 
-加载 ARC 时，自动将游戏根目录与声明的本地补丁目录作文件大小及逐字节比较，重复的本地补丁不再作为原版资源加载。日语、在线与本地汉化模式共享此分层规则；不同内容的更新包正常保留。不使用游戏指纹、游戏白名单或认证，也不改写用户资源。回归入口为 `scripts/analysis/test_archive_layers.py`，已纳入主测试流程。
+加载 ARC 时，自动将游戏根目录与声明的本地补丁目录作文件大小及逐字节比较，重复的本地补丁不再作为原版资源加载。日语、在线与本地汉化模式共享此分层规则；不同内容的更新包正常保留。不使用游戏指纹、游戏白名单或认证，也不改写用户资源。回归入口为 `scripts/tests/test_archive_layers.py`，已纳入主测试流程。
 
 统一构建与回归入口为 `python -B -X utf8 scripts/build/run_emulator_audit.py --build --package`。它先构建同源核心与像素提供器，运行原 EXE 差分、正式 Java/Lua 配置、存档故障注入和宿主契约检查，通过后打包。`--suite` 可只复查指定测试；按上次耗时优先调度长测试，报告同时绑定生产源码与测试源码。
 
-本工作树的 PSP 存储扩展 `$psp_storage_commit`／`$psp_storage_receipt`／`$psp_storage_capacity` 的数字hash分别为1253672187／3516215086／1862927677。commit返回新generation，仅实际同步store.flush成功且dirty已清才记录status1；失败记录status-1与error，旧generation拒绝。capacity返回目标存档目录的真实可用字节ASCII，不能替代原PSP mode8的簇数或所需空间字符串。Android写档先同步文件，再rename并同步父目录，任一失败都不会发成功回执。真实本地磁盘读回、失败及重试检查为 `scripts/analysis/test_psp_storage_receipts.py`。
+本工作树的 PSP 存储扩展 `$psp_storage_commit`／`$psp_storage_receipt`／`$psp_storage_capacity` 的数字hash分别为1253672187／3516215086／1862927677。commit返回新generation，仅实际同步store.flush成功且dirty已清才记录status1；失败记录status-1与error，旧generation拒绝。capacity返回目标存档目录的真实可用字节ASCII，不能替代原PSP mode8的簇数或所需空间字符串。Android写档先同步文件，再rename并同步父目录，任一失败都不会发成功回执。真实本地磁盘读回、失败及重试检查为 `scripts/tests/test_psp_storage_receipts.py`。
 
 存档适配另使用 `$psp_storage_manual`（347477138）、`$psp_storage_begin`（3423196819）、`$psp_storage_abort`（1278867362）。manual无参开启会话显式提交，定时和退出flush仅保留dirty，不提前发布或后台重试；非PSP会话保持原行为。begin接受三个int32持久键，深拷贝该profile的buffer／version／length后允许标准MJO写入；commit失败或显式abort只将这三个键恢复为store最近成功发布索引中的值，不覆盖其它设置、进度或原工作缓冲。同VM失败保存／删除后的load因此与冷启动一致；新的显式请求仍能重试。若索引已发布而后续旧对象清理失败，仍返回实际错误，并以真实新索引为准，不能假装磁盘已回滚。
 
@@ -67,11 +67,11 @@ PSP 控制器通过显式宿主扩展 `0xA4C9C1EA`（ASCII `psp_controller_sampl
 
 宿主在每个未暂停 SDL 帧的 `PLAYER_TICK` 前进行一次实际采样。轮询成功返回 `1`，枚举／打开失败和缺失采样返回 `-1`，失败时按键和摇杆回到中立。失焦返回成功的中立采样，并清空实体／触屏持有者；重新聚焦后的系统重复 DOWN 无法恢复已经释放的键，须重新按下。来源标志位 0 表示 SDL 实体键／触屏路径，位 1 表示已打开的 SDL 手柄，位 8 表示前台焦点。所有已连接手柄按键取并集，最低 SDL joystick instance ID 的左摇杆提供 X/Y；宿主不增加 PSP 连发或死区，保留原控制器脚本的处理。
 
-键盘与真实触屏 DOWN/UP 映射为：Backspace=SELECT，Tab=START，方向键=十字键，Q=L，W=R，S=△，A=□，Z／Enter=○，X／Escape／Space=×。触屏面板提供独立 L/R、四个面键、START/SELECT，并允许 L+方向键等同时持有。旧 `GameTouchKeys` 八键队列仍只提供一次性 PC 边沿，不作为 PSP 按住来源。`scripts/analysis/test_psp_controller.py` 验证生产 SDL 事件块、手柄提供器、C++ 控制器与 Lua 锁存；传入 `--sdk` 可额外编译真实 Android ARM64 宿主语法。`test_android_touch_keys.py` 验证真实 Activity／触屏处理器，支持显式 `--java`、`--sdk`、`--sdl-jar` 读取已有工具链。
+键盘与真实触屏 DOWN/UP 映射为：Backspace=SELECT，Tab=START，方向键=十字键，Q=L，W=R，S=△，A=□，Z／Enter=○，X／Escape／Space=×。触屏面板提供独立 L/R、四个面键、START/SELECT，并允许 L+方向键等同时持有。旧 `GameTouchKeys` 八键队列仍只提供一次性 PC 边沿，不作为 PSP 按住来源。`scripts/tests/test_psp_controller.py` 验证生产 SDL 事件块、手柄提供器、C++ 控制器与 Lua 锁存；传入 `--sdk` 可额外编译真实 Android ARM64 宿主语法。`test_android_touch_keys.py` 验证真实 Activity／触屏处理器，支持显式 `--java`、`--sdk`、`--sdl-jar` 读取已有工具链。
 
-音频存档保留解析后的资源名，读档及音乐出栈时从当前游戏资源重新取得缓存路径；旧存档使用原有 `name`／`loop_name` 兼容恢复。宿主缓存命中前核对文件存在性、长度与 SHA-256，音频和私有字体共用内容校验及原子发布。`scripts/analysis/test_media_cache_recovery.py` 已纳入统一验收，覆盖全部音频通道、普通／外部读档、旧存档、循环段、暂停、压栈、替换和失败回滚；Java／C++ 文件检查直接使用生产缓存实现。
+音频存档保留解析后的资源名，读档及音乐出栈时从当前游戏资源重新取得缓存路径；旧存档使用原有 `name`／`loop_name` 兼容恢复。宿主缓存命中前核对文件存在性、长度与 SHA-256，音频和私有字体共用内容校验及原子发布。`scripts/tests/test_media_cache_recovery.py` 已纳入统一验收，覆盖全部音频通道、普通／外部读档、旧存档、循环段、暂停、压栈、替换和失败回滚；Java／C++ 文件检查直接使用生产缓存实现。
 
-快速盘点运行 `scripts/analysis/inventory_player_entries.py`，结果见根 `reports/player_entry_progress.json/.md`；注册覆盖和桌面差分通过均不能替代 Android 实机全路线验收。游戏素材、译文、签名密钥、个人配置、生成的 `patches/` 数据与测试归档均保留在本地。
+快速盘点运行 `inventory_player_entries.py`（位于私有工作台，不在本仓库），结果见根 `reports/player_entry_progress.json/.md`；注册覆盖和桌面差分通过均不能替代 Android 实机全路线验收。游戏素材、译文、签名密钥、个人配置、生成的 `patches/` 数据与测试归档均保留在本地。
 
 存档审修入口已归入统一验收：`test_save_versions` 直接执行历史 Git／APK 中的写档代码，验证三个文字模式、本地／外部存档、升级身份迁移、嵌套调用、共享数组及旧音频路径恢复；`test_historical_gameplay_saves` 对恢复包的五个真实槽核对原脚本哈希、实际渲染并继续正文，再保存和读取。原版格式专项覆盖 V1.102／V1.103／V1.104／V1.105，并从全部 17 个原 EXE 盘点格式签名；`test_native_frame_resume` 使用原 EXE 写入器，`test_native_story_resume` 使用真实 V1.104 四层帧存档及配套系统／已读文件。原版导入仍要求明确的脚本版本身份绑定，系统内的旧资源指针还需绑定原脚本的赋值位置与当前重建资源，场景通过原游戏 `HOT_RESET` 重建并在图形事务内完成，失败恢复原场景。
 
@@ -79,7 +79,7 @@ PSP 控制器通过显式宿主扩展 `0xA4C9C1EA`（ASCII `psp_controller_sampl
 
 影片纹理和原版场景重建后的存档冻结实际页面、调色板、遮罩关联及释放状态，避免重新播放可变影片源导致像素变化。共享页面快照编码在 `core/page_checkpoint.hpp`，Windows／Android 使用同一实现。测试、构建和失败注入证据直接写入日期归档，正式游戏与玩家存档保持原字节。
 
-有设备连接时，运行 `python -B -X utf8 scripts/analysis/test_android_library_batch.py --repeats 1 --mode current --mode original` 检查整库启动。该入口先比对安装包哈希，分别检查保留的用户偏好与原文模式，记录实际 VM 等待、SDL 呈现、非空画面、截图和启动错误。检查结果、执行范围和设备状态记录在本地验收报告。
+有设备连接时，运行 `python -B -X utf8 scripts/tests/test_android_library_batch.py --repeats 1 --mode current --mode original` 检查整库启动。该入口先比对安装包哈希，分别检查保留的用户偏好与原文模式，记录实际 VM 等待、SDL 呈现、非空画面、截图和启动错误。检查结果、执行范围和设备状态记录在本地验收报告。
 
 文本资源现按原文、本地、在线模式选择来源和编码。自动模式只有在声明资源齐全且启动前校验通过后才启用本地层；缺失、冲突或编码未声明时停止，避免静默混层。本地图片 ARC 即使同时列在普通 ARC 中，也只能提供图像。原文和在线共用原始脚本，在线译文只用于显示。
 
@@ -89,4 +89,4 @@ PSP 控制器通过显式宿主扩展 `0xA4C9C1EA`（ASCII `psp_controller_sampl
 
 schema 1 的 `image_archives` 保持原有跨模式图像可见性，保证原始标题与菜单所需的图像仍可读取；归档中的 MJO、CFG、ENV、TXT 始终不通过图像作用范围加载。schema 2 默认只在本地模式加载图像，跨模式共享必须列入 `shared_image_archives`。
 
-启动时校验有效脚本与配置，并建立最多 16 MiB 的会话字节快照；未缓存资源读取时必须匹配初始内容和来源。下一次启动重新校验，图像／音频不做全文身份哈希。文本身份包含有效文本、来源、适配器字节和 VM 编码；旧存档索引保留并分区，脚本输出按新身份隔离。专项入口为 `scripts/analysis/test_text_resources.py`，旧五个文本测试名称仍保留，统一审修内共享一次同源 Java／C++／Lua 验证。
+启动时校验有效脚本与配置，并建立最多 16 MiB 的会话字节快照；未缓存资源读取时必须匹配初始内容和来源。下一次启动重新校验，图像／音频不做全文身份哈希。文本身份包含有效文本、来源、适配器字节和 VM 编码；旧存档索引保留并分区，脚本输出按新身份隔离。专项入口为 `scripts/tests/test_text_resources.py`，旧五个文本测试名称仍保留，统一审修内共享一次同源 Java／C++／Lua 验证。
