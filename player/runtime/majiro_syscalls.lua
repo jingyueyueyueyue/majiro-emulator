@@ -530,21 +530,25 @@ function M.new(options)
     assert(#args==2 or #args==3,'page_create signature')
     for i=1,2 do
       local n=args[i]
-      if type(n)~='number' or n%1~=0 or n<=0 or n>32768 then
+      if type(n)~='number' or n%1~=0 or n< -2147483648 or n>32768 then
         vm:fail('invalid page dimensions')
       end
     end
-    if args[1]*args[2]>16*1024*1024 then vm:fail('page allocation budget exceeded') end
+    -- Original SUMIRE 0x44ABA0/0x44ADF0 diagnoses nonpositive dimensions,
+    -- then allocates max(1,width) by max(1,height). Its hidden save-menu
+    -- navigation controls request 0x0 pages during highlight callbacks.
+    local width,height=math.max(1,args[1]),math.max(1,args[2])
+    if width*height>16*1024*1024 then vm:fail('page allocation budget exceeded') end
     local id=state.next_page;state.next_page=id+1
     local depth=(args[3]==0) and 8 or 32
-    graphics(vm,string.format('create %d %d %d 0 %d',id,args[1],args[2],depth))
-    state.pages[id]={width=args[1],height=args[2],alpha=alpha,depth=depth,operations={}}
+    graphics(vm,string.format('create %d %d %d 0 %d',id,width,height,depth))
+    state.pages[id]={width=width,height=height,alpha=alpha,depth=depth,operations={}}
     if alpha then
       if depth~=32 then vm:fail('indexed page with alpha needs palette semantics') end
       local mask=state.next_page;state.next_page=mask+1
       graphics(vm,string.format('alpha %d %d 0',id,mask))
       state.pages[id].antidata=mask;state.pages[id].owns_alpha=true
-      state.pages[mask]={width=args[1],height=args[2],depth=8}
+      state.pages[mask]={width=width,height=height,depth=8}
     end
     return id
   end

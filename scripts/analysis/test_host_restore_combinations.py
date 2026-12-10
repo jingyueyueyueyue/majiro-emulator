@@ -144,7 +144,7 @@ def main():
         block=text.split("local "+name+"={",1)[1].split("}",1)[0]
         return set(re.findall(r"(\w+)=true",block))
     allowed=operations(source_names[0],"replay_operations")
-    assert allowed==operations("player/runtime/majiro_syscalls.lua","pixel_mutations")
+    assert allowed-{'page_meta'}==operations("player/runtime/majiro_syscalls.lua","pixel_mutations")
     rows=[journal_case(command)for command in("checkpoint_commit","checkpoint_rollback")]
     rows += [paused_case(rollback)for rollback in(False,True)]
     rows.append(double_compensation_case())
@@ -155,7 +155,7 @@ def main():
             "scope":"formal Lua and real independent pixels; combined commit/pause/reopen faults with retry"}
     write_json(FOLDER/"20261111_restore_combinations.json",report)
     write_json(ROOT/"reports/host_restore_combinations_tests.json",report)
-    print("Restore combinations: 5 cases and 30-operation journal contract passed")
+    print(f"Restore combinations: 5 cases and {len(allowed)}-operation journal contract passed")
     return report
 
 

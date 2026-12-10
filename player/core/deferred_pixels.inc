@@ -434,6 +434,19 @@ bool gpu_sprite(majiro::render::DisplayList& list,int source,int sx,int sy,int w
 std::optional<std::string> gpu_command(const std::string& request){
     if(!gpu_enabled||!host.display_list)return {};
     std::istringstream input(request);std::string operation;input>>operation;
+    if(operation=="modify"){
+        int source,sx,sy,sw,sh,dest,dx,dy,dw,dh;double angle,xs,ys;
+        if(input>>source>>sx>>sy>>sw>>sh>>dest>>dx>>dy>>dw>>dh>>angle>>xs>>ys){
+            const bool valid=std::isfinite(angle)&&std::isfinite(xs)&&std::isfinite(ys)&&
+                std::abs(xs)<=3.4028234663852886e38&&std::abs(ys)<=3.4028234663852886e38&&
+                dw>=0&&dh>=0&&dw<=32768&&dh<=32768;
+            const auto found=pages.find(source);
+            const bool inplace_identity=valid&&source==dest&&sx==dx&&sy==dy&&sw==dw&&sh==dh&&
+                xs==1&&ys==1&&std::fmod(angle,360.0)==0&&found!=pages.end()&&
+                found->second.depth==32&&!found->second.antidata;
+            if(inplace_identity)return "OK";
+        }
+    }
     if(operation=="stats"||operation=="perf"||operation=="session"||operation=="create")return {};
     if(operation=="release"){
         int page=0;

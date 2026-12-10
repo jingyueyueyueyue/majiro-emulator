@@ -1,5 +1,13 @@
 # Majiro 模拟器
 
+2026-12-10 转场性能：`modify` 对同页、同坐标、1:1 原尺寸、无旋转的 32 位无蒙版恒等请求跳过整页快照，GPU 分派不再为这种无像素变化的请求物化显示列表；零旋转仿射合成将纵向逆映射与源行边界提升到行外，保留原除法、`floor` 和混合顺序。`scripts/analysis/test_modify_inplace.py` 以禁用快速路径的同一生成物为基线，覆盖恒等、独立双页、蒙版、透明度和 GPU 物化对拍，并按 SUMIRE `transit.mjo@0x1b6/0x3b2` 的真实跨页缩放形状记录前后中位数与 P95，已纳入集中验收和 Shiori 构建。结果为桌面微基准，不冒充 Android 实机帧率。
+
+2026-12-10 SUMIRE 读档：无元表存档克隆会丢失紧凑脚本的 `positions` 惰性索引，恢复 checkpoint 前现在重建完整偏移表，避免 `chat.mjo` 的 `checkpoint source position missing`。`scripts/analysis/test_sumire_checkpoint_positions.py` 使用真实 SUMIRE 字节码在 Lua 5.1／LuaJIT 双路径重放，已纳入集中验收和 Shiori 构建。
+
+2026-12-10 后续：SUMIRE 存档菜单的隐藏导航项会请求 `0×0` 画页。`$page_create`／`$page_create_withalfa` 现按原 EXE 诊断后的继续路径，将非正整数尺寸提升为 1，并保留类型、上界与内存预算检查。`scripts/analysis/test_page_dimension_normalization.py` 执行原版两种创建器与双 Lua 的 42 组对照，已纳入集中验收和 Shiori 构建；工作区真实菜单回放覆盖 19 个可见控件和两个隐藏导航项，避免只检查菜单打开而遗漏悬停回调。
+
+2026-12-10：修复 SUMIRE 存档菜单缩略图绘制因 `$sprite_tl_set(-1)` 被错误拒绝而中断的问题。像素合成保留原版有符号透明混合及蒙版边缘处理；`scripts/analysis/test_sprite_negative_transparency.py` 执行原 EXE 的 12 组 RGB 对照，并经 Lua 5.1／LuaJIT 重放平板的精确 paste 命令，已纳入集中验收和 Shiori 正式构建门禁。专项输出归入日期 `archive/`，当前结果为 `reports/sprite_negative_transparency.json`。
+
 2026-12-09：恢复 `$movie_wait` 的鼠标跳过参数（缺省 1，0 禁止，非零允许）和正式模式 Escape＋Backspace 组合键。等待优先处理影片输入，结束时清除点击，保留原脚本对首次播放和 PSP 控制器的管理。`scripts/analysis/test_movie_wait_skip.py` 已纳入统一验收及 Shiori 打包检查，对照原版 x86 的 192 组实际执行结果。
 
 2026-12-05：历史重绘按原脚本的逐行 `CONSOLE_WROTE` 回调提交可见文字，修复《琉璃交错》从日志返回正文消失。`scripts/analysis/test_ruri_history_return.py` 已纳入统一验收，使用真实原生像素对比并覆盖日志入口、快捷键、连续进出和继续翻页；测试在电脑后台执行。
@@ -34,6 +42,8 @@
   - 支持作为 **TyranorNext** 的第三方运行时模块被直接调用启动（包名 `com.tyranor.runtime.majiro`）。
 
 ## 项目目录
+
+- 2026-12-10 存档职责与文件开销优化：`player/runtime/majiro_save.lua` 写入 `storage_format=4`，当前系统变量和注册表只由系统档持有，已读信息仅保留系统档尚未覆盖的旧槽标记；小图形页合并为有界批次，仍保存完整回看及必要动态像素。原格式 3 在正常维护中逐槽原子迁移。`scripts/analysis/test_save_slot_compaction.py` 验证 Lua 5.1／LuaJIT 冷读、共享数组、500 条回看、系统值保持、旧槽独有标记、失败迁移及复制删除；已接入集中验收、模块和 Shiori／独立版构建。工作区 `reports/save_structure_20261210.*` 保存真实原版结构与 500 页对照；本轮只更新源码，没有重打安装包。
 
 - `resources/font/`：原生像素与存档回归使用的 `SourceHanSansSC-Regular.otf` 及许可证。2026-12-08 从工作区 `port-restoration/project/resources/font/` 恢复缺失依赖并核对字节；来源与摘要见工作区 `archive/2026-12/20261208_cs2_transition_repair/20261208_font_dependency_restore.json`。
 - 2026-12-07 存档／性能审查：`player/core/page_checkpoint.hpp` 和 `majiro_save.lua` 使用按画页／像素位置推进的有界导出，正常多画页存档不再受单次导出 16 MiB 上限阻塞；每条数据命令继续保留原有限制，旧存档的 L／R／B 编码保持可读。`scripts/analysis/test_pixel_checkpoint_stream.py` 对 19.7 MB 场景执行桌面／Android 共用实现对拍，并在 Lua 5.1／LuaJIT 中冷启动读档后继续执行，已纳入集中验收和 Shiori 正式构建。

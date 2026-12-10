@@ -328,6 +328,7 @@ def main():
       local HOST={audio=function(action,spec)assert(action=='stop');stops=stops+1 end,
         movie=function()end,translation=function()end}
       local online,options=nil,{}
+      _G.save_maintenance={close=function()end}
       local install=assert(loadstring('return function(system,vm,HOST,options,online)\\n'..
         SHUTDOWN_SOURCE..'\\nreturn PLAYER_SHUTDOWN end'))()
       local stop=install(system,vm,HOST,options,online)

@@ -58,6 +58,7 @@ class Replay(RuriSession):
           local submitted_frames,last_flush=0,0
           local last_invalidation_state
           local section_cache_limit=12
+          local save_maintenance={step=function()end}
           local complete_presents=function()end
           local record_present=function(generation)system.presented(generation)end
           local update_online,update_instruction_hook=function()end,function()end

@@ -52,7 +52,7 @@ def fixture(legacy_stride=False):
         object_key=function(self,id)return id end,
         accepts_identity=function(self,id)return id==index.identity end,
         exists=function()return false end,path=function(name)return name end,
-        commit=function()end,collect=function()end,objects=objects,index=index}
+        commit=function(self,candidate) index=candidate end,collect=function()end,objects=objects,index=index}
     """)
     options = lua.table_from({
         "names": module("resources/scripts/syscall_names.lua"), "source_identity": "a"*64,
@@ -120,7 +120,7 @@ def run():
         transport["commit_hook"] = lambda: script.__setitem__("source_sha256", "c"*64)
         call("$do_extload") if external else call("$do_load", 101)
         generation = system["state"]["media"]["channels"]["music"]["generation"]
-        assert generation == 91
+        assert generation == 91, generation
         assert vm["waiting"]["generation"] == generation
         assert vm["frame"](vm)["on_return"]["waiting"]["generation"] == generation
         assert vm["threads"][2]["waiting"]["generation"] == 6

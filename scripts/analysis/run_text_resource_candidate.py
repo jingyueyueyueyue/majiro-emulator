@@ -39,7 +39,7 @@ def run(label, args, folder, *, env=None, expected=0, timeout=180):
         json.dumps({"elapsed_seconds": round(time.perf_counter()-began, 4)}), encoding="ascii")
     if result.returncode != expected:
         raise RuntimeError(label + " failed; see " + str(folder / ("20261111_" + label + ".log")))
-    return result.stdout.decode("utf8")
+    return result.stdout.decode("utf8", errors="replace")
 
 
 def native_build(formal, folder):

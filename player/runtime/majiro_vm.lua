@@ -542,7 +542,14 @@ function VM:load(name)
   -- The host resolves CP932/fullwidth case aliases to the archive's name.
   -- Reuse that script object before registering callbacks/functions again.
   if self.scripts[script.name]then return self.scripts[script.name]end
-  if not script.positions then script.positions=code_positions(script.code)end
+  local position_meta=script.positions and getmetatable(script.positions)
+  if not script.positions or(script.compact_native_bytes and
+      (type(position_meta)~='table'or type(position_meta.__index)~='function'))then
+    -- Save restore stages native scripts through the data-only snapshot clone.
+    -- That clone intentionally drops metatables, including the native compact
+    -- offset index. Rebuild the index instead of trusting its partial raw cache.
+    script.positions=code_positions(script.code)
+  end
   local directory=function_directory(script)
   local source=self.function_source_by_name[script.name]
   if not source then

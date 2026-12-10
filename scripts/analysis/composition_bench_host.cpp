@@ -27,6 +27,10 @@ extern "C" __declspec(dllexport) void bench_install() {
     };
     install_frame_cache(host);
     host.load = [](const std::string&, bool) { return input; };
+    host.display_list = [](const majiro::render::DisplayList& list) {
+        frame = majiro::render::materialize(list);
+        return true;
+    };
     majiro::pixels::install(std::move(host));
 }
 

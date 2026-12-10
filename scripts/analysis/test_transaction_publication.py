@@ -41,10 +41,12 @@ def gate(runtime, source):
       local tick_budget_seconds,tick_hard_budget_seconds=0.010,0.032
       local submitted_frames,last_flush=0,0
       local section_cache_limit=12
+      local save_maintenance={step=function()end}
       local update_online,update_instruction_hook,complete_presents,record_present=
         function()end,function()end,function()end,function()end
       local vm={status='waiting',steps=0,section_script_count=0,run=function()end,frame=function()end}
       local system={state=STATE,poll=function()end,dialogs={active=function()return false end},
+        saves={flush=function()end,maintenance_step=function()end},
         sprites={update=function()METRICS.sprites=METRICS.sprites+1 end,present_rows=function()return ''end},
         screen={present=function()return 'presentview 1 0 0 0 screen\n'end},presented=function()end}
     '''

@@ -34,6 +34,7 @@ def main():
           local submitted_frames,last_flush=0,0
           local section_cache_limit=12
           local online=nil
+          local save_maintenance={step=function()end}
           local update_online=function()end
           local complete_presents=function()end
           local update_instruction_hook=function()end
@@ -44,6 +45,7 @@ def main():
             end,frame=function()end}
           local present_cache={ids={},entries={}}
           local system={state=STATE,poll=function()end,
+            saves={flush=function()end,maintenance_step=function()end},
             dialogs={active=function()return false end},sprites={update=function()end,
               present_rows=function(front)return SPRITE_MODULE.present_rows(STATE,front,present_cache)end},
             screen={present=function()return 'presentview 1 0 0 0 screen\\n'end},

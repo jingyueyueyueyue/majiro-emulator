@@ -23,6 +23,8 @@ def main():
     args=parser.parse_args()
     subprocess.run([sys.executable,"-B","-X","utf8",
                     str(ROOT/"scripts/analysis/test_save_maintenance.py")],cwd=ROOT,check=True)
+    subprocess.run([sys.executable,"-B","-X","utf8",
+                    str(ROOT/"scripts/analysis/test_save_slot_compaction.py")],cwd=ROOT,check=True)
     tools = read_json(ROOT / "reports/android_toolchain.json")
     native = read_json(ROOT / "reports/player_core_build.json")
     if tools["status"] != "ready" or native["android"] != "cross_compiled":

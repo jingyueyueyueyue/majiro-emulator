@@ -358,7 +358,7 @@ def main():
         result = subprocess.run(argv, capture_output=True, timeout=120, cwd=folder, env=env)
         (folder / (name + ".log")).write_bytes(result.stdout + result.stderr)
         assert result.returncode == 0, (name, result.stdout.decode("utf8", "replace"), result.stderr.decode("utf8", "replace"))
-        return result.stdout.decode("utf8")
+        return result.stdout.decode("utf8", "replace")
 
     try:
         run("java_compile", [str(java / "javac.exe"), "-encoding", "UTF-8", "-d", str(classes), str(fixture),

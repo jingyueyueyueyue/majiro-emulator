@@ -298,9 +298,10 @@ function M.install(define,state,options,providers,graphics)
   end
   local function graphics_objects(commands,pause)
     local objects={}
-    -- An object ends at an allocation/page boundary, so inserting a new page
-    -- cannot shift all following chunks. Shared objects implement base+delta
-    -- without a slot depending on another slot's continued existence.
+    -- Keep useful page boundaries, but collect small pages into at least 4 KiB
+    -- of commands. A separate filesystem file/hash descriptor for every tiny
+    -- page costs more than the page itself on Android. Large pages retain the
+    -- established boundaries and every slot remains independently readable.
     local segment={};local bytes=6
     local function flush()
       command_batches(segment,function(batch)objects[#objects+1]=store:put(batch)end)
@@ -309,7 +310,8 @@ function M.install(define,state,options,providers,graphics)
     end
     for _,command in ipairs(commands)do
       local op=command:match('^(%S+)')
-      if #segment>0 and(op=='create'or op=='load'or op=='load8'or op=='page_state'or bytes+#command+16>28000)then flush()end
+      local boundary=op=='create'or op=='load'or op=='load8'or op=='page_state'
+      if #segment>0 and(boundary and bytes>=4096 or bytes+#command+16>28000)then flush()end
       segment[#segment+1]=command;bytes=bytes+#command+16
     end
     flush()
@@ -343,17 +345,37 @@ function M.install(define,state,options,providers,graphics)
       progress=codec.clone(state.progress),preference_tokens=tokens,
       persistent_globals=codec.clone(vm.globals[0])}
   end
+  local function storage_packet(point,system_profile)
+    local data=codec.clone{schema=point.schema,identity=point.identity,clock=point.clock,
+      wall_clock=point.wall_clock,vm=point.vm,state=point.state,archives=point.archives}
+    -- Native story slots and system data have different owners. Restore always
+    -- reinstalls the current registry and persistent globals, so their obsolete
+    -- per-slot copies are never consumed. Replace only these graph edges: a
+    -- local/frame alias to an old array still keeps its complete saved value.
+    data.state.registry={};data.vm.globals[0]={}
+    local progress=options.modules('runtime/majiro_progress.lua')
+    local saved=data.state.progress
+    local current=system_profile and system_profile.progress
+    -- Remove only marks already present in the atomically published system
+    -- profile. Keep unknown fields and slot-only legacy marks; restore merges
+    -- the current system marks after installing the slot, as before.
+    for _,field in ipairs{'pictures','native_pictures','read','lines','scripts'}do
+      local marks=current and current[field]
+      if type(marks)=='table'and type(saved[field])=='table'then
+        for name in pairs(saved[field])do if marks[name]~=nil then saved[field][name]=nil end end
+      end
+    end
+    data.state.progress=progress.pack(saved);data.progress_format=1
+    data.state.missing_picture_queries=nil
+    return data
+  end
   local function save(vm,args)
     assert(#args==1)
     if not checkpoint then vm:fail('no source save point is available')end
     if not store then vm:fail('persistent save storage is unavailable')end
     local slot=key(args[1])
-    local data={schema=checkpoint.schema,identity=checkpoint.identity,clock=checkpoint.clock,
-      wall_clock=checkpoint.wall_clock,
-      vm=checkpoint.vm,state=checkpoint.state,archives=checkpoint.archives}
-    data=codec.clone(data)
-    data.state.progress=options.modules('runtime/majiro_progress.lua').pack(data.state.progress)
-    data.progress_format=1
+    local system_profile=profile(vm)
+    local data=storage_packet(checkpoint,system_profile)
     local object=store:put(codec.encode(data))
     local graphic_objects=graphics_objects(storage_graphics(checkpoint))
     local thumbnail='thumb_'..store:object_key(object)..'.png'
@@ -366,10 +388,10 @@ function M.install(define,state,options,providers,graphics)
     local time=options.wall_time and options.wall_time()or os.date('%Y/%m/%d %H:%M:%S')
     local candidate=codec.clone(index)
     candidate.slots[slot]={time=time,info=checkpoint.state.savepoint.label,snapshot=object,
-      storage_format=3,
+      storage_format=4,
       graphics=graphic_objects,thumbnail=page and thumbnail or nil,
       thumbnail_width=page and page.width,thumbnail_height=page and page.height}
-    candidate.profile=profile(vm)
+    candidate.profile=system_profile
     publish(candidate);store:collect(old,index)
     state.persist_dirty=false;state.last_saved_slot=slot
     return 0
@@ -788,23 +810,29 @@ function M.install(define,state,options,providers,graphics)
     table.sort(names)
     for _,name in ipairs(names)do
       local old=codec.clone(index.slots[name])
-      if old and old.storage_format~=3 then
+      if old and old.storage_format~=4 then
         local packet=codec.decode(store:get(old.snapshot))
         assert(packet.schema==1 and store:accepts_identity(packet.identity),'migration identity mismatch')
         assert(type(packet.state)=='table'and type(packet.state.pages)=='table','migration state is invalid')
         local commands=read_graphics(old.graphics,coroutine.yield)
-        local optimized,reconstructed=storage_recipe(commands,packet.state.pages)
-        if not reconstructed then retained_pixels=retained_pixels+1 end
+        local optimized=commands
+        if old.storage_format~=3 then
+          local reconstructed
+          optimized,reconstructed=storage_recipe(commands,packet.state.pages)
+          if not reconstructed then retained_pixels=retained_pixels+1 end
+        end
         local next_slot=codec.clone(old)
         next_slot.graphics=graphics_objects(optimized,coroutine.yield)
-        if packet.progress_format~=1 then
-          packet.state.progress=options.modules('runtime/majiro_progress.lua').pack(packet.state.progress)
-          packet.progress_format=1
+        -- Decode packed progress before projection. The original packet stays
+        -- intact until the replacement objects and index have been verified.
+        if packet.progress_format==1 then
+          packet.state.progress=options.modules('runtime/majiro_progress.lua').unpack(packet.state.progress)
+          packet.progress_format=nil
         end
-        packet.state.missing_picture_queries=nil
+        packet=storage_packet(packet,index.profile)
         local data=codec.encode(packet);next_slot.snapshot=store:put(data)
         assert(store:get(next_slot.snapshot)==data,'migration snapshot verification failed')
-        next_slot.storage_format=3
+        next_slot.storage_format=4
         if codec.encode(index.slots[name])==codec.encode(old)then
           local candidate=codec.clone(index);candidate.slots[name]=next_slot;publish(candidate)
           upgraded_slots=upgraded_slots+1

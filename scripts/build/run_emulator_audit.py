@@ -17,6 +17,10 @@ from run_emulator_host_audit import CASES as HOST_SUITES
 EXTRA_SUITES = (
     "test_init_lookup",
     "test_save_maintenance",
+    "test_save_slot_compaction",
+    "test_sprite_negative_transparency",
+    "test_page_dimension_normalization",
+    "test_sumire_checkpoint_positions",
     "test_legacy_menu_function",
     "test_formats", "test_player_core", "test_player_images", "test_vm",
     "test_branch4", "test_array_indices", "test_script_filename_aliases",
@@ -39,6 +43,7 @@ EXTRA_SUITES = (
     "test_screen_present", "test_pixel_command", "test_page_checkpoint_encoding", "test_pixel_checkpoint_stream",
     "test_present_pipeline", "test_active_thread_scheduling", "test_engine_stream",
     "test_pixel_effects",
+    "test_modify_inplace",
     "test_native_vm", "test_shiori_runtime_boot", "test_video_shared_texture", "test_gles_integer",
     "test_render_pipeline_recovery",
     "test_transaction_publication", "test_present_delivery", "test_deferred_followup",

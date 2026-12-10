@@ -147,7 +147,7 @@ BOOT_STUBS = {
         invoke=function()error('unexpected syscall in boot budget fixture')end,
         poll=function()end,dialogs={active=function()return false end},
         sprites={update=function()end},next_wake=function()return 1 end,
-        saves={flush=function()end}}end}""",
+        saves={flush=function()end,maintenance_step=function()end}}end}""",
     "runtime/majiro_vm.lua": """local VM=REAL_VM
       return {new=function(options)BOOT_VM=VM.new(options);return BOOT_VM end}""",
 }

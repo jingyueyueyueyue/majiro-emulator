@@ -33,11 +33,11 @@ def stream(native):
         if page==0:return result,maximum,total
 
 
-def fixture(kind,native,files,asset=None):
+def fixture(kind,native,files,asset=None,runtime=None):
     lua=import_module('lupa.'+kind).LuaRuntime(unpack_returned_tuples=True)
     clock={'ms':0}
     def module(name):
-        path=player_path(name)
+        path=Path(runtime)/Path(name).name if runtime and name.startswith('runtime/')else player_path(name)
         return lua.execute(path.read_text('utf8'))
     def host(request):
         if request.startswith('sha256\n'):
@@ -142,7 +142,7 @@ def run():
             call('$save_point');assert call('$do_save',1)==0
             expected=stream(native)[0]
             record=system['state']['save_catalog']['slot_00001']
-            assert record['storage_format']==3
+            assert record['storage_format']==4
             commands=stored_commands(store,record)
             if mutate:
                 assert any(value.startswith('page_pixels ')for value in commands)
@@ -168,7 +168,7 @@ def run():
                 else:raise AssertionError('save migration exceeded its step budget')
                 record=system['state']['save_catalog']['slot_00001']
                 commands=stored_commands(store,record)
-                assert record['storage_format']==3
+                assert record['storage_format']==4
                 assert not any(value.startswith(('page_pixels ','page_state '))for value in commands)
                 packet=store['codec']['decode'](store['get'](store,record['snapshot']))
                 assert packet['progress_format']==1 and packet['state']['missing_picture_queries']is None

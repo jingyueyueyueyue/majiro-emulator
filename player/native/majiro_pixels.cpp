@@ -468,7 +468,7 @@ static void composite(Page& destination,const Page& source,int sx,int sy,int w,i
                     continue;
                 }
                 const int transparency=(has_mask?255-alpha:0)+anti;
-                if(transparency>=255||(has_mask&&anti>0&&transparency>=254))continue;
+                if(transparency>=255||(has_mask&&anti!=0&&transparency>=254))continue;
                 if(transparency==0){std::memcpy(out,color,4);out[3]=alpha;continue;}
                 for(int c=0;c<3;++c)out[c]=uint8_t(
                     (out[c]*(transparency+1)+color[c]*(256-transparency))>>8);
@@ -480,6 +480,7 @@ static void composite(Page& destination,const Page& source,int sx,int sy,int w,i
     const double radians=angle*3.14159265358979323846/180.0;
     const double cs=std::cos(radians),sn=std::sin(radians);
     const double origin_x=centered?w/2.0:0,origin_y=centered?h/2.0:0;
+    const bool axis_aligned=angle==0;
     double min_x=1e30,max_x=-1e30,min_y=1e30,max_y=-1e30;
     for(int yy:{0,h})for(int xx:{0,w}){
         const double u=(xx-origin_x)*xs,v=(yy-origin_y)*ys;
@@ -492,34 +493,53 @@ static void composite(Page& destination,const Page& source,int sx,int sy,int w,i
     int top=int(std::max(0.0,std::floor(min_y))),bottom=int(std::min(double(destination.h),std::ceil(max_y)));
     left=std::max(left,clipx);right=int(std::min(int64_t(right),int64_t(clipx)+clipw));
     top=std::max(top,clipy);bottom=int(std::min(int64_t(bottom),int64_t(clipy)+cliph));
-    for(int dy=top;dy<bottom;++dy)for(int dx=left;dx<right;++dx){
-        const double rx=dx+0.5-x,ry=dy+0.5-y;
-        const double u=(cs*rx+sn*ry)/xs+origin_x,v=(-sn*rx+cs*ry)/ys+origin_y;
-        if(u<0||v<0||u>=w||v>=h)continue;
-        int64_t px=int64_t(sx)+int64_t(std::floor(u)),py=int64_t(sy)+int64_t(std::floor(v));
-        if(px<0||py<0||px>=source.w||py>=source.h)continue;
-        const size_t from=(size_t(py)*source.w+px)*4,to=(size_t(dy)*destination.w+dx)*4;
-        uint8_t color[4];
-        if(source.depth==8){
-            uint32_t p=source.palette[source.rgba[from]];
-            color[0]=uint8_t(p>>16);color[1]=uint8_t(p>>8);color[2]=uint8_t(p);color[3]=255;
-        }else for(int c=0;c<4;++c)color[c]=source.rgba[from+c];
-        if(blend_mode(destination.rgba.data()+to,color))continue;
-        if(raw){
-            color[3]=mask_pixels?uint8_t(255-mask_pixels[from]):source.rgba[from+3];
-            std::memcpy(destination.rgba.data()+to,color,4);
-            if(destination.antidata){
-                auto& mask=get(destination.antidata);
-                mask.rgba[to]=mask.rgba[to+1]=mask.rgba[to+2]=uint8_t(255-color[3]);
-            }
-            continue;
+    for(int dy=top;dy<bottom;++dy){
+        int64_t axis_py=0;
+        if(axis_aligned){
+            const double ry=dy+0.5-y;
+            const double v=ry/ys+origin_y;
+            if(v<0||v>=h)continue;
+            axis_py=int64_t(sy)+int64_t(std::floor(v));
+            if(axis_py<0||axis_py>=source.h)continue;
         }
-        const int mask=has_mask?(mask_pixels?mask_pixels[from]:255-source.rgba[from+3]):0;
-        const int transparency=mask+anti;
-        if(transparency>=255||(has_mask&&anti>0&&transparency>=254))continue;
-        if(transparency==0){std::memcpy(destination.rgba.data()+to,color,4);continue;}
-        for(int c=0;c<4;++c)destination.rgba[to+c]=uint8_t(
-            (destination.rgba[to+c]*(transparency+1)+color[c]*(256-transparency))>>8);
+        for(int dx=left;dx<right;++dx){
+            const double rx=dx+0.5-x;
+            double u;int64_t px,py;
+            if(axis_aligned){
+                u=rx/xs+origin_x;
+                if(u<0||u>=w)continue;
+                px=int64_t(sx)+int64_t(std::floor(u));py=axis_py;
+            }else{
+                const double ry=dy+0.5-y;
+                const double v=(-sn*rx+cs*ry)/ys+origin_y;
+                u=(cs*rx+sn*ry)/xs+origin_x;
+                if(u<0||v<0||u>=w||v>=h)continue;
+                px=int64_t(sx)+int64_t(std::floor(u));py=int64_t(sy)+int64_t(std::floor(v));
+            }
+            if(px<0||py<0||px>=source.w||py>=source.h)continue;
+            const size_t from=(size_t(py)*source.w+px)*4,to=(size_t(dy)*destination.w+dx)*4;
+            uint8_t color[4];
+            if(source.depth==8){
+                uint32_t p=source.palette[source.rgba[from]];
+                color[0]=uint8_t(p>>16);color[1]=uint8_t(p>>8);color[2]=uint8_t(p);color[3]=255;
+            }else for(int c=0;c<4;++c)color[c]=source.rgba[from+c];
+            if(blend_mode(destination.rgba.data()+to,color))continue;
+            if(raw){
+                color[3]=mask_pixels?uint8_t(255-mask_pixels[from]):source.rgba[from+3];
+                std::memcpy(destination.rgba.data()+to,color,4);
+                if(destination.antidata){
+                    auto& mask=get(destination.antidata);
+                    mask.rgba[to]=mask.rgba[to+1]=mask.rgba[to+2]=uint8_t(255-color[3]);
+                }
+                continue;
+            }
+            const int mask=has_mask?(mask_pixels?mask_pixels[from]:255-source.rgba[from+3]):0;
+            const int transparency=mask+anti;
+            if(transparency>=255||(has_mask&&anti!=0&&transparency>=254))continue;
+            if(transparency==0){std::memcpy(destination.rgba.data()+to,color,4);continue;}
+            for(int c=0;c<4;++c)destination.rgba[to+c]=uint8_t(
+                (destination.rgba[to+c]*(transparency+1)+color[c]*(256-transparency))>>8);
+        }
     }
 }
 static std::string path_arg(std::istream& in) {
@@ -1789,6 +1809,9 @@ static std::string run(const std::string& request) {
             "modify arguments");
         require(std::isfinite(angle)&&std::isfinite(xs)&&std::isfinite(ys)&&std::abs(xs)<=3.4028234663852886e38&&
             std::abs(ys)<=3.4028234663852886e38&&dw>=0&&dh>=0&&dw<=32768&&dh<=32768,"modify bounds");
+        const bool inplace_identity=source==dest&&sx==dx&&sy==dy&&sw==dw&&sh==dh&&xs==1&&ys==1&&
+            std::fmod(angle,360.0)==0&&get(dest).depth==32&&!get(dest).antidata;
+        if(inplace_identity)return "OK";
         std::optional<Page> snapshot;
         const Page& frozen=blit_source(source,dest,snapshot);
         auto& destination=get(dest);
@@ -1834,8 +1857,11 @@ static std::string run(const std::string& request) {
         int dest,page,sx,sy,w,h,anti,centered;double x,y,xs,ys,angle;
         require(bool(in>>dest>>page>>sx>>sy>>w>>h>>x>>y>>xs>>ys>>angle>>anti>>centered),
             "paste sprite arguments");
+        // SUMIRE uses sprite_tl_set(-1) while composing its save thumbnail.
+        // Preserve the original signed blend weights; clamping to 0 changes
+        // masked edge pixels. Negative values use the scalar compositor.
         require(std::isfinite(x)&&std::isfinite(y)&&std::isfinite(xs)&&std::isfinite(ys)&&
-            std::isfinite(angle)&&std::abs(xs)<=3.4028234663852886e38&&std::abs(ys)<=3.4028234663852886e38&&anti>=0&&anti<=255,
+            std::isfinite(angle)&&std::abs(xs)<=3.4028234663852886e38&&std::abs(ys)<=3.4028234663852886e38&&anti>=-1&&anti<=255,
             "paste geometry bounds");
         std::optional<Page> snapshot;
         const Page& source=blit_source(page,dest,snapshot);
