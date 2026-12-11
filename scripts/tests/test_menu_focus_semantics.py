@@ -14,6 +14,63 @@ BASE = ROOT / "player/runtime"
 FIXED = BASE / "majiro_input.lua"
 
 CASES = {
+    "legacy_save_input_restore_keeps_pointer_sampling_valid": """
+        setarea(1);setarea(2)
+        poll({x=12,y=15});check()
+        -- Production restore replaces fields in the captured input table.
+        -- Older saves have no pointer-generation field.
+        local old={x=12,y=15,pressed={},down={},buttons=0,
+          held_buttons=0,debounce_mask=0,debounce_remaining=0,last_click=-100000}
+        for key in pairs(state.input)do state.input[key]=nil end
+        for key,value in pairs(old)do state.input[key]=value end
+        poll({x=45,y=15,buttons=1});check();check()
+        assert(state.input.buttons==0 and calls[#calls].offset==21)
+        calls={};poll({pressed={[38]=true}});check();check();calls={}
+        for _=1,20 do poll({});check() end
+        assert(#calls==0 and thread.areas[1].inside,'old save resurrected navigation')
+    """,
+    "one_arrow_edge_cannot_cycle_menu_without_more_input": """
+        setarea(1);setarea(2);thread.area_focus=1
+        poll({pressed={[40]=true},down={[40]=true}});check()
+        assert(thread.area_focus==2 and #calls==1)
+        calls={}
+        poll({pressed={},down={}})
+        for _=1,30 do check() end
+        assert(#calls==0,'released arrow replayed menu callbacks')
+        assert(thread.area_focus==2 and thread.areas[2].inside)
+        assert(call('$kb_read',{40})==0,'menu navigation did not consume its edge')
+    """,
+    "keyboard_handoff_keeps_target_across_leave_callback": """
+        setarea(1);setarea(2)
+        poll({x=12,y=15});check();calls={}
+        poll({pressed={[40]=true}});check()
+        assert(#calls==1 and calls[1].offset==30)
+        calls={};check()
+        assert(#calls==1 and calls[1].offset==11,'keyboard target lost after leave')
+        calls={};poll({});check()
+        assert(#calls==0 and thread.areas[2].inside,'stationary pointer stole keyboard focus')
+        poll({x=13,y=15});check()
+        assert(#calls==1 and calls[1].offset==31,'fresh pointer did not regain focus')
+        calls={};check()
+        assert(#calls==1 and calls[1].offset==10)
+    """,
+    "all_direction_edges_are_consumed_once": """
+        for _,key in ipairs{37,38,39,40}do
+          call('$areaevent_reset',{});setarea(1);setarea(2)
+          poll({pressed={[key]=true}});check()
+          local target=thread.area_focus
+          calls={}
+          for _=1,12 do check() end
+          assert(#calls==0 and thread.area_focus==target,'direction edge replayed')
+        end
+    """,
+    "pointer_click_reclaims_keyboard_focus_without_motion": """
+        setarea(1);setarea(2);poll({x=12,y=15});check()
+        poll({pressed={[40]=true}});check();check();calls={}
+        poll({x=12,y=15,buttons=1});check();check()
+        assert(thread.area_focus==1 and state.input.buttons==0)
+        assert(calls[#calls].offset==20,'stationary pointer click confirmed keyboard item')
+    """,
     "duplicate_hover_hash_uses_first_source_entry": """
         setarea(1)
         script.functions[#script.functions+1]={100,999}

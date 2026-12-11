@@ -3,6 +3,9 @@ local M={}
 function M.install(define,state,options,screen)
   local input={x=100000,y=100000,pressed={},down={},buttons=0,debounce_mask=0,
     debounce_remaining=0,last_click=-100000}
+  -- Host pointer activity is transient. Save restoration replaces input's
+  -- fields in place, and legacy saves cannot supply this session counter.
+  local pointer_generation=0
   state.input=input
   -- Explicit PSP host extension, not a stock Majiro syscall. Field0 freezes
   -- one complete native sample; subsequent fields never consume kb_read or
@@ -89,7 +92,7 @@ function M.install(define,state,options,screen)
   end
   define('$areaevent_reset',function(vm,args)
     assert(#args==0)
-    local t=areas(vm);t.areas={};t.area_defaults={};t.area_focus=nil;return 0
+    local t=areas(vm);t.areas={};t.area_defaults={};t.area_focus=nil;t.area_keyboard_pointer=nil;return 0
   end)
   define('$areaevent_offs',function(vm,args)
     assert(#args==2 and type(args[1])=='number'and type(args[2])=='number')
@@ -130,11 +133,21 @@ function M.install(define,state,options,screen)
     local count,focus=#t.areas,t.area_focus
     if type(focus)~='number'or focus%1~=0 or focus<1 or focus>count then focus=nil end
     if count>0 then
+      -- Keyboard selection remains the target across the separate leave and
+      -- enter checks. Only fresh pointer activity takes ownership back.
+      if focus and t.area_keyboard_pointer==pointer_generation then active=focus end
       if input.pressed[38] or input.pressed[37] then
         active=((focus or 1)-2)%count+1
+        t.area_keyboard_pointer=pointer_generation
       elseif input.pressed[40] or input.pressed[39] then
         active=(focus or 0)%count+1
-      elseif input.pressed[13] then active=focus or 1 end
+        t.area_keyboard_pointer=pointer_generation
+      elseif input.pressed[13] then
+        active=focus or 1;t.area_keyboard_pointer=pointer_generation
+      end
+      -- pressed is an edge mailbox, not the current held state. Leaving an
+      -- arrow here replays it on every source menu check after key release.
+      input.pressed[37],input.pressed[38],input.pressed[39],input.pressed[40]=nil,nil,nil,nil
     end
     t.area_focus=active or focus
     local function queue(area,slot)
@@ -293,6 +306,7 @@ function M.install(define,state,options,screen)
     if state.platform_sample then state.platform_sample(event)end
     local next_x,next_y=event.x or physical_x,event.y or physical_y
     local moved=next_x~=physical_x or next_y~=physical_y
+    if moved or (event.buttons or 0)~=0 then pointer_generation=pointer_generation+1 end
     local activity=event.input_activity or 0
     if event.input_activity==nil then
       for _,pressed in pairs(event.pressed or{})do if pressed then activity=activity+1 end end

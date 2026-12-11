@@ -1,5 +1,7 @@
 # Majiro 模拟器
 
+2026-12-11 菜单输入：`areaevent_check` 处理方向键时消费该次按下边沿，选中目标在离开／进入两个回调之间保持，直到新的指针移动或点击接管。修复方向键松开后仍循环切换按钮、预览闪烁并连续播放菜单提示音的问题。回归合并至 `scripts/tests/test_menu_focus_semantics.py`，并由 `test_compact_area_callbacks.py` 在 Lua 5.1／LuaJIT 上校验，接入现有集中验收和 Shiori 正式打包门禁。
+
 2026-12-10 转场性能：`modify` 对同页、同坐标、1:1 原尺寸、无旋转的 32 位无蒙版恒等请求跳过整页快照，GPU 分派不再为这种无像素变化的请求物化显示列表；零旋转仿射合成将纵向逆映射与源行边界提升到行外，保留原除法、`floor` 和混合顺序。`scripts/tests/test_modify_inplace.py` 以禁用快速路径的同一生成物为基线，覆盖恒等、独立双页、蒙版、透明度和 GPU 物化对拍，并按 SUMIRE `transit.mjo@0x1b6/0x3b2` 的真实跨页缩放形状记录前后中位数与 P95，已纳入集中验收和 Shiori 构建。结果为桌面微基准，不冒充 Android 实机帧率。
 
 2026-12-10 SUMIRE 读档：无元表存档克隆会丢失紧凑脚本的 `positions` 惰性索引，恢复 checkpoint 前现在重建完整偏移表，避免 `chat.mjo` 的 `checkpoint source position missing`。`scripts/tests/test_sumire_checkpoint_positions.py` 使用真实 SUMIRE 字节码在 Lua 5.1／LuaJIT 双路径重放，已纳入集中验收和 Shiori 构建。
