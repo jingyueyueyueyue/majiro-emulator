@@ -17,5 +17,6 @@ void push_script(lua_State* lua, const std::string& name, const std::vector<uint
                  const std::function<std::string(const std::vector<uint8_t>&)>& decode);
 // Producer-thread Lua binding: (vm, maximum_instructions) -> consumed.
 // Stops before unsupported instructions, callbacks and mutable patch bytecode.
+// A native line instruction may publish its state, run line_changed, then end the batch.
 int native_vm_run(lua_State* lua);
 }

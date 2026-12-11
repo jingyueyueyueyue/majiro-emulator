@@ -1,6 +1,28 @@
 -- Source text/proc/ctrl instructions and page-control events.
 local M={}
+function M.width_cache(options)
+  local display_encoder,base_encoder
+  local cache,count={},0
+  local function measure(char,encode)
+    local encoded=encode and encode(char)or char
+    return #encoded==1 and 1 or 2
+  end
+  return function(char)
+    local display,base=options.display_bytes,options.cp932
+    local encode=display or base
+    if options.text_width_cache==false then return measure(char,encode)end
+    if display~=display_encoder or base~=base_encoder then
+      display_encoder,base_encoder=display,base;cache={};count=0
+    end
+    local cached=cache[char]
+    if cached then return cached end
+    local cells=measure(char,encode)
+    if count<4096 then cache[char]=cells;count=count+1 end
+    return cells
+  end
+end
 function M.install(state,options,emit,providers)
+  local char_width=options.text_width or M.width_cache(options)
   state.text_buffer=''
   local profile=options.text_controls or{}
   local style_fields={'x','y','font','font_spec','configuration','color','shadow',
@@ -94,9 +116,7 @@ function M.install(state,options,emit,providers)
       end
       local part,steps,consumed='',{},0
       for char in state.text_buffer:gmatch('[%z\1-\127\194-\244][\128-\191]*')do
-        local encode=options.display_bytes or options.cp932
-        local encoded=encode and encode(char)or char
-        local advance=(font[3]or 12)*(#encoded==1 and 1 or 2)
+        local advance=(font[3]or 12)*char_width(char)
         local area=console.configuration
         if area and console.x>area[2]and console.x+advance>area[2]+area[4]then
           break

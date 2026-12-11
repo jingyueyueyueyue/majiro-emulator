@@ -207,6 +207,8 @@ function M.new(options)
     dispatch=dispatch,
     loader=options.loader,opcodes=options.opcodes,syscall=options.syscall,
     native_run=options.native_run,
+    native_line=options.native_line,
+    capture_syscall=options.capture_syscall==true,
     transaction_active=options.transaction_active,
     after_init=options.after_init,
     restart_on_return=options.restart_on_return,
@@ -1187,7 +1189,7 @@ function VM:step()
       end
       self.syscall_counts[key]=(self.syscall_counts[key] or 0)+1
     end
-    self.last_syscall={hash=row[3],args=args,opcode=name}
+    if self.capture_syscall then self.last_syscall={hash=row[3],args=args,opcode=name}end
     local value,deferred,kind=self.syscall(self,row[3],args,name=='syscall')
     if name=='syscall' and not deferred then self:push(value,kind) end
   elseif name=='br' then self:jump(row[3])

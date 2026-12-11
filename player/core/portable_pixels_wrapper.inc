@@ -66,12 +66,13 @@ static void png(Page& page, const std::string& path) {
     const auto* output=&page.rgba;
     if(page.depth==8||page.antidata){
         rgba=page.rgba;
+        const Page* mask=loop_mask(page);
         for(size_t at=0;at<rgba.size();at+=4){
             if(page.depth==8){
                 const auto color=page.palette[page.rgba[at]];
                 rgba[at]=uint8_t(color>>16);rgba[at+1]=uint8_t(color>>8);
                 rgba[at+2]=uint8_t(color);rgba[at+3]=255;
-            }else rgba[at+3]=alpha_at(page,at/4);
+            }else rgba[at+3]=alpha_at(page,mask,at/4);
         }
         output=&rgba;
     }
@@ -235,9 +236,10 @@ std::vector<uint32_t> rgba_texture(int page,int width,int height){
     const auto& source=get(page);
     require(source.depth==32&&width>0&&height>0&&width<=source.w&&height<=source.h,"texture cache bounds");
     std::vector<uint32_t> result(size_t(width)*height);
+    const Page* mask=loop_mask(source);
     for(int y=0;y<height;++y)for(int x=0;x<width;++x){const auto at=(size_t(y)*source.w+x)*4;
         result[size_t(y)*width+x]=source.rgba[at]|uint32_t(source.rgba[at+1])<<8|uint32_t(source.rgba[at+2])<<16|
-            uint32_t(alpha_at(source,at/4))<<24;}
+            uint32_t(alpha_at(source,mask,at/4))<<24;}
     return result;
 }
 void fill_triangle_fan(int destination,int scale,TriangleVertex center,
@@ -281,8 +283,42 @@ std::string command_typed(const std::string& operation,const int64_t* values,siz
             operation=="fill"||operation=="mulfill"?6:operation=="extfill"?7:0;
         require(expected&&count==expected&&values,"structured graphics arguments");
         if(gpu_enabled) {
-            // Deferred GPU replay retains text commands. Preserve its existing
-            // barrier/replay semantics while the CPU path borrows typed values.
+#ifndef MAJIRO_PIXELS_DISABLE_C6
+            bool software=!host.display_list||operation=="mulfill";
+            auto handle=[&](size_t index){
+                return values[index]>=std::numeric_limits<int>::min()&&
+                    values[index]<=std::numeric_limits<int>::max()?int(values[index]):0;
+            };
+            if(!software&&(operation=="fill"||operation=="extfill")&&values[3]>0&&values[4]>0){
+                if(const int page=handle(0)){
+                    const auto& target=get(page);software=target.depth!=32||target.antidata;
+                }
+            }
+            if(!software&&(operation=="copy"||operation=="extcopy")){
+                const int source=handle(0),dest=handle(5);
+                if(source&&dest){
+                    const auto& s=get(source);const auto& d=get(dest);
+                    software=source==dest||s.depth!=32||d.depth!=32||d.antidata||s.antidata==dest;
+                    if(operation=="extcopy")software=software||values[8]<0||values[8]>255||
+                        values[9]!=4||(values[10]!=0&&values[10]!=1);
+                }
+            }
+            if(software){
+                if(host.display_list&&!gpu_pages.empty()){
+                    gpu_prepare_cpu_command([&](auto& reads,auto& writes){
+                        const bool copies=operation=="copy"||operation=="extcopy";
+                        const int destination=handle(copies?5:0),source=copies?handle(0):0;
+                        if(destination<=0||(copies&&source<=0))return false;
+                        writes.push_back(destination);
+                        if(copies)reads.push_back(source);
+                        return true;
+                    });
+                }
+                const auto result=run(operation,values,count);gpu_prune_sources();return result;
+            }
+#endif
+            // GPU-eligible commands retain text for deferred replay. Known
+            // software writes above consume their typed operands directly.
             std::string request=operation;
             for(size_t n=0;n<count;++n) { request+=' ';request+=std::to_string(values[n]); }
             return command(request);

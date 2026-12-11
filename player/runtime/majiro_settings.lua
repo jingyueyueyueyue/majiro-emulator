@@ -103,7 +103,9 @@ function M.install(define,state,options)
   end)
   define('$reg_write',function(vm,args)
     assert(#args==2)
-    state.registry[args[1]:lower()]=args[2];state.persist_dirty=true;return 0
+    local key=args[1]:lower();local value=args[2]
+    if options.registry_write_dedup==false or state.registry[key]~=value then state.persist_dirty=true end
+    state.registry[key]=value;return 0
   end)
   define('$reg_read$',function(vm,args)
     assert((#args==1 or #args==2)and type(args[1])=='string'
@@ -121,7 +123,8 @@ function M.install(define,state,options)
       if not options.screen_fit then vm:fail('screen fit host provider unavailable')end
       options.screen_fit(value)
     end
-    state.registry[key]=value;state.persist_dirty=true
+    if options.registry_write_dedup==false or state.registry[key]~=value then state.persist_dirty=true end
+    state.registry[key]=value
     return 0
   end)
   for _,entry in ipairs{{'quickload',2},{'quicksave',0}}do

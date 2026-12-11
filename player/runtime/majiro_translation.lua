@@ -1,12 +1,25 @@
 -- Read-only bytecode lookahead and display-only asynchronous translation.
 -- No VM step, loader, branch evaluator, input handler or provider is called.
 local M={}
+local display_caches=setmetatable({},{__mode='k'})
+local cache_display_width=not os.getenv or os.getenv('MAJIRO_TEXT_WIDTH_CACHE')~='0'
 function M.display_bytes(text,cp932)
   local output={}
+  local cache=cache_display_width and display_caches[cp932]
+  if cache_display_width and not cache then
+    cache={values={},count=0};display_caches[cp932]=cache
+  end
   for char in text:gmatch('[%z\1-\127\194-\244][\128-\191]*')do
-    local ok,raw=pcall(cp932,char)
-    local replacement=#char>1 and raw=='?'
-    output[#output+1]=ok and type(raw)=='string'and not replacement and raw or'\0\0'
+    local encoded=cache and cache.values[char]
+    if not encoded then
+      local ok,raw=pcall(cp932,char)
+      local replacement=#char>1 and raw=='?'
+      encoded=ok and type(raw)=='string'and not replacement and raw or'\0\0'
+      if cache and cache.count<4096 then
+        cache.values[char]=encoded;cache.count=cache.count+1
+      end
+    end
+    output[#output+1]=encoded
   end
   return table.concat(output)
 end

@@ -3,6 +3,8 @@
 #include <GLES3/gl3.h>
 #include <array>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <set>
 #include <string>
@@ -20,6 +22,10 @@ class IntegerDisplay {
     };
     struct Entry { GLuint name=0;size_t bytes=0;uint64_t used=0; };
     std::map<uint64_t,Entry> entries_;
+    std::vector<std::array<Texture,2>> previous_textures_;
+    std::vector<uint8_t> target_snapshot_;
+    static constexpr size_t previous_texture_budget=24u*1024*1024;
+    const bool partial_uploads_;
     GLuint program_=0,screen_program_=0,video_program_=0,vao_=0;
     GLuint targets_[2]{},fbos_[2]{},maps_[2]{};
     GLuint glyph_program_=0,glyph_table_=0;
@@ -28,6 +34,7 @@ class IntegerDisplay {
     using GlyphRecord=std::array<GLint,4>;
     std::vector<GlyphRecord> glyph_records_;
     std::vector<GLint> glyph_tile_counts_;
+    std::array<std::vector<int32_t>,2> sample_cache_;
     struct GlyphUniforms {
         GLint color,scale,columns,origin;
     } glyph_uniforms_{};
@@ -38,6 +45,8 @@ class IntegerDisplay {
     struct Uniforms {
         GLint previous,source,mask,xmap,ymap,bounds,offset,mapped,hasmask,alpha,effective,kind,mode,anti,color;
     } u_{};
+    struct ScreenUniforms { GLint pixels,logical,viewport; } screen_u_{};
+    struct VideoUniforms { GLint pixels,viewport,flip; } video_u_{};
     static constexpr const char* vertex_=R"(#version 300 es
 void main(){ vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));
 gl_Position=vec4(p*2.0-1.0,0.0,1.0); }
@@ -54,9 +63,11 @@ void main(){
  ivec2 p=ivec2(gl_FragCoord.xy);uvec4 d=texelFetch(previousPixels,p,0);outputPixel=d;
  if(p.x<bounds.x||p.y<bounds.y||p.x>=bounds.z||p.y>=bounds.w)return;
  ivec2 q=mapped?ivec2(texelFetch(xSamples,ivec2(p.x,0),0).r,texelFetch(ySamples,ivec2(p.y,0),0).r):p+offset;
+ if(!mapped&&textureSize(sourcePixels,0)==ivec2(1))q=ivec2(0);
  if(q.x<0||q.y<0)return;
  uvec4 s=texelFetch(sourcePixels,q,0);
- uint a=hasMask?255u-texelFetch(maskPixels,q,0).r:s.a;
+ ivec2 maskPoint=textureSize(maskPixels,0)==ivec2(1)?ivec2(0):q;
+ uint a=hasMask?255u-texelFetch(maskPixels,maskPoint,0).r:s.a;
  if(kind==1){if(sourceAlpha||hasMask)s.a=a;outputPixel=s;return;}
  if(kind==2){
   uint t=255u-((a*(color.a+1u))>>8);s.rgb=(s.rgb*(color.rgb+1u))>>8;s.a=a;
@@ -197,13 +208,171 @@ outputPixel=vec4(texture(pixels,vec2(p.x,flipY?1.0-p.y:p.y)).rgb,1.0);}
         return error_check(error,"create integer framebuffer");
     }
     void release_targets(){glDeleteTextures(2,targets_);glDeleteFramebuffers(2,fbos_);glDeleteTextures(2,maps_);
-        targets_[0]=targets_[1]=fbos_[0]=fbos_[1]=maps_[0]=maps_[1]=0;width_=height_=0;copied_identity_=0;}
+        targets_[0]=targets_[1]=fbos_[0]=fbos_[1]=maps_[0]=maps_[1]=0;width_=height_=0;copied_identity_=0;
+        forget_target_snapshot();
+        sample_cache_[0].clear();sample_cache_[1].clear();}
     static bool valid(const Texture& texture){return texture.identity&&texture.rgba&&texture.width>0&&texture.height>0&&
         uint64_t(texture.width)*texture.height*4==texture.rgba->size();}
-    bool resident(const Texture& texture,const std::set<uint64_t>& pinned,std::string& error){
-        if(entries_.count(texture.identity))return true;
+    static bool partial_upload_default(){
+        const char* setting=std::getenv("MAJIRO_GPU_PARTIAL_UPLOAD");
+        return !setting||std::strcmp(setting,"0")!=0;
+    }
+    static bool dynamic_source(const Texture& texture){
+        return texture.source_page>0&&texture.upload_origin!=Texture::UploadOrigin::asset;
+    }
+    struct UploadRegion { int x,y,width,height; };
+    static void trim_region(UploadRegion& region,int width,const std::vector<uint8_t>& current,
+                            const std::vector<uint8_t>& previous){
+        const auto differs=[&](int y,int start,int count){
+            const auto offset=(size_t(y)*width+region.x+start)*4;
+            return std::memcmp(current.data()+offset,previous.data()+offset,size_t(count)*4)!=0;
+        };
+        while(!differs(region.y,0,region.width)){++region.y;--region.height;}
+        while(!differs(region.y+region.height-1,0,region.width))--region.height;
+        int left=region.width,right=0;
+        for(int y=region.y;y<region.y+region.height&&(left>0||right<region.width);++y){
+            if(left>0&&differs(y,0,left)){
+                int low=0,high=left;
+                while(low+1<high){
+                    const int middle=(low+high)/2;
+                    if(differs(y,low,middle-low))high=middle;
+                    else low=middle;
+                }
+                left=low;
+            }
+            if(right<region.width&&differs(y,right,region.width-right)){
+                int low=right,high=region.width;
+                while(low+1<high){
+                    const int middle=(low+high)/2;
+                    if(differs(y,middle,high-middle))low=middle;
+                    else high=middle;
+                }
+                right=high;
+            }
+        }
+        region.x+=left;region.width=right-left;
+    }
+    static std::vector<UploadRegion> changed_regions(int width,int height,const std::vector<uint8_t>& current,
+                                                      const std::vector<uint8_t>& before){
+        if(current.data()==before.data()||std::memcmp(current.data(),before.data(),current.size())==0)return {};
+        const auto stride=size_t(width)*4;
+        constexpr size_t region_limit=48,missing=~size_t(0);
+        // Use larger tiles for fragmented damage to bound the GL call count.
+        // Uniformly changed tiles merge into one full-width upload.
+        for(int tile_width=64,tile_height=32;;tile_width*=2,tile_height*=2){
+            const int columns=(width+tile_width-1)/tile_width;
+            std::vector<UploadRegion> regions;
+            std::vector<size_t> preceding(columns,missing),band(columns,missing);
+            for(int y=0;y<height&&regions.size()<=region_limit;y+=tile_height){
+                const int rows=std::min(tile_height,height-y);
+                const auto changed=[&](int column){
+                    const int x=column*tile_width;
+                    const auto bytes=size_t(std::min(tile_width,width-x))*4;
+                    const auto offset=size_t(y)*stride+size_t(x)*4;
+                    for(int row=0;row<rows;++row){
+                        const auto at=offset+size_t(row)*stride;
+                        if(std::memcmp(current.data()+at,before.data()+at,bytes)!=0)return true;
+                    }
+                    return false;
+                };
+                std::fill(band.begin(),band.end(),missing);
+                for(int column=0;column<columns;){
+                    if(!changed(column)){++column;continue;}
+                    const int start=column++;
+                    while(column<columns&&changed(column))++column;
+                    const int x=start*tile_width;
+                    const int span=std::min(width,column*tile_width)-x;
+                    const auto prior=preceding[start];
+                    if(prior!=missing&&regions[prior].width==span){
+                        regions[prior].height+=rows;
+                        band[start]=prior;
+                    }else{
+                        band[start]=regions.size();
+                        regions.push_back({x,y,span,rows});
+                    }
+                }
+                preceding.swap(band);
+            }
+            if(regions.size()<=region_limit){
+                for(auto& region:regions)trim_region(region,width,current,before);
+                return regions;
+            }
+        }
+    }
+    bool upload_pixels(GLuint name,int unit,int width,int height,const std::vector<uint8_t>& pixels,
+                       Texture::UploadOrigin origin,const std::vector<uint8_t>* previous,std::string& error,
+                       std::vector<uint8_t>* mirror=nullptr){
         TimedScope timing{upload_ns};
+        const auto regions=previous?changed_regions(width,height,pixels,*previous):
+            std::vector<UploadRegion>{{0,0,width,height}};
+        if(regions.empty()){++unchanged_texture_versions;return true;}
+        bind(name,unit);
+        glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH,width);
+        size_t bytes=0;
+        for(const auto& region:regions){
+            const auto offset=(size_t(region.y)*width+region.x)*4;
+            glTexSubImage2D(GL_TEXTURE_2D,0,region.x,region.y,region.width,region.height,
+                GL_RGBA_INTEGER,GL_UNSIGNED_BYTE,pixels.data()+offset);
+            bytes+=size_t(region.width)*region.height*4;
+        }
+        glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
+        if(!error_check(error,"upload integer texture"))return false;
+        record_upload(bytes,origin);
+        if(bytes==pixels.size()){
+            ++full_texture_uploads;
+            if(mirror)mirror->assign(pixels.begin(),pixels.end());
+        }
+        else{
+            ++partial_texture_uploads;
+            partial_upload_regions+=regions.size();
+            partial_upload_bytes+=bytes;
+            if(mirror)for(const auto& region:regions)for(int row=0;row<region.height;++row){
+                const auto offset=(size_t(region.y+row)*width+region.x)*4;
+                std::memcpy(mirror->data()+offset,pixels.data()+offset,size_t(region.width)*4);
+            }
+        }
+        return true;
+    }
+    void remember_textures(const DisplayList& list){
+        previous_textures_.clear();
+        if(!partial_uploads_)return;
+        previous_textures_.resize(list.draws.size());
+        std::set<uint64_t> retained;
+        size_t bytes=0;
+        for(size_t index=0;index<list.draws.size();++index){
+            const auto& draw=list.draws[index];
+            auto& slots=previous_textures_[index];
+            const Texture* sources[]={&draw.texture,&draw.mask};
+            for(size_t plane=0;plane<2;++plane){
+                const auto& texture=*sources[plane];
+                if(!dynamic_source(texture))continue;
+                if(!retained.count(texture.identity)){
+                    if(texture.rgba->size()>previous_texture_budget-bytes)continue;
+                    bytes+=texture.rgba->size();
+                    retained.insert(texture.identity);
+                }
+                slots[plane]=texture;
+            }
+        }
+    }
+    bool resident(const Texture& texture,const std::set<uint64_t>& pinned,const Texture* previous,std::string& error){
+        if(entries_.count(texture.identity))return true;
         if(!valid(texture)||texture.width>max_texture_||texture.height>max_texture_){error="integer texture dimensions invalid";return false;}
+        if(previous){
+            auto old=entries_.find(previous->identity);
+            if(old!=entries_.end()){
+                if(!upload_pixels(old->second.name,1,texture.width,texture.height,*texture.rgba,
+                                  texture.upload_origin,previous->rgba.get(),error)){
+                    bytes_-=old->second.bytes;
+                    glDeleteTextures(1,&old->second.name);entries_.erase(old);
+                    return false;
+                }
+                auto reused=entries_.extract(old);reused.key()=texture.identity;
+                reused.mapped().used=++clock_;entries_.insert(std::move(reused));
+                return true;
+            }
+        }
         while(bytes_+texture.rgba->size()>budget){
             auto victim=entries_.end();for(auto it=entries_.begin();it!=entries_.end();++it)
                 if(!pinned.count(it->first)&&(victim==entries_.end()||it->second.used<victim->second.used))victim=it;
@@ -212,18 +381,22 @@ outputPixel=vec4(texture(pixels,vec2(p.x,flipY?1.0-p.y:p.y)).rgb,1.0);}
         }
         GLuint name=0;glGenTextures(1,&name);bind(name,1);parameters();
         glTexStorage2D(GL_TEXTURE_2D,1,GL_RGBA8UI,texture.width,texture.height);
-        glPixelStorei(GL_UNPACK_ALIGNMENT,1);glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
-        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,texture.width,texture.height,GL_RGBA_INTEGER,GL_UNSIGNED_BYTE,texture.rgba->data());
-        if(!error_check(error,"upload integer texture")){glDeleteTextures(1,&name);return false;}
+        if(!upload_pixels(name,1,texture.width,texture.height,*texture.rgba,texture.upload_origin,nullptr,error)){
+            glDeleteTextures(1,&name);return false;
+        }
         entries_.emplace(texture.identity,Entry{name,texture.rgba->size(),++clock_});bytes_+=texture.rgba->size();
-        record_upload(texture.rgba->size(),texture.upload_origin);return true;
+        return true;
     }
     void state(){glDisable(GL_BLEND);glDisable(GL_DEPTH_TEST);glDisable(GL_STENCIL_TEST);glDisable(GL_CULL_FACE);
         glDisable(GL_DITHER);glDisable(GL_SCISSOR_TEST);glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);glBindVertexArray(vao_);}
-    void upload_target(const std::vector<uint8_t>& bytes){
-        TimedScope timing{upload_ns};
-        bind(targets_[0],0);glPixelStorei(GL_UNPACK_ALIGNMENT,1);glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
-        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,width_,height_,GL_RGBA_INTEGER,GL_UNSIGNED_BYTE,bytes.data());
+    void forget_target_snapshot(){std::vector<uint8_t>().swap(target_snapshot_);}
+    bool upload_target(const std::vector<uint8_t>& bytes,Texture::UploadOrigin origin,std::string& error){
+        // The texture predecessor budget belongs to the active presentation path.
+        previous_textures_.clear();
+        auto* mirror=partial_uploads_&&bytes.size()<=previous_texture_budget?&target_snapshot_:nullptr;
+        const auto* previous=mirror&&mirror->size()==bytes.size()?mirror:nullptr;
+        if(upload_pixels(targets_[0],0,width_,height_,bytes,origin,previous,error,mirror))return true;
+        forget_target_snapshot();return false;
     }
     bool draw_glyph_batch(const Draw& draw,GLuint atlas,std::string& error){
         if(!draw.glyphs||draw.glyphs->scale<1||draw.glyphs->scale>4||draw.glyphs->positions.size()>1024){
@@ -298,14 +471,18 @@ outputPixel=vec4(texture(pixels,vec2(p.x,flipY?1.0-p.y:p.y)).rgb,1.0);}
     }
 public:
     static constexpr size_t budget=128u*1024*1024;
-    uint64_t uploads=0,uploaded_bytes=0,sample_uploaded_bytes=0,frames=0,draws=0,evictions=0,blits=0;
+    uint64_t uploads=0,uploaded_bytes=0,sample_uploaded_bytes=0,sample_uploads=0,sample_cache_hits=0;
+    uint64_t full_texture_uploads=0,partial_texture_uploads=0,unchanged_texture_versions=0;
+    uint64_t partial_upload_regions=0,partial_upload_bytes=0;
+    uint64_t frames=0,draws=0,evictions=0,blits=0,uniform_locations_cached=0,solid_draws=0;
     std::array<uint64_t,size_t(Texture::UploadOrigin::count)> uploads_by_origin{},bytes_by_origin{};
     uint64_t upload_ns=0,offscreen_ns=0;
     void record_upload(size_t bytes,Texture::UploadOrigin origin){
         ++uploads;uploaded_bytes+=bytes;
         ++uploads_by_origin[size_t(origin)];bytes_by_origin[size_t(origin)]+=bytes;
     }
-    IntegerDisplay()=default;IntegerDisplay(const IntegerDisplay&)=delete;IntegerDisplay& operator=(const IntegerDisplay&)=delete;
+    explicit IntegerDisplay(bool partial_uploads=partial_upload_default()):partial_uploads_(partial_uploads){}
+    IntegerDisplay(const IntegerDisplay&)=delete;IntegerDisplay& operator=(const IntegerDisplay&)=delete;
     bool initialized()const{return program_!=0;}
     int width()const{return width_;}int height()const{return height_;}
     size_t bytes()const{return bytes_;}
@@ -317,20 +494,24 @@ public:
         screen_program_=link(screen_fragment_,error);video_program_=link(video_fragment_,error);
         if(!screen_program_||!video_program_){clear();return false;}
         glGenVertexArrays(1,&vao_);
-        auto uniform=[&](const char* name){return glGetUniformLocation(program_,name);};
+        auto uniform=[&](const char* name){++uniform_locations_cached;return glGetUniformLocation(program_,name);};
         u_={uniform("previousPixels"),uniform("sourcePixels"),uniform("maskPixels"),uniform("xSamples"),uniform("ySamples"),
             uniform("bounds"),uniform("offset"),uniform("mapped"),uniform("hasMask"),uniform("sourceAlpha"),uniform("effectiveAlpha"),
             uniform("kind"),uniform("mode"),uniform("anti"),uniform("color")};
+        auto screen_uniform=[&](const char* name){++uniform_locations_cached;return glGetUniformLocation(screen_program_,name);};
+        screen_u_={screen_uniform("pixels"),screen_uniform("logicalSize"),screen_uniform("viewportRect")};
+        auto video_uniform=[&](const char* name){++uniform_locations_cached;return glGetUniformLocation(video_program_,name);};
+        video_u_={video_uniform("pixels"),video_uniform("viewportRect"),video_uniform("flipY")};
         return error_check(error,"initialize integer display");
     }
     void invalidate(){
-        for(auto& entry:entries_)glDeleteTextures(1,&entry.second.name);entries_.clear();bytes_=0;release_targets();
+        for(auto& entry:entries_)glDeleteTextures(1,&entry.second.name);entries_.clear();previous_textures_.clear();bytes_=0;release_targets();
     }
     // EGL_CONTEXT_LOST can prevent making the old context current. Forget
     // its names without issuing GL calls into SDL's unrelated current state.
-    void abandon(){entries_.clear();bytes_=0;width_=height_=max_texture_=0;copied_identity_=0;
+    void abandon(){entries_.clear();previous_textures_.clear();forget_target_snapshot();bytes_=0;width_=height_=max_texture_=0;copied_identity_=0;
         program_=screen_program_=video_program_=vao_=0;
-        glyph_program_=glyph_table_=0;glyph_table_rows_=0;
+        glyph_program_=glyph_table_=0;glyph_table_rows_=0;sample_cache_[0].clear();sample_cache_[1].clear();
         for(int n=0;n<2;++n)targets_[n]=fbos_[n]=maps_[n]=0;}
     void clear(){invalidate();if(program_)glDeleteProgram(program_);if(screen_program_)glDeleteProgram(screen_program_);
         if(video_program_)glDeleteProgram(video_program_);if(vao_)glDeleteVertexArrays(1,&vao_);
@@ -351,10 +532,8 @@ public:
                 // in the display target instead of caching a one-use source.
                 if(copied_identity_!=draw.texture.identity){
                     copied_identity_=0;
-                    upload_target(*draw.texture.rgba);
-                    if(!error_check(error,"upload composed frame"))return false;
+                    if(!upload_target(*draw.texture.rgba,draw.texture.upload_origin,error))return false;
                     copied_identity_=draw.texture.identity;
-                    record_upload(draw.texture.rgba->size(),draw.texture.upload_origin);
                 }
                 ++frames;return true;
             }
@@ -367,9 +546,33 @@ public:
             if(pinned.insert(texture->identity).second)required+=texture->rgba->size();
         }}
         if(required>budget){error="integer frame exceeds resident budget";return false;}
-        for(const auto& draw:list.draws){if(!resident(draw.texture,pinned,error))return false;
-            if(draw.mask.rgba&&!resident(draw.mask,pinned,error))return false;}
+        std::map<int,const Texture*> preceding_pages;
+        for(const auto& planes:previous_textures_)for(const auto& previous:planes)
+            if(previous.rgba&&!pinned.count(previous.identity)&&entries_.count(previous.identity))
+                preceding_pages.try_emplace(previous.source_page,&previous);
+        const auto predecessor=[&](const Texture& texture,size_t draw,size_t plane)->const Texture*{
+            if(!partial_uploads_||!dynamic_source(texture))return nullptr;
+            const auto matches=[&](const Texture& previous){
+                return previous.width==texture.width&&previous.height==texture.height&&
+                    !pinned.count(previous.identity)&&entries_.count(previous.identity);
+            };
+            if(auto entry=preceding_pages.find(texture.source_page);entry!=preceding_pages.end()&&matches(*entry->second))
+                return entry->second;
+            // Scripts can replace a page handle every frame. The preceding
+            // draw slot remains a valid basis when its actual bytes are compared.
+            if(draw<previous_textures_.size()){
+                const auto& previous=previous_textures_[draw][plane];
+                if(matches(previous))return &previous;
+            }
+            return nullptr;
+        };
+        for(size_t index=0;index<list.draws.size();++index){
+            const auto& draw=list.draws[index];
+            if(!resident(draw.texture,pinned,predecessor(draw.texture,index,0),error))return false;
+            if(draw.mask.rgba&&!resident(draw.mask,pinned,predecessor(draw.mask,index,1),error))return false;
+        }
         TimedScope timing{offscreen_ns};
+        forget_target_snapshot();
         state();glViewport(0,0,width_,height_);
         const GLuint clear[4]={uint8_t(list.clear),uint8_t(list.clear>>8),uint8_t(list.clear>>16),255};
         for(int n=0;n<2;++n){glBindFramebuffer(GL_FRAMEBUFFER,fbos_[n]);glClearBufferuiv(GL_COLOR,0,clear);}
@@ -402,7 +605,16 @@ public:
           for(const auto index:batch){const auto& draw=list.draws[index];
             if(draw.right<=draw.left||draw.bottom<=draw.top)continue;
             if(draw.left<0||draw.top<0||draw.right>width_||draw.bottom>height_||draw.anti<0||draw.anti>255){error="integer draw bounds invalid";return false;}
-            const bool mapped=!draw.samples_x.empty();
+            const bool solid=[&]{
+                if(draw.texture.width!=1||draw.texture.height!=1)return false;
+                if(draw.samples_x.empty()&&draw.samples_y.empty())return true;
+                if(draw.samples_x.size()!=size_t(width_)||draw.samples_y.size()!=size_t(height_))return false;
+                for(int x=draw.left;x<draw.right;++x)if(draw.samples_x[size_t(x)]!=0)return false;
+                for(int y=draw.top;y<draw.bottom;++y)if(draw.samples_y[size_t(y)]!=0)return false;
+                return true;
+            }();
+            if(solid)++solid_draws;
+            const bool mapped=!solid&&(!draw.samples_x.empty()||!draw.samples_y.empty());
             if(mapped&&(draw.samples_x.size()!=size_t(width_)||draw.samples_y.size()!=size_t(height_))){error="integer sample table dimensions invalid";return false;}
             auto& source=entries_.at(draw.texture.identity);source.used=++clock_;
             if(draw.kind==Draw::glyph_batch){
@@ -411,9 +623,16 @@ public:
             bind(source.name,1);
             if(draw.mask.rgba){auto& mask=entries_.at(draw.mask.identity);mask.used=++clock_;bind(mask.name,2);}
             else bind(source.name,2);
-            if(mapped){bind(maps_[0],3);glTexSubImage2D(GL_TEXTURE_2D,0,0,0,width_,1,GL_RED_INTEGER,GL_INT,draw.samples_x.data());
-                bind(maps_[1],4);glTexSubImage2D(GL_TEXTURE_2D,0,0,0,height_,1,GL_RED_INTEGER,GL_INT,draw.samples_y.data());
-                sample_uploaded_bytes+=uint64_t(width_+height_)*sizeof(int32_t);}
+            if(mapped){
+                if(sample_cache_[0]!=draw.samples_x){
+                    bind(maps_[0],3);glTexSubImage2D(GL_TEXTURE_2D,0,0,0,width_,1,GL_RED_INTEGER,GL_INT,draw.samples_x.data());
+                    sample_cache_[0]=draw.samples_x;sample_uploaded_bytes+=uint64_t(width_)*sizeof(int32_t);++sample_uploads;
+                }else ++sample_cache_hits;
+                if(sample_cache_[1]!=draw.samples_y){
+                    bind(maps_[1],4);glTexSubImage2D(GL_TEXTURE_2D,0,0,0,height_,1,GL_RED_INTEGER,GL_INT,draw.samples_y.data());
+                    sample_cache_[1]=draw.samples_y;sample_uploaded_bytes+=uint64_t(height_)*sizeof(int32_t);++sample_uploads;
+                }else ++sample_cache_hits;
+            }
             glUniform4i(u_.bounds,draw.left,draw.top,draw.right,draw.bottom);glUniform2i(u_.offset,draw.offset_x,draw.offset_y);
             glUniform1i(u_.mapped,mapped);glUniform1i(u_.hasmask,draw.mask.rgba!=nullptr);glUniform1i(u_.alpha,draw.source_alpha);glUniform1i(u_.effective,draw.effective_alpha);
             glUniform1i(u_.kind,draw.kind);glUniform1i(u_.mode,draw.mode);glUniform1i(u_.anti,draw.anti);
@@ -434,7 +653,8 @@ public:
           }
         }
         glDisable(GL_SCISSOR_TEST);glBindFramebuffer(GL_FRAMEBUFFER,fbos_[0]);
-        if(!error_check(error,"render integer display list"))return false;++frames;return true;
+        if(!error_check(error,"render integer display list"))return false;
+        remember_textures(list);++frames;return true;
     }
     bool read(std::vector<uint8_t>& bytes,std::string& error){
         if(!width_||!height_){error="no integer frame";return false;}
@@ -445,11 +665,9 @@ public:
         if(uint64_t(width)*height*4!=bytes.size()){error="invalid CPU scene bytes";return false;}
         if(!initialize(error)||!resize(width,height,error))return false;
         copied_identity_=0;
-        state();upload_target(bytes);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER,fbos_[0]);glBindFramebuffer(GL_DRAW_FRAMEBUFFER,fbos_[1]);
-        glBlitFramebuffer(0,0,width,height,0,0,width,height,GL_COLOR_BUFFER_BIT,GL_NEAREST);
-        if(!error_check(error,"upload CPU scene for shared movie"))return false;
-        record_upload(bytes.size(),Texture::UploadOrigin::dynamic);return true;
+        // Present and capture read target zero. Display-list rendering clears
+        // both ping-pong targets before it starts drawing.
+        return upload_target(bytes,Texture::UploadOrigin::dynamic,error);
     }
     // The logical client remains integer; the final display conversion alone
     // normalizes RGB and forces the completed screen alpha to opaque.
@@ -460,9 +678,9 @@ public:
             const double scale=std::min(double(output_width)/width_,double(output_height)/height_);
             const int w=std::max(1,int(width_*scale)),h=std::max(1,int(height_*scale)),x=(output_width-w)/2,y=(output_height-h)/2;
             glUseProgram(screen_program_);bind(targets_[0],0);
-            glUniform1i(glGetUniformLocation(screen_program_,"pixels"),0);glUniform2i(glGetUniformLocation(screen_program_,"logicalSize"),width_,height_);
+            glUniform1i(screen_u_.pixels,0);glUniform2i(screen_u_.logical,width_,height_);
             const auto view=output_view?*output_view:std::array<float,4>{float(x),float(y),float(w),float(h)};
-            glUniform4f(glGetUniformLocation(screen_program_,"viewportRect"),view[0],view[1],view[2],view[3]);glDrawArrays(GL_TRIANGLES,0,3);
+            glUniform4f(screen_u_.viewport,view[0],view[1],view[2],view[3]);glDrawArrays(GL_TRIANGLES,0,3);
         }
         return error_check(error,"present integer client");
     }
@@ -482,8 +700,8 @@ public:
         const int left=std::max(0,int(std::floor(ox))),bottom=std::max(0,int(std::floor(oy)));
         const int right=std::min(output_width,int(std::ceil(ox+width*xs))),top=std::min(output_height,int(std::ceil(oy+height*ys)));
         glScissor(left,bottom,std::max(0,right-left),std::max(0,top-bottom));glUseProgram(video_program_);bind(texture,0);
-        glUniform1i(glGetUniformLocation(video_program_,"pixels"),0);glUniform4f(glGetUniformLocation(video_program_,"viewportRect"),ox,oy,width*xs,height*ys);
-        glUniform1i(glGetUniformLocation(video_program_,"flipY"),top_down);
+        glUniform1i(video_u_.pixels,0);glUniform4f(video_u_.viewport,ox,oy,width*xs,height*ys);
+        glUniform1i(video_u_.flip,top_down);
         glDrawArrays(GL_TRIANGLES,0,3);glDisable(GL_SCISSOR_TEST);return error_check(error,"present shared movie texture");
     }
 };

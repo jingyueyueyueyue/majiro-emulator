@@ -268,7 +268,7 @@ def main():
           boot.index("resources.preflight()") <
           boot.index("module('runtime/player_configuration.lua').make()"))
     check("no independent translation overlay or texture remains", "translation_overlay" not in native
-          and "translation_texture" not in native and "HOST(translation);HOST(text_mode);" in native)
+          and "translation_texture" not in native and "HOST(translation);PRODUCER(text_mode);" in native)
     report = {"schema": 1, "timestamp": timestamp(), "status": "passed", "checks": checks,
         "real_lookahead": real, "network_accessed": False, "device_accessed": False,
         "scope": "original text/proc/ctrl path, speaker identity, display-only Unicode widths, deterministic CFG lookahead",

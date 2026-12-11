@@ -60,10 +60,9 @@ final class SaveChunkIO {
         try {
             try (FileOutputStream out=new FileOutputStream(pending)) {out.write(disk);out.getFD().sync();}
             Files.move(pending.toPath(),file.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
-            // Persist the rename as well as the contents (Android/Linux).
-            if(!System.getProperty("os.name","").toLowerCase(java.util.Locale.ROOT).contains("windows"))
-                try(java.nio.channels.FileChannel directory=java.nio.channels.FileChannel.open(
-                    file.getParentFile().toPath(),java.nio.file.StandardOpenOption.READ)){directory.force(true);}
+            // save_write fsyncs the parent after every publication. Compaction
+            // replaces an existing object with the same verified payload, so
+            // neither caller needs another directory flush inside this method.
         } finally {Files.deleteIfExists(pending.toPath());}
     }
     static long compact(File file) throws Exception {

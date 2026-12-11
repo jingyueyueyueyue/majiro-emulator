@@ -3,14 +3,21 @@
 local M={}
 local function trunc(value)return value<0 and math.ceil(value)or math.floor(value)end
 function M.install(define,state,options)
-  local recipe=options.modules('scripts/tile_ai.lua')
-  local machine=options.modules('runtime/majiro_tile_machine.lua')
+  local recipe,machine
+  local function resources()
+    if not recipe then
+      recipe=options.modules('scripts/tile_ai.lua')
+      machine=options.modules('runtime/majiro_tile_machine.lua')
+    end
+    return recipe
+  end
+  if options.lazy_tile_tables==false then resources()end
   state.tiles=state.tiles or{}
   state.tiles.memory=state.tiles.memory or{}
   local function memory()return state.tiles.memory end
   local function get(address)
     local value=memory()[address]
-    if value==nil then value=recipe.constants[address]or 0 end
+    if value==nil then value=resources().constants[address]or 0 end
     return value>=2147483648 and value-4294967296 or value
   end
   local function put(address,value)memory()[address]=value;return value end
@@ -34,7 +41,8 @@ function M.install(define,state,options)
     return -1
   end
   local function run_ai()
-    local result,steps=machine.run(recipe,{memory=memory(),random=random,reserve=reserve,
+    local data=resources()
+    local result,steps=machine.run(data,{memory=memory(),random=random,reserve=reserve,
       difficulty=state.settings.nanido or 0,trace=options.tile_trace})
     state.tiles.last_ai_steps=steps
     return 0

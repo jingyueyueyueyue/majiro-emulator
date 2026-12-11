@@ -7,17 +7,15 @@ import json
 import struct
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pefile
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "convert")]
-from port_common import ROOT, read_json, sha256, timestamp, write_json
+from port_common import ROOT, archive_dir, read_json, sha256, timestamp, write_json
 from lua_bridge import create_lua, table_value
 from original_calls import CallOracle, OriginalDiagnostic
-
-EVIDENCE = ROOT / "archive/2026-11/20261111_emulator_audit_profiles/20261111_phase3"
-
 
 def source(root, name):
     candidate = root / name
@@ -46,8 +44,12 @@ def main():
                         help="Optional staged host/provider tree; report distinguishes it from formal validation.")
     args = parser.parse_args()
     host_root = args.host_root.resolve()
-    folder = EVIDENCE / (timestamp().replace(":", "").replace("+", "_") + "_selection")
-    folder.mkdir(parents=True, exist_ok=False)
+    folder = archive_dir("engine_source_selection")
+    with TemporaryDirectory(dir=folder) as build:
+        return run_checks(host_root, folder, Path(build))
+
+
+def run_checks(host_root, folder, build):
     samples = read_json(ROOT / "reports/opcode_dispatch.json")["samples"]
     by_name = {s["sample"]: s for s in samples}
     entries = {s["sample"]: s["entries"] for s in read_json(ROOT / "reports/syscall_dispatch.json")["samples"]}
@@ -63,23 +65,31 @@ def main():
     before = {str(p): sha256(p) for p in monitored}
     fixture = folder / "FeatureSourcesChecks.java"
     fixture.write_text("""package org.majiro.player;
+import android.net.Uri;
 import java.io.*;import java.nio.file.*;import java.nio.charset.StandardCharsets;import java.util.*;
 public final class FeatureSourcesChecks {
   private static final String rootId="ROOT";
   private static final HashMap<String,String> root=new HashMap<String,String>(),binFiles=new HashMap<String,String>();
   private static final HashMap<String,Path> paths=new HashMap<String,Path>();
   private static HashMap<String,String> children(String id){return id.equals(rootId)?root:binFiles;}
-  private static Path resolve(String path){return paths.get(path);}
-  private static final Context context=new Context();
-  private static final class Context {
-    Context getContentResolver(){return this;}
-    InputStream openInputStream(Path path)throws Exception{return Files.newInputStream(path);}
+  private static Uri resolve(String path){
+    Path value=paths.get(path);return value==null?null:Uri.fromFile(value.toFile());
   }
-  private static InputStream openInput(Path path)throws Exception{return Files.newInputStream(path);}
+  private static String sourceIdentity;
+  private static long[] engineMetadata(Uri uri){
+    try{Path path=Paths.get(uri.getPath());
+      return new long[]{Files.size(path),Files.getLastModifiedTime(path).toMillis()};
+    }catch(IOException unavailable){return null;}
+  }
+  private static InputStream openInput(Uri uri)throws Exception{
+    return Files.newInputStream(Paths.get(uri.getPath()));
+  }
   private static final class DiagnosticLog {static void write(String a,String b){}}
 """ + java_method(bridge.read_text("utf8")) + """
   public static void main(String[]args)throws Exception {
+    int fixtureIndex=0;
     for(String row:Files.readAllLines(Paths.get(args[0]),StandardCharsets.UTF_8)){
+      sourceIdentity="fixture-"+(fixtureIndex++);
       root.clear();binFiles.clear();paths.clear();int i=0;
       if(!row.isEmpty())for(String part:row.split("\\t")){
         String name="source_"+(i++)+".exe";String kind=part.substring(0,1);
@@ -95,6 +105,16 @@ public final class FeatureSourcesChecks {
   }
 }
 """, encoding="utf8")
+    uri_stub = folder / "android/net/Uri.java"
+    uri_stub.parent.mkdir(parents=True, exist_ok=True)
+    uri_stub.write_text("""package android.net;
+public final class Uri {
+  private final String path;
+  private Uri(String path){this.path=path;}
+  public static Uri fromFile(java.io.File file){return new Uri(file.getAbsolutePath());}
+  public String getPath(){return path;}
+}
+""", encoding="utf8")
 
     def command(name, arguments):
         result = subprocess.run(arguments, capture_output=True, timeout=120)
@@ -102,11 +122,12 @@ public final class FeatureSourcesChecks {
         assert result.returncode == 0, (name, result.stderr.decode("utf8", "replace"))
         return result.stdout.decode("utf8").splitlines()
 
-    command("compile", [str(java / "javac.exe"), "-encoding", "UTF-8", "-d", str(folder),
-                         str(feature), str(fixture), str(ROOT / "scripts/tests/EngineFeaturesChecks.java")])
+    command("compile", [str(java / "javac.exe"), "-encoding", "UTF-8", "-d", str(build),
+                         str(feature), str(fixture), str(uri_stub),
+                         str(ROOT / "scripts/tests/EngineFeaturesChecks.java")])
     listing = folder / "20261111_engines.txt"
     listing.write_text("\n".join(s["path"] for s in samples) + "\n", encoding="utf8")
-    lines = command("single_features", [str(java / "java.exe"), "-cp", str(folder),
+    lines = command("single_features", [str(java / "java.exe"), "-cp", str(build),
                     "org.majiro.player.EngineFeaturesChecks", str(listing)])
     found = {s["sample"]: line.split(",") if line else [] for s, line in zip(samples, lines)}
     assert len(found) == 17 and all(not any(f.startswith("engine:ambiguous-dispatch") for f in x)
@@ -159,7 +180,7 @@ public final class FeatureSourcesChecks {
     ]
     host_list = folder / "20261111_host_inputs.txt"
     host_list.write_text("\n".join(host_inputs) + "\n", encoding="utf8")
-    host_lines = command("real_host_method", [str(java / "java.exe"), "-cp", str(folder),
+    host_lines = command("real_host_method", [str(java / "java.exe"), "-cp", str(build),
                          "org.majiro.player.FeatureSourcesChecks", str(host_list)])
     host_features = [line.split(",") if line else [] for line in host_lines]
     check("real_host_keeps_two_sources", host_features[0].count("engine-source:begin") == 2)
@@ -193,12 +214,12 @@ public final class FeatureSourcesChecks {
         data[at:at + 11] = b"\x3d" + struct.pack("<I", public) + b"\x0f\x84" + struct.pack("<i", destination - va - 11)
         if expand:
             struct.pack_into("<I", data, text.get_file_offset() + 8, text.Misc_VirtualSize + 16)
-        path = folder / ("20261111_" + name + ".exe")
+        path = build / ("20261111_" + name + ".exe")
         path.write_bytes(data)
         mutants.append(path)
     mutation_list = folder / "20261111_mutants.txt"
     mutation_list.write_text("\n".join(str(p) for p in mutants) + "\n", encoding="utf8")
-    mutated = command("ambiguity", [str(java / "java.exe"), "-cp", str(folder),
+    mutated = command("ambiguity", [str(java / "java.exe"), "-cp", str(build),
                        "org.majiro.player.EngineFeaturesChecks", str(mutation_list)])
     changed = [line.split(",") for line in mutated]
     check("file_alignment_padding_is_not_dispatch", set(changed[0]) == set(found["idol_revolution"]))
@@ -219,7 +240,7 @@ public final class FeatureSourcesChecks {
     pc_path = source(host_root, "scripts/tests/production_engine_features.py")
     spec = importlib.util.spec_from_file_location("phase3_pc_features", pc_path)
     pc = importlib.util.module_from_spec(spec);spec.loader.exec_module(pc)
-    pc._compiler = lambda identity: (folder, java / "java.exe")
+    pc._compiler = lambda identity: (build, java / "java.exe")
     pc_grouped = pc.features([Path(by_name["kizoku"]["path"]), Path(by_name["RURINOKASANE"]["path"])])
     check("pc_host_keeps_two_sources", pc_grouped.count("engine-source:begin") == 2)
     try:
@@ -377,8 +398,6 @@ public final class FeatureSourcesChecks {
               "original_game_modified": False, "full_apk_or_native_build": False}
     write_json(folder / "20261111_report.json", report)
     write_json(ROOT / "reports/engine_source_selection_tests.json", report)
-    for path in mutants:
-        path.unlink()
     print(f"Engine source selection: {len(checks)} checks, {pair_count} ordered source pairs, "
           f"{len(absent_cases)} original absent-API cases; scope={report['host_scope']}")
     return 0

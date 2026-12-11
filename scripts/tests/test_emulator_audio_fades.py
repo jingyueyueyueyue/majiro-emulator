@@ -3,14 +3,18 @@ from pathlib import Path
 import json
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from test_audio_preparation_cleanup import method, MOCK
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "convert"))
-from port_common import ROOT, read_json, sha256, timestamp, write_json
-
-EVIDENCE = ROOT.parent / "archive/2026-11/20261111_emulator_audit_host/audio_fades"
+from port_common import ROOT, archive_dir, read_json, sha256, timestamp, write_json
 HARNESS = r"""
  static void check(boolean value,String why){if(!value)throw new AssertionError(why);}
+ static void prepared(String channel){
+  MediaPlayer current=players.get(channel),next=nextPlayers.get(channel);
+  if(current!=null)current.firePrepared();
+  if(next!=null)next.firePrepared();
+ }
  static void waitFade()throws Exception{
   long until=System.nanoTime()+2000000000L;
   while(System.nanoTime()<until){
@@ -21,6 +25,7 @@ HARNESS = r"""
  }
  public static void main(String[]args)throws Exception{
   audio("play","music","intro.ogg","loop.ogg",true,1000,0,0,0,false);
+  prepared("music");
   MediaPlayer first=players.get("music"),next=nextPlayers.get("music");
   audio("fadeout","music","","",false,1000,0,120,0,false);
   Thread.sleep(20);
@@ -30,6 +35,7 @@ HARNESS = r"""
   waitFade();
   check(first.dead&&next.dead&&!players.containsKey("music"),"intro-loop promotion lost fadeout");
   audio("play","music","one.ogg","",true,1000,0,0,0,false);
+  prepared("music");
   MediaPlayer owner=players.get("music");
   audio("volume","music","","",false,0,0,180,0,false);
   Thread.sleep(20);
@@ -43,6 +49,7 @@ HARNESS = r"""
   check(Math.abs(owner.left-.4f)<.001f,"old fade overwrote immediate gain");
   audio("fadeout","music","","",false,400,0,80,0,false);
   audio("play","music","replacement.ogg","",true,700,0,0,0,false);
+  prepared("music");
   MediaPlayer replacement=players.get("music");
   owner.completion.onCompletion(owner);
   owner.error.onError(owner,1,2);
@@ -66,41 +73,38 @@ def run():
     source = ROOT/"player/android/src/org/majiro/player/GameBridge.java"
     text = source.read_text(encoding="utf8")
     parts = [method(text, signature) for signature in (
+        "private static final class AudioRequest", "private static void retireAudio(",
+        "private static void failAudio(", "private static void finishAudioPreparation(",
+        "private static void audioPrepared(", "private static void applyPlaybackParams(",
         "public static synchronized boolean audio(", "private static void applyVolume(",
         "private static void startAudioFade(", "private static void observeAudio(",
         "private static void promoteAudio(", "private static MediaPlayer currentAudio(")]
     stub = MOCK[:MOCK.index(" public static void main(")] + HARNESS
-    stub = stub.replace("boolean dead,playing;", "boolean dead,playing;float left,right;\n"
-                        "  OnCompletionListener completion;OnErrorListener error;")
-    stub = stub.replace('check("volume");}', 'check("volume");left=l;right=r;}')
-    stub = stub.replace("setOnCompletionListener(OnCompletionListener l){}",
-                        "setOnCompletionListener(OnCompletionListener l){completion=l;}")
-    stub = stub.replace("setOnErrorListener(OnErrorListener l){}",
-                        "setOnErrorListener(OnErrorListener l){error=l;}")
-    EVIDENCE.mkdir(parents=True, exist_ok=True)
-    src = EVIDENCE/"20261111_GameBridge.java"
-    # javac requires the public class's filename.
-    src = EVIDENCE/"GameBridge.java"
-    src.write_text(stub.replace("// METHODS", "\n".join(parts)), encoding="utf8")
-    clock = EVIDENCE/"SystemClock.java"
+    evidence = archive_dir("audio_fades")
+    src = evidence/"GameBridge.java"
+    production = "\n".join(parts).replace("android.media.PlaybackParams", "PlaybackParams")
+    src.write_text(stub.replace("// METHODS", production), encoding="utf8")
+    clock = evidence/"SystemClock.java"
     clock.write_text("""package android.os;public final class SystemClock{
       public static long uptimeMillis(){return System.nanoTime()/1000000;}
       public static void sleep(long n){try{Thread.sleep(n);}catch(InterruptedException e){throw new RuntimeException(e);}}}""",
                      encoding="utf8")
     java = Path(read_json(ROOT/"reports/android_toolchain.json")["java"])/"bin"
-    commands = [
-        [str(java/"javac.exe"), "-encoding", "UTF-8", "-d", str(EVIDENCE), str(src), str(clock),
-         str(ROOT/"player/android/src/org/majiro/player/AudioLifecycle.java")],
-        [str(java/"java.exe"), "-cp", str(EVIDENCE), "org.majiro.player.GameBridge"],
-    ]
-    for index, command in enumerate(commands):
-        result = subprocess.run(command, capture_output=True, timeout=30)
-        (EVIDENCE/f"20261111_{index}.txt").write_bytes(result.stdout+result.stderr)
-        assert result.returncode == 0, result.stderr.decode("utf8", errors="replace")
+    with TemporaryDirectory() as classes:
+        commands = {
+            "compile": [str(java/"javac.exe"), "-encoding", "UTF-8", "-d", classes, str(src), str(clock),
+                        str(ROOT/"player/android/src/org/majiro/player/AudioLifecycle.java")],
+            "run": [str(java/"java.exe"), "-cp", classes, "org.majiro.player.GameBridge"],
+        }
+        for name, command in commands.items():
+            result = subprocess.run(command, capture_output=True, timeout=30)
+            log = evidence/f"{name}.txt"
+            log.write_bytes(result.stdout+result.stderr)
+            assert result.returncode == 0, str(log)
     report = json.loads(result.stdout)
     report.update(timestamp=timestamp(), source_sha256=sha256(source), device_accessed=False,
                   scope="unchanged production Java audio/fade/completion methods; controlled decoder stub")
-    write_json(EVIDENCE/"20261111_result.json", report)
+    write_json(evidence/"result.json", report)
     print(json.dumps(report))
 
 

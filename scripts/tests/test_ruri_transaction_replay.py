@@ -52,6 +52,7 @@ class Replay(RuriSession):
         self.lua.globals()["REPLAY_GRAPHICS"] = self.present
         prefix = r'''
           local vm,system,options=REPLAY_VM,REPLAY_SYSTEM,REPLAY_OPTIONS
+          local configuration={environment={}}
           local clock,last_font_quality,last_present_reply=0,nil,nil
           local budget_clock=function()return 0 end
           local tick_budget_seconds,tick_hard_budget_seconds=0.010,0.032

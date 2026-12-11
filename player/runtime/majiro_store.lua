@@ -3,6 +3,8 @@ local M={}
 function M.new(codec,host,identity,compatible_identities,policy)
   assert(type(identity)=='string'and #identity==64,'save source identity missing')
   local store={codec=codec,host=host,identity=identity}
+  local verified_chunks={}
+  local index_encoding,profile_encodings=nil,{}
   policy=policy or{}
   local index_name='index.mjs'
   local compatible={}
@@ -32,7 +34,12 @@ function M.new(codec,host,identity,compatible_identities,policy)
     for at=1,#data,maximum do
       local chunk=data:sub(at,at+maximum-1);local key=digest(chunk)
       if self.maintenance then self.maintenance:protect(key..'.mjb')end
-      if not exists(key..'.mjb')or read(key..'.mjb')~=chunk then write(key..'.mjb',chunk)end
+      local present=exists(key..'.mjb')
+      if not present then write(key..'.mjb',chunk)
+      elseif policy.chunk_dedup==false or not verified_chunks[key]then
+        if read(key..'.mjb')~=chunk then write(key..'.mjb',chunk)end
+      end
+      verified_chunks[key]=true
       parts[#parts+1]=key
     end
     return {bytes=#data,parts=parts}
@@ -45,6 +52,7 @@ function M.new(codec,host,identity,compatible_identities,policy)
       assert(type(key)=='string'and #key==64 and not key:find('[^0-9a-f]'),'invalid save object key')
       local data=assert(read(key..'.mjb'),'save object missing')
       assert(digest(data)==key,'save object integrity failure')
+      verified_chunks[key]=true
       chunks[#chunks+1]=data;size=size+#data
       assert(size<=object.bytes,'save object size mismatch')
     end
@@ -66,7 +74,8 @@ function M.new(codec,host,identity,compatible_identities,policy)
       return codec.clone(self.loaded_index)
     end
     local descriptor=codec.decode(root)
-    local index=codec.decode(self:get(descriptor))
+    local encoded=self:get(descriptor)
+    local index=codec.decode(encoded)
     if index.schema==1 and not self:accepts_identity(index.identity)and policy.partition_foreign then
       -- Keep the original index and every referenced object intact. A changed
       -- script set gets its own index instead of preventing the game from
@@ -78,31 +87,35 @@ function M.new(codec,host,identity,compatible_identities,policy)
         self.loaded_index={schema=1,identity=identity,slots={}}
         return codec.clone(self.loaded_index)
       end
-      descriptor=codec.decode(root);index=codec.decode(self:get(descriptor))
+      descriptor=codec.decode(root);encoded=self:get(descriptor);index=codec.decode(encoded)
     end
     assert(index.schema==1 and self:accepts_identity(index.identity),
       'save data belongs to a different script set')
     -- Known proofreading revisions retain raw source hashes and offsets.
     -- Normalize the next index publication without rewriting slot objects.
     index.identity=identity
+    local encodings={}
     if index.profile_objects then
       assert(index.profile==nil,'ambiguous save profile')
       assert(progress_codec,'save progress decoder unavailable')
       index.profile={}
       for field,object in pairs(index.profile_objects)do
-        local value=codec.decode(self:get(object))
-        if field=='progress'and progress_codec then value=progress_codec.unpack(value)end
+        local data=self:get(object)
+        local value=codec.decode(data)
+        if field=='progress'then value=progress_codec.unpack(value)end
         index.profile[field]=value
+        encodings[field]=data
       end
     end
     self.index_object=descriptor
     self.loaded_index=codec.clone(index)
+    index_encoding,profile_encodings=encoded,encodings
     return index
   end
   function store:index_name()return index_name end
   function store:external_index_deleted()
     self.loaded_index={schema=1,identity=identity,slots={}}
-    self.index_object=nil
+    self.index_object=nil;index_encoding,profile_encodings=nil,{}
     return codec.clone(self.loaded_index)
   end
   function store:plan_commit(index)
@@ -120,19 +133,29 @@ function M.new(codec,host,identity,compatible_identities,policy)
   end
   function store:commit(index)
     assert(index.identity==identity,'save source identity mismatch')
-    local physical=codec.clone(index)
+    local dedup=policy.index_dedup~=false
+    local physical,encodings=index,{}
     if physical.profile and progress_codec then
-      physical.profile_objects={}
-      for field,value in pairs(physical.profile)do
+      physical={};for field,value in pairs(index)do physical[field]=value end
+      local published=self.loaded_index and self.loaded_index.profile_objects or{}
+      local objects={}
+      for field,value in pairs(index.profile)do
         if field=='progress'then value=progress_codec.pack(value)end
-        physical.profile_objects[field]=self:put(codec.encode(value))
+        local data=codec.encode(value)
+        encodings[field]=data
+        -- The published index already protects these immutable chunks.
+        -- Rehash and write only fields with new bytes.
+        objects[field]=dedup and profile_encodings[field]==data and published[field]or self:put(data)
       end
-      physical.profile=nil
+      physical.profile=nil;physical.profile_objects=objects
     end
-    local object=self:put(codec.encode(physical))
+    local encoded=codec.encode(physical)
+    if dedup and encoded==index_encoding then return end
+    local object=self:put(encoded)
     write(index_name,codec.encode(object))
     self.loaded_index=codec.clone(index)
-    self.loaded_index.profile_objects=physical.profile_objects
+    self.loaded_index.profile_objects=codec.clone(physical.profile_objects)
+    index_encoding,profile_encodings=encoded,encodings
     local old=self.index_object;self.index_object=object
     if self.maintenance then self.maintenance:committed(self.loaded_index,object);return end
     if old and not policy.partition_foreign then

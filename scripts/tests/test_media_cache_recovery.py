@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import subprocess
+from tempfile import TemporaryDirectory
 import sys
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / part)
@@ -161,25 +162,25 @@ def stack_and_replacement():
     return rows
 
 
-def file_checks(folder):
+def file_checks(folder, scratch):
     java = Path(read_json(ROOT / "reports/android_toolchain.json")["java"]) / "bin"
     java_source = ROOT / "player/android/src/org/majiro/player/MediaCache.java"
     environment = msvc_environment()
     compiler = Path(environment["VCTOOLSINSTALLDIR"]) / "bin/Hostx64/x64/cl.exe"
-    executable = folder / "media_cache_probe.exe"
+    executable = scratch / "media_cache_probe.exe"
     commands = [
-        ("java_compile", [str(java / "javac.exe"), "-encoding", "UTF-8", "-d", str(folder),
+        ("java_compile", [str(java / "javac.exe"), "-encoding", "UTF-8", "-d", str(scratch),
                           str(java_source), str(ROOT / "scripts/tests/MediaCacheChecks.java")], None),
-        ("java_run", [str(java / "java.exe"), "-cp", str(folder),
-                      "org.majiro.player.MediaCacheChecks", str(folder / "java_files")], None),
+        ("java_run", [str(java / "java.exe"), "-cp", str(scratch),
+                      "org.majiro.player.MediaCacheChecks", str(scratch / "java_files")], None),
         ("native_compile", [str(compiler), "/nologo", "/std:c++20", "/EHsc", "/utf-8",
                             str(ROOT / "scripts/tests/media_cache_probe.cpp"),
-                            "/Fe:" + str(executable), "/Fo:" + str(folder / "probe.obj")], environment),
-        ("native_run", [str(executable), str(folder / "native_files")], None),
+                            "/Fe:" + str(executable), "/Fo:" + str(scratch / "probe.obj")], environment),
+        ("native_run", [str(executable), str(scratch / "native_files")], None),
     ]
     results = {}
     for name, command, env in commands:
-        result = subprocess.run(command, cwd=folder, env=env, capture_output=True, timeout=60)
+        result = subprocess.run(command, cwd=scratch, env=env, capture_output=True, timeout=60)
         (folder / (name + ".txt")).write_bytes(result.stdout + result.stderr)
         if result.returncode:
             raise RuntimeError(name + " failed: " + str(folder / (name + ".txt")))
@@ -203,7 +204,8 @@ def main():
              for external in (False, True) for legacy in (False, True)
              for elapsed in (50, 1375) for paused in (False, True)]
     rows += stack_and_replacement()
-    physical = file_checks(folder)
+    with TemporaryDirectory() as directory:
+        physical = file_checks(folder, Path(directory))
     assert before == {name: sha256(ROOT / name) for name in sources}
     report = {"status": "passed", "timestamp": timestamp(), "cases": rows,
               "runtime_cases": len(rows), "physical_cache_checks": physical, "source_sha256": before,

@@ -10,6 +10,7 @@ import sys
 from PIL import Image
 from native_pixels import Pixels
 from player_paths import player_path
+from test_host_load_atomicity import captured_options
 from test_screen_semantics import Portable
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'convert'))
@@ -134,16 +135,43 @@ def run():
         resource_image=folder/'resource.png'
         Image.frombytes('RGBA',(64,64),rng.randbytes(64*64*4)).save(resource_image)
         asset={'name':'scene','file':str(resource_image),'width':64,'height':64,'source_depth':32}
-        def resource_roundtrip(kind,migrate=False,mutate=False):
+        def resource_roundtrip(kind,migrate=False,mutate=False,single_replay=True,after_capture=False):
             native=Pixels(initialize_font=False);files={}
             lua,system,vm,call,store=fixture(kind,native,files,asset)
             page=call('$page_create_file','scene')
             if mutate:assert native(f'set {page} 0 0 16711680')=='OK'
-            call('$save_point');assert call('$do_save',1)==0
+            call('$save_point')
             expected=stream(native)[0]
+            if after_capture:call('$grp_boxfill',page,0,0,64,64,16711680)
+            live=stream(native)[0]
+            if after_capture:assert live!=expected
+            options=captured_options(lua,system['providers']['$do_save'])
+            options['save_recipe_single_replay']=single_replay
+            graphics=options['graphics'];digest=store['digest']
+            resets=fingerprints=0
+            def counted_graphics(request):
+                nonlocal resets
+                if request=='reset_pages':resets+=1
+                return graphics(request)
+            def counted_digest(data):
+                nonlocal fingerprints
+                fingerprints+=1
+                return digest(data)
+            options['graphics']=counted_graphics;store['digest']=counted_digest
+            assert call('$do_save',1)==0
+            assert stream(native)[0]==live,'verification did not restore the live graphics'
+            assert resets==(1 if single_replay else 2)
+            assert fingerprints==(0 if single_replay else 2)
+            verification={'replays':resets,'sha256_calls':fingerprints}
+            if after_capture:
+                call('$grp_boxfill',page,0,0,64,64,255)
+                assert call('$do_save',2)==0
+                assert resets==verification['replays'],'verified point was replayed a second time'
             record=system['state']['save_catalog']['slot_00001']
             assert record['storage_format']==4
             commands=stored_commands(store,record)
+            if after_capture:
+                assert commands==stored_commands(store,system['state']['save_catalog']['slot_00002'])
             if mutate:
                 assert any(value.startswith('page_pixels ')for value in commands)
                 assert system['state']['save_recipe_stats']['fallback']==1
@@ -179,12 +207,15 @@ def run():
             actual=stream(native)[0]
             assert actual==expected
             return {'runtime':kind,'legacy_migrated':migrate,'dynamic_pixel_fallback':mutate,
+                    'journal_mutated_after_capture':after_capture,'verification':verification,
                     'cold_pixel_match':True,'stored_files':len(files),
                     'stored_bytes':sum(len(value.encode())for value in files.values()),
                     'graphics_commands':len(commands)}
         resource_rows=[resource_roundtrip(kind)for kind in('lua51','luajit21')]
         resource_rows.append(resource_roundtrip('lua51',migrate=True))
         resource_rows.append(resource_roundtrip('luajit21',mutate=True))
+        resource_rows.append(resource_roundtrip('luajit21',after_capture=True))
+        resource_rows.append(resource_roundtrip('luajit21',single_replay=False))
         # Empty scenes terminate, and the old one-shot format still works.
         native('reset');assert stream(native)[0]==[]
         native('create 1 1 1 0');assert native('checkpoint_export').startswith('OK\n')

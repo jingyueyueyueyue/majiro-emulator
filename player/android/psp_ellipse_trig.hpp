@@ -1,4 +1,4 @@
-// Binary32 PSP ellipse sine values verified by scripts/analysis/verify_psp_native_math.py.
+// Binary32 PSP ellipse sine values verified by scripts/tests/verify_psp_native_math.py.
 #pragma once
 #include <array>
 #include <bit>

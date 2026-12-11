@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -15,7 +16,29 @@ import java.util.TreeSet;
 
 /** Optional engine version/API hints. No executable hash or allowlist. */
 public final class EngineFeatures {
+    private static final int CACHE_LIMIT=32;
+    private static final LinkedHashMap<SourceKey,String[]> CACHE=
+        new LinkedHashMap<SourceKey,String[]>(32,.75f,true);
     private EngineFeatures(){}
+    private static final class SourceKey {
+        final String location;
+        final long size,modified;
+        SourceKey(String location,long size,long modified){
+            this.location=location;this.size=size;this.modified=modified;
+        }
+        @Override public int hashCode(){
+            return 31*(31*location.hashCode()+(int)(size^(size>>>32)))+(int)(modified^(modified>>>32));
+        }
+        @Override public boolean equals(Object other){
+            if(!(other instanceof SourceKey))return false;
+            SourceKey key=(SourceKey)other;
+            return size==key.size&&modified==key.modified&&location.equals(key.location);
+        }
+    }
+    private static SourceKey sourceKey(String location,long size,long modified){
+        if(location==null||location.isEmpty()||location.length()>4096||size<0||modified<0)return null;
+        return new SourceKey(location,size,modified);
+    }
     private static boolean contains(byte[] source,int length,byte[] value){
         outer:for(int at=0;at<=length-value.length;++at){
             for(int i=0;i<value.length;++i)if(source[at+i]!=value[i])continue outer;
@@ -29,6 +52,29 @@ public final class EngineFeatures {
     /** The caller owns/ closes its stream. Capacity beyond EOF is never parser input. */
     public static String[] fromStream(InputStream source)throws IOException{
         return readStream(source).features();
+    }
+    /** Location must combine the stable game identity and relative EXE path. */
+    public static String[] fromStream(InputStream source,String location,long size,long modified)throws IOException{
+        return readStream(source,location,size,modified).features();
+    }
+    static EngineInput readStream(InputStream source,String location,long size,long modified)throws IOException{
+        SourceKey key=sourceKey(location,size,modified);
+        if(key!=null)synchronized(CACHE){
+            String[] cached=CACHE.get(key);
+            if(cached!=null)return new EngineInput(cached);
+        }
+        EngineInput input=readStream(source);
+        String[] features=input.features();
+        if(key!=null&&input.size()==size)synchronized(CACHE){
+            String[] cached=CACHE.get(key);
+            if(cached!=null)return new EngineInput(cached);
+            CACHE.put(key,features.clone());
+            while(CACHE.size()>CACHE_LIMIT){
+                java.util.Iterator<SourceKey> oldest=CACHE.keySet().iterator();
+                oldest.next();oldest.remove();
+            }
+        }
+        return input;
     }
     static EngineInput readStream(InputStream source)throws IOException{
         if(source==null)throw new IOException("engine input stream unavailable");
@@ -52,8 +98,13 @@ public final class EngineFeatures {
         return bytes;
     }
     static final class EngineInput extends ByteArrayOutputStream{
+        private String[] detected;
         EngineInput(){super(65536);}
-        String[] features(){return from(buf,count);}
+        EngineInput(String[] features){super(0);detected=features.clone();}
+        String[] features(){
+            if(detected==null)detected=from(buf,count);
+            return detected.clone();
+        }
     }
     static String[] from(byte[] source,int length){
         if(length<0||(source==null?length!=0:length>source.length))
@@ -189,6 +240,7 @@ public final class EngineFeatures {
         final long base;
         final int[][] sections;
         final Map<Integer,Integer> selections=new HashMap<Integer,Integer>();
+        final Map<String,Boolean> stringPresence=new HashMap<String,Boolean>();
         final Set<Integer> ambiguousHashes=new HashSet<Integer>();
         Map<Integer,Set<Integer>> dispatchTargets;
         PeCode(byte[] bytes,int length,long imageBase,int[][] ranges){data=bytes;limit=length;base=imageBase;sections=ranges;}
@@ -230,11 +282,15 @@ public final class EngineFeatures {
             }catch(IndexOutOfBoundsException malformed){return null;}
         }
         boolean hasString(String text){
+            Boolean cached=stringPresence.get(text);
+            if(cached!=null)return cached;
             byte[] value=text.getBytes(StandardCharsets.US_ASCII);
-            for(int[] s:sections)if(s[5]==0)
+            boolean found=false;
+            for(int[] s:sections)if(s[5]==0&&!found)
                 for(int at=s[0],end=s[0]+s[1]-value.length;at<=end;++at)
-                    if(matches(at,value))return true;
-            return false;
+                    if(matches(at,value)){found=true;break;}
+            stringPresence.put(text,found);
+            return found;
         }
         boolean mapped(long va){
             long rva=va-base;

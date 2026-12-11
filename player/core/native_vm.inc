@@ -150,6 +150,7 @@ int compact_vm_run(lua_State* lua) {
     lua_getfield(lua,1,"stats_enabled");const bool stats=lua_toboolean(lua,-1)!=0;lua_pop(lua,1);
     lua_getfield(lua,1,"trace_limit");const double trace=lua_tonumber(lua,-1);lua_pop(lua,1);
     if(hook||stats||trace>0)return stopped();
+    lua_getfield(lua,1,"native_line");const bool native_line=lua_isnil(lua,-1)||lua_toboolean(lua,-1);lua_pop(lua,1);
     const double requested=lua_tonumber(lua,2);
     if(!std::isfinite(requested)||requested<1)return stopped();
     const int budget=static_cast<int>(std::min(requested,256.0));
@@ -166,14 +167,14 @@ int compact_vm_run(lua_State* lua) {
     if(!compact)return stopped();
     auto& data=*static_cast<CompactCode*>(lua_touserdata(lua,code));
     lua_getfield(lua,frame,"index");const double raw_index=lua_tonumber(lua,-1);lua_pop(lua,1);
-    if(raw_index<1||raw_index>data.offsets.size()||std::trunc(raw_index)!=raw_index)return stopped();
+    if(raw_index<1||raw_index>data.parsed->offsets.size()||std::trunc(raw_index)!=raw_index)return stopped();
     size_t index=size_t(raw_index)-1;
     // Calls and other Lua-only instructions frequently sit
     // between short numeric batches. Leave their operands in Lua.
-    const uint16_t first_opcode=u16(data.bytes.data()+data.offsets[index]);
+    const uint16_t first_opcode=u16(data.parsed->bytes.data()+data.parsed->offsets[index]);
     if(first_opcode>=0x220&&first_opcode!=0x2d0&&first_opcode!=0x2d1&&
        first_opcode!=0x800&&first_opcode!=0x802&&first_opcode!=0x803&&first_opcode!=0x829&&
-       first_opcode!=0x836&&first_opcode!=0x837&&first_opcode!=0x850&&
+       first_opcode!=0x836&&first_opcode!=0x837&&first_opcode!=0x850&&(first_opcode!=0x83a||!native_line)&&
        (first_opcode<0x82c||first_opcode>0x82f)&&first_opcode!=0x83e&&first_opcode!=0x83f)return stopped();
     lua_getfield(lua,frame,"stack_base");const double raw_base=lua_tonumber(lua,-1);lua_pop(lua,1);
     const int stack=native_field(lua,1,"stack");
@@ -199,13 +200,40 @@ int compact_vm_run(lua_State* lua) {
     lua_getfield(lua,1,"numeric_profile");const char* profile=lua_tostring(lua,-1);
     const bool x87=profile&&std::strcmp(profile,"x87")==0;lua_pop(lua,1);
     const int globals=native_field(lua,1,"globals");
+    lua_getfield(lua,1,"line_changed");const bool line_hook=!lua_isnil(lua,-1);lua_pop(lua,1);
     int consumed=0;uint32_t last_offset=0;
-    while(consumed<budget&&index<data.offsets.size()){
-        const uint32_t offset=data.offsets[index];const auto* bytes=data.bytes.data()+offset;
+    auto publish=[&](){
+        for(size_t n=0;n<count;++n){
+            lua_pushnumber(lua,values[n].value);lua_rawseti(lua,stack,int(base+n+1));
+            lua_pushinteger(lua,values[n].type);lua_rawseti(lua,types,int(base+n+1));
+        }
+        for(size_t n=base+count;n<original;++n){
+            lua_pushnil(lua);lua_rawseti(lua,stack,int(n+1));lua_pushnil(lua);lua_rawseti(lua,types,int(n+1));
+        }
+    };
+    auto finish=[&](bool reset){
+        publish();native_number_field(lua,frame,"index",double(index+1));
+        native_number_field(lua,1,"current_offset",last_offset);
+        lua_getfield(lua,1,"steps");const double steps=lua_tonumber(lua,-1);lua_pop(lua,1);
+        native_number_field(lua,1,"steps",steps+consumed);
+        if(reset)lua_settop(lua,initial);lua_pushinteger(lua,consumed);return 1;
+    };
+    while(consumed<budget&&index<data.parsed->offsets.size()){
+        const uint32_t offset=data.parsed->offsets[index];const auto* bytes=data.parsed->bytes.data()+offset;
         const uint16_t opcode=u16(bytes);
         size_t next=index+1;
         bool supported=true;
-        if(opcode==0x800||opcode==0x803){
+        if(opcode==0x83a){
+            if(!native_line)break;
+            const uint16_t raw_line=u16(bytes+2);
+            native_number_field(lua,frame,"line",raw_line>=32768?int(raw_line)-65536:int(raw_line));
+            if(line_hook){
+                index=next;last_offset=offset;++consumed;finish(false);
+                lua_getfield(lua,1,"line_changed");lua_pushvalue(lua,1);lua_pushvalue(lua,frame);
+                if(lua_pcall(lua,2,0,0)!=0)return lua_error(lua);
+                lua_settop(lua,initial);lua_pushinteger(lua,consumed);return 1;
+            }
+        }else if(opcode==0x800||opcode==0x803){
             if(count==capacity)break;
             double value;
             if(opcode==0x800)value=int32_t(u32(bytes+2));
@@ -237,9 +265,9 @@ int compact_vm_run(lua_State* lua) {
             if(branch){
                 const int64_t target=int64_t(offset)+relative_at+4+int32_t(u32(bytes+relative_at));
                 if(target<0||target>4294967295ll)break;
-                const auto found=std::lower_bound(data.offsets.begin(),data.offsets.end(),uint32_t(target));
-                if(found==data.offsets.end()||*found!=target)break;
-                next=size_t(found-data.offsets.begin());
+                const auto found=std::lower_bound(data.parsed->offsets.begin(),data.parsed->offsets.end(),uint32_t(target));
+                if(found==data.parsed->offsets.end()||*found!=target)break;
+                next=size_t(found-data.parsed->offsets.begin());
             }
             if(opcode!=0x82c)--count;
         }else if(opcode==0x802||opcode==0x1b0||opcode==0x1b1||opcode==0x210||opcode==0x211){
@@ -356,16 +384,5 @@ int compact_vm_run(lua_State* lua) {
         index=next;last_offset=offset;++consumed;
     }
     if(!consumed)return stopped();
-    for(size_t n=0;n<count;++n){
-        lua_pushnumber(lua,values[n].value);lua_rawseti(lua,stack,int(base+n+1));
-        lua_pushinteger(lua,values[n].type);lua_rawseti(lua,types,int(base+n+1));
-    }
-    for(size_t n=base+count;n<original;++n){
-        lua_pushnil(lua);lua_rawseti(lua,stack,int(n+1));lua_pushnil(lua);lua_rawseti(lua,types,int(n+1));
-    }
-    native_number_field(lua,frame,"index",double(index+1));
-    native_number_field(lua,1,"current_offset",last_offset);
-    lua_getfield(lua,1,"steps");const double steps=lua_tonumber(lua,-1);lua_pop(lua,1);
-    native_number_field(lua,1,"steps",steps+consumed);
-    lua_settop(lua,initial);lua_pushinteger(lua,consumed);return 1;
+    return finish(true);
 }

@@ -175,11 +175,41 @@ function M.install(define,state,options,providers,graphics)
     until page==0
     return result
   end
-  local function verify_recipe(commands,recipe)
+  local function export_graphics(visit)
+    local page,pixel=0,0
+    repeat
+      local data=assert(options.graphics('checkpoint_export '..page..' '..pixel),'pixel checkpoint provider missing')
+      local next_page,next_pixel,offset=data:match('^OK (%d+) (%d+)\n()')
+      assert(next_page and #data<55032,'pixel checkpoint export failed: '..data:sub(1,256))
+      next_page,next_pixel=tonumber(next_page),tonumber(next_pixel)
+      assert(next_page==0 and next_pixel==0 or next_page>page or
+        next_page==page and next_pixel>pixel,'pixel checkpoint cursor did not advance')
+      while offset<=#data do
+        local ending=assert(data:find('\n',offset,true),'pixel checkpoint length missing')
+        local length=assert(tonumber(data:sub(offset,ending-1)),'pixel checkpoint length invalid')
+        assert(length>0 and length%1==0 and length<55000 and ending+length<=#data,'pixel checkpoint truncated')
+        if visit(data:sub(ending+1,ending+length))==false then return false end
+        offset=ending+length+1
+      end
+      page,pixel=next_page,next_pixel
+    until page==0
+    return true
+  end
+  local function verify_recipe(commands,recipe,captured)
     if options.graphics('checkpoint_begin')~='OK'then return false end
     state.checking_recipe=true
     local ok,equal=pcall(function()
       assert(options.graphics('reset_pages')=='OK')
+      if captured and options.save_recipe_single_replay~=false then
+        -- A fresh checkpoint already contains the canonical pixel stream.
+        -- Compare its bytes with the candidate while the live pages are staged.
+        send_commands(recipe)
+        local index=0
+        local matches=export_graphics(function(command)
+          index=index+1;return command==commands[index]
+        end)
+        return matches and index==#commands
+      end
       send_commands(commands)
       local expected=graphics_fingerprint()
       assert(options.graphics('reset_pages')=='OK')
@@ -201,7 +231,7 @@ function M.install(define,state,options,providers,graphics)
     if candidate then recipe,replaced=candidate,1
     else recipe,replaced=resource_recipe(graphics_checkpoint.compact(commands,pages,true),pages)end
     if not candidate and #recipe==#commands and replaced==0 or #recipe>20000 then return commands,false end
-    local reconstructed=verify_recipe(commands,recipe)
+    local reconstructed=verify_recipe(commands,recipe,candidate~=nil)
     state.save_recipe_stats=state.save_recipe_stats or{reconstructed=0,fallback=0}
     local field=reconstructed and'reconstructed'or'fallback'
     state.save_recipe_stats[field]=state.save_recipe_stats[field]+1
@@ -212,7 +242,9 @@ function M.install(define,state,options,providers,graphics)
   local function storage_graphics(point)
     local cached=recipe_cache[point]
     if cached then return cached end
-    local commands=storage_recipe(point.graphics,point.state.pages,recipe_candidates[point])
+    local candidate=recipe_candidates[point]
+    local commands=point.graphics
+    if candidate~=false then commands=storage_recipe(commands,point.state.pages,candidate)end
     recipe_cache[point]=commands
     return commands
   end
@@ -220,23 +252,8 @@ function M.install(define,state,options,providers,graphics)
     local exported
     if state.pixel_checkpoint and not state.restoring then
       state.graphics_journal=resource_recipe(graphics_checkpoint.compact(state.graphics_journal,state.pages,true),state.pages)
-      local commands,page,pixel={},0,0
-      repeat
-        local data=assert(options.graphics('checkpoint_export '..page..' '..pixel),'pixel checkpoint provider missing')
-        local next_page,next_pixel,offset=data:match('^OK (%d+) (%d+)\n()')
-        assert(next_page and #data<55032,'pixel checkpoint export failed: '..data:sub(1,256))
-        next_page,next_pixel=tonumber(next_page),tonumber(next_pixel)
-        assert(next_page==0 and next_pixel==0 or next_page>page or
-          next_page==page and next_pixel>pixel,'pixel checkpoint cursor did not advance')
-        while offset<=#data do
-          local ending=assert(data:find('\n',offset,true),'pixel checkpoint length missing')
-          local length=assert(tonumber(data:sub(offset,ending-1)),'pixel checkpoint length invalid')
-          assert(length>0 and length%1==0 and length<55000 and ending+length<=#data,'pixel checkpoint truncated')
-          commands[#commands+1]=data:sub(ending+1,ending+length);offset=ending+length+1
-        end
-        page,pixel=next_page,next_pixel
-      until page==0
-      exported=commands
+      exported={}
+      export_graphics(function(command)exported[#exported+1]=command end)
     elseif not state.pixel_checkpoint and not compacted then
       state.graphics_journal=graphics_checkpoint.compact(state.graphics_journal,state.pages)
     end
@@ -256,9 +273,19 @@ function M.install(define,state,options,providers,graphics)
         movie.position_ms=position
       end
     end
-    packet.graphics={}
-    if exported then recipe_candidates[packet]=state.graphics_journal end
-    for i,request in ipairs(exported or state.graphics_journal)do packet.graphics[i]=request end
+    if exported then
+      packet.graphics=exported
+      -- The live journal keeps accepting commands while this checkpoint can
+      -- still be saved. Freeze the candidate used by verification and later saves.
+      if #state.graphics_journal<=20000 then
+        local candidate={}
+        for i,request in ipairs(state.graphics_journal)do candidate[i]=request end
+        recipe_candidates[packet]=candidate
+      else recipe_candidates[packet]=false end
+    else
+      packet.graphics={}
+      for i,request in ipairs(state.graphics_journal)do packet.graphics[i]=request end
+    end
     return packet
   end
   local function capture(vm,args,wants)
@@ -879,7 +906,8 @@ function M.install(define,state,options,providers,graphics)
     end,
     flush=function(vm)
       if not store or not state.persist_dirty then return end
-      local candidate=codec.clone(index);candidate.profile=profile(vm)
+      local candidate={};for field,value in pairs(index)do candidate[field]=value end
+      candidate.profile=profile(vm)
       publish(candidate);state.persist_dirty=false
     end,
     stats=function()return {checkpoint=checkpoint~=nil,journal=#state.graphics_journal,

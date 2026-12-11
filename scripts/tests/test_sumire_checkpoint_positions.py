@@ -72,13 +72,14 @@ def run(flavor: str, source: dict) -> dict:
 
 def main() -> int:
     game = WORKSPACE / "games/MajiroGames/SUMIRE"
-    members = {}
-    for path in sorted(game.glob("*.arc"), key=lambda item: item.name.lower()):
-        for member in Archive(path).members:
-            if member.name.lower() == "chat.mjo":
-                members.setdefault(sha256_bytes(member.read()), member)
-    assert len(members) == 1, "SUMIRE chat.mjo copies differ across archives"
-    member = next(iter(members.values()))
+    # The engine loads the highest lexical archive first, so a translated override in
+    # update2.arc is the chat.mjo that really runs, not the copy in update.arc.
+    member = None
+    for path in sorted(game.glob("*.arc"), key=lambda item: item.name.lower(), reverse=True):
+        member = next((m for m in Archive(path).members if m.name.lower() == "chat.mjo"), None)
+        if member is not None:
+            break
+    assert member is not None, "SUMIRE chat.mjo is missing"
     raw = member.read()
     script = Script(member.name, raw)
     instruction = script.by_offset[TARGET_OFFSET]
@@ -101,11 +102,6 @@ def main() -> int:
     write_json(ROOT / "reports/sumire_checkpoint_positions.json", report)
     print(f"SUMIRE checkpoint positions: {len(rows)} Lua runtimes passed at chat.mjo@{TARGET_OFFSET:08x}")
     return 0
-
-
-def sha256_bytes(data: bytes) -> str:
-    import hashlib
-    return hashlib.sha256(data).hexdigest()
 
 
 if __name__ == "__main__":

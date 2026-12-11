@@ -110,6 +110,11 @@ def run_runtime(runtime,source):
     assert shared["parts"][1]+".mjb" in f.files and latest["thumbnail"] not in f.files
     f.check(a);f.check(b)
     checks.append({"case":"foreign partition, shared pixels, overwritten slots and thumbnails remain safe"})
+    f=Fixture(runtime,source);a=f.store();shared=a["put"](a,f.encode("reused after eviction"))
+    key=shared["parts"][1]+".mjb";del f.files[key]
+    reused=a["put"](a,f.encode("reused after eviction"))
+    assert key in f.files and a["get"](a,reused)==f.encode("reused after eviction")
+    checks.append({"case":"verified chunk cache still checks existence before reusing an evicted object"})
     # A failed publication leaves unreferenced chunks; no rollback deletion.
     f=Fixture(runtime,source);a=f.store();idx=a["load_index"](a);idx["slots"]["one"]=f.slot(a,"valid");f.commit(a,idx)
     gc=f.attach(a);f.steps(gc);original=dict(f.files)

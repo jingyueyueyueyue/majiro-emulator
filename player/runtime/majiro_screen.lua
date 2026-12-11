@@ -20,6 +20,7 @@ local function multiply(a,b)
   return signed(low+high*65536)
 end
 function M.install(define,state,options)
+  local f32=options.modules('runtime/majiro_vm.lua').f32
   local profile=options.screen_controls or{coordinate_mode='double',home_direction=1,
     home_modulo=false,home_affects_input=true}
   local view={x=0,y=0,sx=1,sy=1}
@@ -85,7 +86,6 @@ function M.install(define,state,options)
   end)
   define('$grp_zoom',function(vm,args)
     assert(#args==1 and type(args[1])=='number','grp_zoom signature')
-    local f32=options.modules('runtime/majiro_vm.lua').f32
     local extent=converted(f32(args[1]*1000))
     if extent%2~=0 then extent=extent-1 end
     assert(extent>0 and extent<=32768,'grp_zoom extent outside supported window bounds')

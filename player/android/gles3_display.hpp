@@ -7,7 +7,7 @@
 namespace majiro::android_host {
 class Gles3Display {
     EGLDisplay display_=EGL_NO_DISPLAY;
-    EGLContext context_=EGL_NO_CONTEXT;
+    EGLContext context_=EGL_NO_CONTEXT,sdl_context_=EGL_NO_CONTEXT;
     SDL_Renderer* renderer_=nullptr;
     bool certified_=false;
     uint64_t scene_revision_=0;
@@ -15,6 +15,7 @@ class Gles3Display {
     GLuint cpu_video_=0;
     int cpu_video_width_=0,cpu_video_height_=0;
     struct Previous {EGLDisplay display;EGLContext context;EGLSurface draw,read;bool changed=false;};
+    Previous retained_{};
     bool make_current(EGLDisplay display,EGLSurface draw,EGLSurface read,EGLContext context){
         const auto started=SDL_GetTicksNS();
         const bool ok=eglMakeCurrent(display,draw,read,context);
@@ -37,7 +38,9 @@ class Gles3Display {
         if(surface==EGL_NO_SURFACE){error="SDL Android EGL surface unavailable";return false;}
         if(eglGetCurrentContext()==context_){
             if(eglGetCurrentSurface(EGL_DRAW)==surface&&eglGetCurrentSurface(EGL_READ)==surface)return true;
-            if(make_current(display_,surface,surface,context_))return true;
+            if(make_current(display_,surface,surface,context_)){
+                if(retained_.changed){retained_.draw=surface;retained_.read=surface;}return true;
+            }
             error="rebind integer EGL surface: "+std::to_string(eglGetError());return false;
         }
         if(renderer_){
@@ -54,7 +57,11 @@ class Gles3Display {
         if(!make_current(display_,surface,surface,context_)){error="make integer EGL context current: "+std::to_string(eglGetError());previous.changed=false;return false;}
         return true;
     }
-    void leave(const Previous& previous){if(previous.changed)make_current(previous.display,previous.draw,previous.read,previous.context);}
+    void leave(const Previous& previous,bool retain=false){
+        if(!previous.changed)return;
+        if(retain){retained_=previous;retained_.display=display_;retained_.context=sdl_context_;++context_retentions;return;}
+        make_current(previous.display,previous.draw,previous.read,previous.context);retained_={};
+    }
     bool surface_size(int& width,int& height,std::string& error){
         const auto surface=eglGetCurrentSurface(EGL_DRAW);EGLint w=0,h=0;
         if(surface==EGL_NO_SURFACE||!eglQuerySurface(display_,surface,EGL_WIDTH,&w)||!eglQuerySurface(display_,surface,EGL_HEIGHT,&h)){
@@ -89,13 +96,13 @@ class Gles3Display {
 public:
     majiro::render::IntegerDisplay pixels;
     uint64_t swaps=0;
-    uint64_t swap_ns=0,context_switch_calls=0,context_switch_ns=0,renderer_flush_ns=0;
+    uint64_t swap_ns=0,context_switch_calls=0,context_switch_ns=0,renderer_flush_ns=0,context_retentions=0;
     void (*swap_timing)(uint64_t duration_us)=nullptr;
     bool initialize(SDL_Renderer* renderer,std::string& error){
         if(context_!=EGL_NO_CONTEXT)return certified_;
         renderer_=renderer;
         if(!SDL_FlushRenderer(renderer)){error=SDL_GetError();return false;}
-        display_=eglGetCurrentDisplay();const auto shared=eglGetCurrentContext();
+        display_=eglGetCurrentDisplay();const auto shared=eglGetCurrentContext();sdl_context_=shared;
         if(display_==EGL_NO_DISPLAY||shared==EGL_NO_CONTEXT){error="SDL renderer does not expose an EGL share context";return false;}
         EGLint id=0;if(!eglQueryContext(display_,shared,EGL_CONFIG_ID,&id)){error="query SDL EGL configuration";return false;}
         const EGLint attributes[]={EGL_CONFIG_ID,id,EGL_NONE};EGLConfig config{};EGLint count=0;
@@ -109,8 +116,11 @@ public:
             ok=pixels.initialize(error);
             if(ok){
                 auto stats=std::tie(pixels.uploads,pixels.uploaded_bytes,pixels.sample_uploaded_bytes,
+                    pixels.sample_uploads,pixels.sample_cache_hits,pixels.solid_draws,
                     pixels.frames,pixels.draws,pixels.evictions,pixels.blits,pixels.uploads_by_origin,
-                    pixels.bytes_by_origin,pixels.upload_ns,pixels.offscreen_ns);
+                    pixels.bytes_by_origin,pixels.upload_ns,pixels.offscreen_ns,
+                    pixels.full_texture_uploads,pixels.partial_texture_uploads,pixels.unchanged_texture_versions,
+                    pixels.partial_upload_regions,pixels.partial_upload_bytes);
                 const auto saved=std::apply([](auto... values){return std::make_tuple(values...);},stats);
                 auto bytes=std::make_shared<std::vector<uint8_t>>(std::initializer_list<uint8_t>{10,20,30,128});
                 majiro::render::Draw draw;draw.texture={1,1,1,bytes};draw.source_alpha=true;
@@ -129,7 +139,17 @@ public:
                     majiro::render::Draw layer;layer.texture={uint64_t(n+2),w,h,source};layer.source_alpha=true;
                     majiro::render::unit_rectangle(layer,w,h,0,0,w,h,n%5-2,n%3-1);
                     majiro::render::DisplayList probe{w,h,uint32_t(n*7123),uint64_t(n+2),{layer}};
-                    const auto reference=majiro::render::materialize(probe);
+                    std::vector<uint8_t> reference(size_t(w)*h*4);
+                    for(size_t at=0;at<reference.size();at+=4){reference[at]=uint8_t(probe.clear);reference[at+1]=uint8_t(probe.clear>>8);
+                        reference[at+2]=uint8_t(probe.clear>>16);reference[at+3]=255;}
+                    for(int y=layer.top;y<layer.bottom;++y)for(int x=layer.left;x<layer.right;++x){
+                        const auto from=(size_t(y+layer.offset_y)*w+x+layer.offset_x)*4,to=(size_t(y)*w+x)*4;
+                        const auto* source=layer.texture.rgba->data()+from;auto* destination=reference.data()+to;
+                        const unsigned transparency=255-source[3];if(transparency>=255)continue;
+                        for(int c=0;c<4;++c)destination[c]=uint8_t(transparency==0?source[c]:
+                            (unsigned(destination[c])*(transparency+1)+source[c]*(256-transparency))>>8);
+                    }
+                    for(size_t p=3;p<reference.size();p+=4)reference[p]=255;
                     if(!pixels.scene_frame(w,h,reference,error)||!pixels.render(probe,error)||!pixels.read(result,error)){
                         ok=false;break;
                     }
@@ -145,25 +165,30 @@ public:
     }
     EGLDisplay shared_display()const{return certified_?display_:EGL_NO_DISPLAY;}
     EGLContext shared_context()const{return certified_?context_:EGL_NO_CONTEXT;}
-    bool with_context(const std::function<bool()>& action,std::string& error){
+    bool with_context(const std::function<bool()>& action,std::string& error,bool retain=false){
         Previous previous;if(!enter(previous,error))return false;
-        try{const bool ok=action();leave(previous);return ok;}catch(...){leave(previous);throw;}
+        const auto restore=[&]{
+            if(retained_.changed){const auto saved=retained_;retained_={};make_current(saved.display,saved.draw,saved.read,saved.context);}
+            else if(previous.changed){auto restored=previous;restored.display=display_;restored.context=sdl_context_;leave(restored);}
+        };
+        try{const bool ok=action();if(ok&&retain)leave(previous,true);else restore();return ok;}
+        catch(...){restore();throw;}
     }
     bool prepare_list(SDL_Renderer* renderer,const majiro::render::DisplayList& list,std::string& error){
         if(!initialize(renderer,error))return false;
-        return with_context([&]{cpu_scene_=false;return pixels.render(list,error);},error);
+        return with_context([&]{cpu_scene_=false;return pixels.render(list,error);},error,true);
     }
     bool draw(SDL_Renderer* renderer,const majiro::render::DisplayList& list,std::string& error){
         if(!initialize(renderer,error))return false;
         return with_context([&]{cpu_scene_=false;int w,h;if(!pixels.render(list,error)||!surface_size(w,h,error))return false;
-            const auto view=output_view(w,h);return pixels.present(w,h,true,error,&view)&&swap(error);},error);
+            const auto view=output_view(w,h);return pixels.present(w,h,true,error,&view)&&swap(error);},error,true);
     }
     bool scene_frame(SDL_Renderer* renderer,int width,int height,const std::vector<uint8_t>& bytes,uint64_t revision,std::string& error){
         if(!initialize(renderer,error))return false;
         if(cpu_scene_&&scene_revision_==revision&&pixels.width()==width&&pixels.height()==height)return true;
         return with_context([&]{
             if(bytes.empty()||width<=0||height<=0){pixels.invalidate();cpu_scene_=true;scene_revision_=revision;return true;}
-            const bool ok=pixels.scene_frame(width,height,bytes,error);if(ok){cpu_scene_=true;scene_revision_=revision;}return ok;},error);
+            const bool ok=pixels.scene_frame(width,height,bytes,error);if(ok){cpu_scene_=true;scene_revision_=revision;}return ok;},error,true);
     }
     bool capture_scene(std::vector<uint8_t>& bytes,int& width,int& height,std::string& error){
         return with_context([&]{width=pixels.width();height=pixels.height();
@@ -196,6 +221,7 @@ public:
                 }else glTexSubImage2D(GL_TEXTURE_2D,0,0,0,video_width,video_height,GL_RGBA,GL_UNSIGNED_BYTE,video->data());
                 pixels.upload_ns+=SDL_GetTicksNS()-upload_started;
                 pixels.record_upload(video->size(),majiro::render::Texture::UploadOrigin::dynamic);
+                ++pixels.full_texture_uploads;
                 // Movie rectangles belong to the current SDL client, even
                 // when the retained CPU scene has a different resolution.
                 int logical_w=0,logical_h=0;
@@ -203,7 +229,7 @@ public:
                 if(!pixels.overlay(cpu_video_,video_width,video_height,rectangle.x,rectangle.y,rectangle.w,rectangle.h,
                     w,h,logical_w,logical_h,error,&view,true))return false;
             }
-            return swap(error);},error);
+            return swap(error);},error,true);
     }
     bool draw_shared(SDL_Renderer* renderer,GLuint texture,int width,int height,const SDL_FRect& rectangle,
                      bool show_scene,std::string& error){
@@ -215,13 +241,15 @@ public:
             // client is 480x272. Texture storage cannot define this scale.
             int logical_width=0,logical_height=0;
             if(!logical_size(w,h,logical_width,logical_height,error))return false;
-            return pixels.overlay(texture,width,height,rectangle.x,rectangle.y,rectangle.w,rectangle.h,w,h,logical_width,logical_height,error,&view)&&swap(error);},error);
+            return pixels.overlay(texture,width,height,rectangle.x,rectangle.y,rectangle.w,rectangle.h,w,h,logical_width,logical_height,error,&view)&&swap(error);},error,true);
     }
     void invalidate(){
         if(context_==EGL_NO_CONTEXT)return;
         std::string ignored;if(!with_context([&]{if(cpu_video_)glDeleteTextures(1,&cpu_video_);pixels.clear();return true;},ignored))pixels.abandon();
+        if(retained_.changed){make_current(retained_.display,retained_.draw,retained_.read,retained_.context);retained_={};}
         cpu_video_=0;cpu_video_width_=cpu_video_height_=0;
-        eglDestroyContext(display_,context_);context_=EGL_NO_CONTEXT;display_=EGL_NO_DISPLAY;certified_=false;renderer_=nullptr;cpu_scene_=false;
+        eglDestroyContext(display_,context_);context_=EGL_NO_CONTEXT;sdl_context_=EGL_NO_CONTEXT;
+        display_=EGL_NO_DISPLAY;certified_=false;renderer_=nullptr;cpu_scene_=false;
     }
 };
 }

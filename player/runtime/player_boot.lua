@@ -9,10 +9,19 @@ if jit_options_available then
   jit_options.start('maxtrace=4096','maxmcode=8192','sizemcode=8192')
 end
 local module_chunks={}
+local module_values={}
+local cache_modules=not os.getenv or os.getenv('MAJIRO_MODULE_CACHE')~='0'
+local function pack(...)return{n=select('#',...),...}end
 local function module(path)
+  local cached=module_values[path]
+  if cached then return unpack(cached,1,cached.n)end
   local chunk=module_chunks[path]
   if not chunk then
     chunk=assert(loadstring(HOST.asset_text(path),path));module_chunks[path]=chunk
+  end
+  if cache_modules then
+    cached=pack(chunk());module_values[path]=cached
+    return unpack(cached,1,cached.n)
   end
   return chunk()
 end
@@ -33,6 +42,13 @@ PLAYER_VERIFY_TEXT_RESOURCE=resources.verify
 resources.preflight()
 startup_phase('preflight')
 local configuration=module('runtime/player_configuration.lua').make()
+local translation_wait_ms=1500
+local configured_wait=configuration.environment.MAJIRO_TRANSLATION_WAIT_MS
+if configured_wait=='legacy'then translation_wait_ms=15000
+elseif configured_wait~=nil then
+  translation_wait_ms=assert(tonumber(configured_wait),'invalid MAJIRO_TRANSLATION_WAIT_MS')
+  translation_wait_ms=math.max(0,math.min(15000,math.floor(translation_wait_ms)))
+end
 -- The host selects the resident GPU backend when supported and falls back to
 -- CPU composition; MAJIRO_RENDER_BACKEND remains an explicit override.
 if HOST.render_backend then HOST.render_backend(configuration.environment.MAJIRO_RENDER_BACKEND or'auto')end
@@ -73,7 +89,9 @@ local vm
 local online
 local codec=module('runtime/majiro_codec.lua')
 local store=module('runtime/majiro_store.lua').new(codec,HOST.storage,identity,{},{partition_foreign=true,
-  progress_codec=module('runtime/majiro_progress.lua')})
+  progress_codec=module('runtime/majiro_progress.lua'),
+  chunk_dedup=configuration.environment.MAJIRO_SAVE_CHUNK_DEDUP~='0',
+  index_dedup=configuration.environment.MAJIRO_SAVE_INDEX_DEDUP~='0'})
 store.path=function(name)return 'save://'..name end
 local compatibility_module=module('runtime/majiro_save_compatibility.lua')
 compatibility_module.log=function(message)
@@ -148,6 +166,13 @@ local options={
   screen_fit=HOST.screen_fit,
   file_read=HOST.script_file_read,file_write=HOST.script_file_write,
   external_save=HOST.external_save,
+  capture_syscall=configuration.environment.MAJIRO_SYSCALL_DIAGNOSTICS=='1',
+  text_width_cache=configuration.environment.MAJIRO_TEXT_WIDTH_CACHE~='0',
+  history_layout_cache=configuration.environment.MAJIRO_HISTORY_LAYOUT_CACHE~='0',
+  registry_write_dedup=configuration.environment.MAJIRO_SAVE_WRITE_DEDUP~='0',
+  save_recipe_single_replay=configuration.environment.MAJIRO_SAVE_RECIPE_SINGLE_REPLAY~='0',
+  reuse_empty_args=configuration.environment.MAJIRO_REUSE_EMPTY_ARGS~='0',
+  lazy_tile_tables=configuration.environment.MAJIRO_LAZY_TILE_TABLES~='0',
   registry=persisted.registry,progress=persisted.progress,saved_settings=persisted.settings,
   preference_tokens=not persisted.persistent_globals and persisted.preference_tokens or nil,
   store=store,storage=HOST.storage,set_clock=function(value)clock=value;HOST.set_clock(value)end,
@@ -213,7 +238,7 @@ local function update_online()
   online=translation_tools.new{
     host=HOST.translation,
     json=module('runtime/majiro_json.lua'),mode='online',game=identity,opcodes=opcodes,names=names,
-    now=function()return clock end,wait_ms=15000,
+    now=function()return clock end,wait_ms=translation_wait_ms,
     speaker_popup=tonumber(configuration.environment.NAMEPOPUP)==1,
     hash=function(value)return assert(HOST.storage('sha256\n'..value):match('^OK ([0-9a-f]+)$'))end,
   }
@@ -246,6 +271,8 @@ local function update_instruction_hook()
 end
 vm=module('runtime/majiro_vm.lua').new{
   native_run=configuration.environment.MAJIRO_NATIVE_VM~='lua'and HOST.native_vm_run or nil,
+  native_line=configuration.environment.MAJIRO_NATIVE_LINE~='0',
+  capture_syscall=configuration.environment.MAJIRO_SYSCALL_DIAGNOSTICS=='1',
   transaction_active=function()return system.state.invalidate==false end,
   opcodes=opcodes,syscall=system.invoke,loader=function(name)
     return resources.apply(HOST.script(name))
@@ -261,6 +288,7 @@ vm=module('runtime/majiro_vm.lua').new{
 }
 update_instruction_hook()
 local tick_serial=0
+local empty_args=configuration.environment.MAJIRO_REUSE_EMPTY_ARGS~='0'and{}or nil
 local sprite_update_serial=-1
 local sprite_update_clock
 local function update_sprites_once()
@@ -307,7 +335,7 @@ function PLAYER_TICK(now,event)
   sprite_update_serial=tick_serial;sprite_update_clock=clock
   local requested=system.state.settings.font_quality
   if requested~=nil then
-    local quality=requested==2 and(system.providers['$is_fast_mode'](vm,{})~=0 and 0 or 1)or requested
+    local quality=requested==2 and(system.providers['$is_fast_mode'](vm,empty_args or{})~=0 and 0 or 1)or requested
     if quality~=last_font_quality then HOST.service('font_quality',tostring(quality));last_font_quality=quality end
   end
   if not system.dialogs.active()then
@@ -372,6 +400,7 @@ function PLAYER_SHUTDOWN()
   if #failures>0 then error(table.concat(failures,'; '),0)end
 end
 function PLAYER_DEBUG()
+  vm.capture_syscall=true
   return codec.encode{status=vm.status,steps=vm.steps,problem=vm.problem,
     last_syscall=vm.last_syscall,trace=vm:trace_view(),opcode_counts=vm.opcode_counts,
     syscall_counts=vm.syscall_counts,mjo_calls=vm.call_count,syscalls=vm.syscall_count,
@@ -505,6 +534,7 @@ function PLAYER_MJO_PROFILE(mode)
   return report
 end
 function PLAYER_STATUS()
+  vm.capture_syscall=true
   local state=system.state
   local runtime=runtime_compiler_status()
   for _,script in pairs(vm.scripts)do

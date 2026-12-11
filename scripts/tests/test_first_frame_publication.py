@@ -27,6 +27,7 @@ def main():
     factory=lua.execute("""
       return function(tick_source,helper_source)
         local prefix=[[
+          local configuration={environment={}}
           local clock,last_font_quality,last_present_reply=0,nil,nil
           local budget_clock=function()return 0 end
           local tick_budget_seconds=0.010

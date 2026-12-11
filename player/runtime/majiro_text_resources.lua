@@ -120,6 +120,10 @@ end
 function M.new(mode,config,host,modules)
   assert(mode=='original'or mode=='local'or mode=='online','invalid text resource mode')
   local api={metadata_digest='',required={},seen={}}
+  api.preflight_cache=not os.getenv or os.getenv('MAJIRO_PATCH_PREFLIGHT_CACHE')~='0'
+  api.preflight_cache_limit=8;api.preflight_cache_bytes=2*1024*1024
+  local preflight_scripts={};local preflight_count,preflight_bytes=0,0
+  local recording_preflight=false
   local function hash(raw)
     return assert(host.storage('sha256\n'..raw):match('^OK ([0-9a-f]+)$'),'text hash unavailable')
   end
@@ -209,13 +213,28 @@ function M.new(mode,config,host,modules)
     else assert(kind=='original','unverified local text resource: '..path)end
   end
   function api.apply(script)
+    local name=script.name
+    local cached=api.preflight_cache and name and preflight_scripts[name]
+    if cached and cached.sha==script.source_sha256 and cached.origin==script.text_origin and
+        cached.path==script.resource_path and cached.patch_source==script.patch_source and
+        cached.encoding==script.text_encoding then return cached.script end
     if (api.raw or api.text)and script.materialize then script:materialize()end
     if api.raw then script=api.raw.apply(script)end
     if api.text then script=api.text.apply(script)end
+    local size=tonumber(script.code_size)or 0
+    if recording_preflight and api.preflight_cache and name and script.source_sha256 and
+        not preflight_scripts[name]and preflight_count<api.preflight_cache_limit and
+        preflight_bytes+size<=api.preflight_cache_bytes then
+      preflight_scripts[name]={script=script,sha=script.source_sha256,
+        origin=script.text_origin,path=script.resource_path,patch_source=script.patch_source,
+        encoding=script.text_encoding}
+      preflight_count=preflight_count+1;preflight_bytes=preflight_bytes+size
+    end
     return script
   end
   function api.preflight()
     local has_start=false
+    recording_preflight=true
     for _,name in ipairs(host.text_resource_names())do
       has_start=has_start or name=='start.mjo'
       if name:match('%.mjo$')then
@@ -228,6 +247,7 @@ function M.new(mode,config,host,modules)
       elseif name:match('%.txt$')and not api.required[name]then pin_text_resource(host,name)
       else utf8(host.resource_text(name))end
     end
+    recording_preflight=false
     assert(has_start,'Original start.mjo is unavailable. Restore the original game resources before launching.')
     for name,entry in pairs(api.required)do
       if name:match('%.mjo$')or name:match('%.cfg$')or name:match('%.env$')or name:match('%.txt$')then

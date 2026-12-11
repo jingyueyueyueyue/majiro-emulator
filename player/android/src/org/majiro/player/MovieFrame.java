@@ -69,6 +69,5 @@ final class MovieFrame {
         if(packed==null)packed=MovieFramePixels.pack(slot.buffer,width,height,sequence);
         return packed;
     }
-    synchronized int[] copyArray() {return arrayReadOnly().clone();}
     synchronized boolean hasPackedArray(){return packed!=null;}
 }

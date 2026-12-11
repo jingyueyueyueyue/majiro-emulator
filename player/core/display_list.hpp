@@ -8,6 +8,7 @@
 #include <tuple>
 #include <vector>
 #include "pixel_effects.hpp"
+#include "screen_present.hpp"
 
 namespace majiro::render {
 struct Texture {
@@ -16,6 +17,7 @@ struct Texture {
     int width=0,height=0;
     std::shared_ptr<const std::vector<uint8_t>> rgba;
     UploadOrigin upload_origin=UploadOrigin::dynamic;
+    int source_page=0;
 };
 struct GlyphPosition {
     int slot=0,x=0,y=0;
@@ -116,7 +118,7 @@ inline void unit_rectangle(Draw& draw,int destination_w,int destination_h,int sx
 }
 
 inline int glyph_outline_rows(int width){return (256+width-1)/width;}
-inline void materialize_glyph_batch(const Draw& draw,int width,std::vector<uint8_t>& pixels){
+inline void materialize_glyph_batch(const Draw& draw,int width,std::vector<uint8_t>& pixels,bool opaque){
     const auto& glyphs=*draw.glyphs;
     const int scale=glyphs.scale,edge=16*scale;
     const unsigned alpha=draw.color>>24;
@@ -144,6 +146,7 @@ inline void materialize_glyph_batch(const Draw& draw,int width,std::vector<uint8
                         (c==3?source_alpha:rgb[c]);
                     dest[c]=uint8_t(anti==0?value:(unsigned(dest[c])*(anti+1)+value*(256-anti))>>8);
                 }
+                if(opaque)dest[3]=255;
             }
         }
     }
@@ -151,6 +154,11 @@ inline void materialize_glyph_batch(const Draw& draw,int width,std::vector<uint8
 // Only used when a later legacy home-offset needs the preceding GPU client
 // border. Normal GPU frames retain the immutable list without CPU composition.
 inline std::vector<uint8_t> materialize(const DisplayList& list,bool opaque=true){
+#ifdef MAJIRO_PIXELS_DISABLE_C11
+    const bool force_opaque=false;
+#else
+    const bool force_opaque=opaque;
+#endif
     const auto raw_copy=[](const Draw& draw){
         return draw.kind==Draw::copy&&!draw.mask.rgba&&draw.samples_x.empty()&&draw.samples_y.empty();
     };
@@ -159,7 +167,10 @@ inline std::vector<uint8_t> materialize(const DisplayList& list,bool opaque=true
     if(draw_at!=list.draws.end()&&raw_copy(*draw_at)&&draw_at->left==0&&draw_at->top==0&&
        draw_at->right==list.width&&draw_at->bottom==list.height&&draw_at->offset_x==0&&draw_at->offset_y==0&&
        draw_at->texture.width==list.width&&draw_at->texture.height==list.height){
-        pixels=*draw_at->texture.rgba;
+        if(force_opaque){
+            pixels.resize(draw_at->texture.rgba->size());
+            majiro::screen::copy_opaque(pixels.data(),draw_at->texture.rgba->data(),pixels.size());
+        }else pixels=*draw_at->texture.rgba;
         ++draw_at;
     }else{
         pixels.resize(size_t(list.width)*list.height*4);
@@ -168,13 +179,16 @@ inline std::vector<uint8_t> materialize(const DisplayList& list,bool opaque=true
     for(;draw_at!=list.draws.end();++draw_at){
         const auto& draw=*draw_at;
         if(draw.kind==Draw::glyph_batch){
-            materialize_glyph_batch(draw,list.width,pixels);
+            materialize_glyph_batch(draw,list.width,pixels,force_opaque);
             continue;
         }
         const bool linear_modulation=draw.kind==Draw::modulated&&draw.samples_x.empty()&&draw.samples_y.empty();
         const bool linear_blend=draw.kind==Draw::extcopy&&draw.samples_x.empty()&&draw.samples_y.empty()&&
             (!draw.mask.rgba||draw.effective_alpha);
-        if(raw_copy(draw)||linear_blend||linear_modulation){
+        // The integer shader samples an unmapped 1×1 texture at (0,0).
+        const bool solid=draw.texture.width==1&&draw.texture.height==1&&
+            draw.samples_x.empty()&&draw.samples_y.empty();
+        if(!solid&&(raw_copy(draw)||linear_blend||linear_modulation)){
             if(draw.left>=draw.right||draw.top>=draw.bottom)continue;
             if(linear_blend&&draw.anti==255)continue;
             const auto row_width=size_t(draw.right-draw.left);
@@ -194,19 +208,21 @@ inline std::vector<uint8_t> materialize(const DisplayList& list,bool opaque=true
                     raster::blend_constant(destination,source,row_width*4,unsigned(draw.anti));
                 else
                     std::copy_n(source,row_width*4,destination);
+                if(force_opaque)majiro::screen::copy_opaque(destination,destination,row_width*4);
             }
             continue;
         }
         for(int y=draw.top;y<draw.bottom;++y)for(int x=draw.left;x<draw.right;++x){
-            const int sx=draw.samples_x.empty()?x+draw.offset_x:draw.samples_x[size_t(x)];
-            const int sy=draw.samples_y.empty()?y+draw.offset_y:draw.samples_y[size_t(y)];
+            const int sx=solid?0:draw.samples_x.empty()?x+draw.offset_x:draw.samples_x[size_t(x)];
+            const int sy=solid?0:draw.samples_y.empty()?y+draw.offset_y:draw.samples_y[size_t(y)];
             if(sx<0||sy<0)continue;
             const size_t from=(size_t(sy)*draw.texture.width+sx)*4,to=(size_t(y)*list.width+x)*4;
             unsigned s[4];for(int c=0;c<4;++c)s[c]=(*draw.texture.rgba)[from+c];
             auto* d=pixels.data()+to;
             const unsigned alpha=draw.mask.rgba?255u-(*draw.mask.rgba)[from]:s[3];
             unsigned anti=unsigned(draw.anti);
-            if(draw.kind==Draw::copy){if(draw.source_alpha||draw.mask.rgba)s[3]=alpha;for(int c=0;c<4;++c)d[c]=uint8_t(s[c]);continue;}
+            if(draw.kind==Draw::copy){if(draw.source_alpha||draw.mask.rgba)s[3]=alpha;for(int c=0;c<4;++c)d[c]=uint8_t(s[c]);
+                if(force_opaque)d[3]=255;continue;}
             if(draw.kind==Draw::modulated){anti=255-(alpha*((draw.color&255)+1)>>8);for(int c=0;c<3;++c)s[c]=s[c]*(((draw.color>>((c+1)*8))&255)+1)>>8;s[3]=alpha;}
             else if(draw.kind==Draw::glyph_foreground||draw.kind==Draw::glyph_outline){anti=255-alpha*(draw.color>>24)/255;
                 if(draw.kind==Draw::glyph_foreground){for(int c=0;c<3;++c)s[c]=(draw.color>>(c*8))&255;s[3]=255;}}
@@ -215,6 +231,7 @@ inline std::vector<uint8_t> materialize(const DisplayList& list,bool opaque=true
                     if(draw.mode==1)d[c]=uint8_t(std::min(255u,value+(anti==0?s[c]:s[c]*(255-anti)>>8)));
                     else if(draw.mode==3)d[c]=uint8_t(((((s[c]+1)*value>>8)*(255-anti))+value*(anti+1))>>8);
                     else d[c]=uint8_t(anti==0?std::max(value,s[c]):(std::max(value,s[c])*(256-anti)+value*anti)>>8);}
+                if(force_opaque)d[3]=255;
                 continue;
             }else{
                 anti+=(draw.source_alpha||draw.mask.rgba)?255-alpha:0;
@@ -223,9 +240,12 @@ inline std::vector<uint8_t> materialize(const DisplayList& list,bool opaque=true
             }
             if(anti>=255)continue;
             for(int c=0;c<4;++c)d[c]=uint8_t(anti==0?s[c]:(unsigned(d[c])*(anti+1)+s[c]*(256-anti))>>8);
+            if(force_opaque)d[3]=255;
         }
     }
+#ifdef MAJIRO_PIXELS_DISABLE_C11
     if(opaque)for(size_t n=3;n<pixels.size();n+=4)pixels[n]=255;
+#endif
     return pixels;
 }
 }

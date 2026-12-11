@@ -30,7 +30,12 @@ local function product(a,b,signed)
   return low,high
 end
 function M.install(define,state,options)
-  local program=options.modules('runtime/majiro_tile_program.lua')
+  local program
+  local function load_program()
+    if not program then program=options.modules('runtime/majiro_tile_program.lua')end
+    return program
+  end
+  if options.lazy_tile_tables==false then load_program()end
   local argument_counts={[0xaefc64da]=1,[0xb758ac4e]=1,[0xbb9d7a7f]=1,[0xbef4edfa]=2,
     [0xca5c98f2]=1,[0xd481e1a2]=2,[0xd583668c]=0,[0xda60f137]=1,[0xe316a8f2]=0,
     [0xe5a2ce14]=3,[0xebb5886c]=1,[0xf0fd9886]=1,[0xf5e5be93]=0,[0xfaf17b1c]=0,
@@ -41,6 +46,7 @@ function M.install(define,state,options)
   state.tiles=state.tiles or{}
   state.tiles.memory=state.tiles.memory or{}
   local function execute(vm,hash,args,raw)
+    local program=load_program()
     assert(#args==argument_counts[hash],'recovered tile syscall argument count')
     local memory=state.tiles.memory
     local temporary={}
@@ -219,7 +225,8 @@ function M.install(define,state,options)
         else error('unknown recovered tile boundary')end
         at=pop()
       else
-        local row=assert(program.code[at],string.format('tile operation missing %08x',at))
+        local row=program.code[at]
+        if not row then error(string.format('tile operation missing %08x',at))end
         local following,op,a,b,c=row[1],row[2],row[3],row[4],row[5]
         at=following
         if op=='mov'or op=='movdqu'or op=='movdqa'or op=='movq'or op=='movd'then
@@ -288,11 +295,13 @@ function M.install(define,state,options)
     state.tiles.last_operation_count=budget
     return result or 0
   end
-  for hash in pairs(program.entries)do
+  for hash in pairs(argument_counts)do
     local number=hash
     define(number,function(vm,args)return execute(vm,number,args,false)end)
   end
-  local api={execute=function(vm,hash,args)return execute(vm,hash,args,true)end,program=program}
+  local api={execute=function(vm,hash,args)return execute(vm,hash,args,true)end}
+  if program then api.program=program
+  else api.program=setmetatable({},{__index=function(_,key)return load_program()[key]end})end
   -- The immutable operation graph belongs to the module, not saved gameplay.
   state.tiles_analysis={execute=api.execute}
   return api

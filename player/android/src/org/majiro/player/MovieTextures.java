@@ -290,13 +290,6 @@ public final class MovieTextures {
                 }catch(RuntimeException failure){fail("movie lifecycle: "+failure);}
             }});
         }
-        int shader(int type,String source) throws IOException {
-            int value=GLES20.glCreateShader(type);
-            GLES20.glShaderSource(value,source);GLES20.glCompileShader(value);
-            int[] ok=new int[1];GLES20.glGetShaderiv(value,GLES20.GL_COMPILE_STATUS,ok,0);
-            if(ok[0]==0)throw new IOException("movie shader: "+GLES20.glGetShaderInfoLog(value));
-            return value;
-        }
         void initializeGl() throws Exception {
             shared=new VideoSharedTexture(receipt.generation);
             sharedMode=sharedContextOwned=shared.open();
@@ -326,21 +319,13 @@ public final class MovieTextures {
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,GLES20.GL_TEXTURE_MAG_FILTER,GLES20.GL_LINEAR);
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,GLES20.GL_TEXTURE_WRAP_S,GLES20.GL_CLAMP_TO_EDGE);
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,GLES20.GL_TEXTURE_WRAP_T,GLES20.GL_CLAMP_TO_EDGE);
-            int vertex=shader(GLES20.GL_VERTEX_SHADER,
-                "attribute vec2 p;attribute vec2 t;uniform mat4 m;varying vec2 uv;"
-                +"void main(){gl_Position=vec4(p,0.,1.);uv=(m*vec4(t,0.,1.)).xy;}");
-            int fragment=shader(GLES20.GL_FRAGMENT_SHADER,
-                "#extension GL_OES_EGL_image_external : require\nprecision mediump float;"
-                +"varying vec2 uv;uniform samplerExternalOES s;void main(){gl_FragColor=texture2D(s,uv);}");
-            program=GLES20.glCreateProgram();GLES20.glAttachShader(program,vertex);
-            GLES20.glAttachShader(program,fragment);GLES20.glLinkProgram(program);
-            GLES20.glDeleteShader(vertex);GLES20.glDeleteShader(fragment);
-            int[] linked=new int[1];GLES20.glGetProgramiv(program,GLES20.GL_LINK_STATUS,linked,0);
-            if(linked[0]==0)throw new IOException("movie GL program link");
-            positionAttribute=GLES20.glGetAttribLocation(program,"p");
-            textureAttribute=GLES20.glGetAttribLocation(program,"t");
-            transformUniform=GLES20.glGetUniformLocation(program,"m");
-            samplerUniform=GLES20.glGetUniformLocation(program,"s");
+            MovieShaderCache.Program shaderProgram=sharedContextOwned?
+                MovieShaderCache.acquire(display,glContext):MovieShaderCache.compile();
+            program=shaderProgram.id;
+            positionAttribute=shaderProgram.position;
+            textureAttribute=shaderProgram.texture;
+            transformUniform=shaderProgram.transform;
+            samplerUniform=shaderProgram.sampler;
             texture=new SurfaceTexture(textureId);
             texture.setOnFrameAvailableListener(new SurfaceTexture.OnFrameAvailableListener(){
                 @Override public void onFrameAvailable(SurfaceTexture owner){
@@ -370,11 +355,11 @@ public final class MovieTextures {
             return snapshot(false);
         }
         int[] snapshot(boolean forceCpu) throws Exception {
-            if(!sharedContextOwned){synchronized(this){return closed||pixels==null?null:pixels.copyArray();}}
+            if(!sharedContextOwned){synchronized(this){return closed||pixels==null?null:pixels.arrayReadOnly();}}
             if(Thread.currentThread()==thread){
                 if(forceCpu)sharedMode=false;
                 if(pixels==null&&sequence>0&&!closed)materializeFrame();
-                synchronized(this){return closed||pixels==null?null:pixels.copyArray();}
+                synchronized(this){return closed||pixels==null?null:pixels.arrayReadOnly();}
             }
             final CountDownLatch completed=new CountDownLatch(1);
             final Exception[] failure={null};final int[][] result={null};
@@ -385,7 +370,7 @@ public final class MovieTextures {
                     // decoder callback must keep publishing real CPU pixels.
                     if(forceCpu)sharedMode=false;
                     if(!closed&&pixels==null&&sequence>0)materializeFrame();
-                    synchronized(this){if(!closed&&pixels!=null)result[0]=pixels.copyArray();}
+                    synchronized(this){if(!closed&&pixels!=null)result[0]=pixels.arrayReadOnly();}
                 }catch(Exception error){failure[0]=error;}
                 finally{completed.countDown();}
             })){if(closed)return null;throw new IOException("movie snapshot owner closed");}
@@ -530,7 +515,7 @@ public final class MovieTextures {
                         catch(RuntimeException failure){cleanupFailure("movie framebuffer release failed",failure);}
                         try{if(cpuTexture!=0)GLES20.glDeleteTextures(1,new int[]{cpuTexture},0);}
                         catch(RuntimeException failure){cleanupFailure("movie CPU texture release failed",failure);}
-                        try{if(program!=0)GLES20.glDeleteProgram(program);}
+                        try{if(program!=0&&!sharedContextOwned)GLES20.glDeleteProgram(program);}
                         catch(RuntimeException failure){cleanupFailure("movie GL program release failed",failure);}
                         try{if(textureId!=0)GLES20.glDeleteTextures(1,new int[]{textureId},0);}
                         catch(RuntimeException failure){cleanupFailure("movie GL texture release failed",failure);}

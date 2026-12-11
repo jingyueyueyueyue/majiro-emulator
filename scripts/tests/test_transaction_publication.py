@@ -37,6 +37,7 @@ def gate(runtime, source):
     ''')
     prefix = r'''
       local clock,last_font_quality,last_present_reply=0,nil,nil
+      local configuration={environment={}}
       local budget_clock=function()return 0 end
       local tick_budget_seconds,tick_hard_budget_seconds=0.010,0.032
       local submitted_frames,last_flush=0,0
@@ -109,6 +110,7 @@ def native_present_checks(runtime):
     lua = runtime(unpack_returned_tuples=True)
     fixture = r'''
       local clock=0
+      local configuration={environment={}}
       local options={}
       local vm={host_budget_exhausted=false}
       local ack_sequence,draws,updates=0,0,0

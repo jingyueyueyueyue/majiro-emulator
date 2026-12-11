@@ -21,8 +21,13 @@ import java.util.LinkedHashMap;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
-/** Bounded background translation, exact line IDs and provider-separated persistent cache. */
+/**
+ * Bounded background translation, exact line IDs and provider-separated persistent cache.
+ * sequence/failure_sequence are scalar progress polls; fallback_after and retry_after
+ * return remaining milliseconds without loading settings or decoding JSON.
+ */
 public final class TranslationService {
     private static final ThreadPoolExecutor WORKER=new ThreadPoolExecutor(1,1,30,TimeUnit.SECONDS,
         new ArrayBlockingQueue<Runnable>(8),new ThreadPoolExecutor.AbortPolicy());
@@ -31,9 +36,30 @@ public final class TranslationService {
     private static final LinkedHashMap<String,String> memory=new LinkedHashMap<String,String>(256,.75f,true){
         @Override protected boolean removeEldestEntry(java.util.Map.Entry<String,String> e){return size()>2000;}
     };
-    private static long retryAfter;
+    private static final long DISPLAY_LOG_INTERVAL_MS=2000, FALLBACK_DELAY_MS=1500;
+    private static final Object STATUS_LOCK=new Object(),SEQUENCE_LOCK=new Object();
+    private static final AtomicLong completionSequence=new AtomicLong(), failureSequence=new AtomicLong();
+    private static long retryAfter,lastDisplayLog=Long.MIN_VALUE;
+    private static volatile long fallbackAfter;
     private static volatile String state="未启用";
     private TranslationService(){}
+    private static long remaining(long deadline){
+        return Math.max(0,deadline-SystemClock.elapsedRealtime());
+    }
+    private static long retryRemaining(){
+        synchronized(pending){return remaining(retryAfter);}
+    }
+    private static void completed(){
+        synchronized(SEQUENCE_LOCK){fallbackAfter=0;completionSequence.incrementAndGet();}
+    }
+    private static void unavailable(){
+        synchronized(SEQUENCE_LOCK){
+            fallbackAfter=SystemClock.elapsedRealtime()+FALLBACK_DELAY_MS;
+            failureSequence.set(completionSequence.get()+1);
+            completionSequence.incrementAndGet();
+        }
+        state="翻译暂不可用，显示原文";
+    }
     private static String request(String base,String key,String endpoint,JSONObject body) throws Exception {
         HttpURLConnection connection=(HttpURLConnection)new URL(TranslationSettings.normalizeUrl(base)+endpoint).openConnection();
         connection.setConnectTimeout(12000);connection.setReadTimeout(45000);connection.setInstanceFollowRedirects(false);
@@ -74,16 +100,22 @@ public final class TranslationService {
     private static String cacheKey(TranslationSettings settings,String game,String id) throws Exception {
         return cacheKeys.get(settings.url,settings.model,game,id);
     }
+    private static void missing(String key){
+        synchronized(memory){if(memory.get(key)==null)memory.put(key,"");}
+    }
     private static String cached(Context context,String key) {
         synchronized(memory){String value=memory.get(key);if(value!=null)return value;}
         File file=new File(directory(context),key+".json");
-        if(!file.isFile()||file.length()>128*1024)return"";
+        if(!file.isFile()||file.length()>128*1024){missing(key);return"";}
         try(FileInputStream input=new FileInputStream(file);ByteArrayOutputStream out=new ByteArrayOutputStream()){
             byte[] buffer=new byte[4096];int n;
-            while((n=input.read(buffer))>0){if(out.size()+n>128*1024)return"";out.write(buffer,0,n);}
+            while((n=input.read(buffer))>0){
+                if(out.size()+n>128*1024){missing(key);return"";}
+                out.write(buffer,0,n);
+            }
             String value=new JSONObject(new String(out.toByteArray(),StandardCharsets.UTF_8)).getString("text");
             synchronized(memory){memory.put(key,value);}return value;
-        }catch(Exception ignored){return"";}
+        }catch(Exception ignored){missing(key);return"";}
     }
     private static void store(Context context,String key,String value) throws Exception {
         File folder=directory(context),file=new File(folder,key+".json"),temporary=new File(folder,key+".writing");
@@ -95,13 +127,25 @@ public final class TranslationService {
     }
     public static String call(Context context,String action,String payload) {
         try {
+            if(action.equals("sequence"))return Long.toString(completionSequence.get());
+            if(action.equals("failure_sequence"))return Long.toString(failureSequence.get());
+            if(action.equals("fallback_after"))return Long.toString(remaining(fallbackAfter));
+            if(action.equals("retry_after"))return Long.toString(retryRemaining());
+            if(action.equals("status"))return state;
             TranslationSettings settings=TranslationSettings.load(context);
             if(action.equals("config"))return new JSONObject().put("mode",settings.mode).put("context",settings.context)
                 .put("generation",Integer.toHexString(System.identityHashCode(settings)))
-                .put("ready",!settings.url.isEmpty()&&!settings.model.isEmpty()).toString();
-            if(action.equals("status"))return state;
+                .put("ready",!settings.url.isEmpty()&&!settings.model.isEmpty())
+                .put("sequence",completionSequence.get()).put("failure_sequence",failureSequence.get())
+                .put("fallback_after",remaining(fallbackAfter)).put("retry_after",retryRemaining()).toString();
             if(action.equals("clear")) {
-                WORKER.getQueue().clear();synchronized(pending){pending.clear();retryAfter=0;}
+                WORKER.getQueue().clear();
+                synchronized(pending){pending.clear();retryAfter=0;}
+                synchronized(memory){memory.clear();}
+                synchronized(STATUS_LOCK){lastDisplayLog=Long.MIN_VALUE;}
+                synchronized(SEQUENCE_LOCK){
+                    fallbackAfter=0;failureSequence.set(0);completionSequence.incrementAndGet();
+                }
                 return"cleared";
             }
             if(action.equals("waiting")){
@@ -110,9 +154,7 @@ public final class TranslationService {
             if(!settings.mode.equals("online"))return"";
             JSONObject query=new JSONObject(payload);String game=query.optString("game","");
             if(action.equals("display_status")){
-                DiagnosticLog.write("translation","displayed="+query.optInt("translated",0)
-                    +" fallback="+query.optInt("fallback",0));
-                state=query.optInt("fallback",0)>0?"译文未及时返回，当前显示原文":"译文已显示";
+                displayed(query.optInt("translated",0),query.optInt("fallback",0));
                 return"ok";
             }
             if(game.length()>1024)throw new IllegalArgumentException("translation game identity");
@@ -125,7 +167,7 @@ public final class TranslationService {
             if(lines.length()>200||payload.length()>512*1024)throw new IllegalArgumentException("translation batch size");
             JSONArray wanted=new JSONArray();HashMap<String,String> keys=new HashMap<String,String>();
             synchronized(pending){
-                if(SystemClock.elapsedRealtime()<retryAfter)return"retry";
+                if(SystemClock.elapsedRealtime()<retryAfter){unavailable();return"retry";}
                 for(int i=0;i<lines.length();++i){
                     JSONObject line=lines.getJSONObject(i);String id=line.getString("id"),text=line.getString("text");
                     if(id.length()>1024||text.length()>16000||text.isEmpty()||keys.containsKey(id))continue;
@@ -136,7 +178,7 @@ public final class TranslationService {
                     wanted.put(new JSONObject().put("id",id).put("text",text).put("speaker",speaker));keys.put(id,key);
                 }
                 if(wanted.length()==0)return"cached";
-                if(WORKER.getQueue().remainingCapacity()==0)return"busy";
+                if(WORKER.getQueue().remainingCapacity()==0){unavailable();return"busy";}
                 pending.addAll(keys.values());
             }
             JSONArray reference=query.optJSONArray("context");
@@ -144,11 +186,23 @@ public final class TranslationService {
             if(history.length()>200){synchronized(pending){pending.removeAll(keys.values());}return"invalid";}
             final Context app=context.getApplicationContext();
             try{WORKER.execute(()->translate(app,settings,wanted,history,keys));}
-            catch(Exception rejected){synchronized(pending){pending.removeAll(keys.values());}return"busy";}
+            catch(Exception rejected){
+                synchronized(pending){pending.removeAll(keys.values());}
+                unavailable();return"busy";
+            }
             return"queued";
         }catch(Exception error){
             DiagnosticLog.write("translation","request rejected ("+error.getClass().getSimpleName()+")");return"";
         }
+    }
+    private static void displayed(int translated,int fallback){
+        long now=SystemClock.elapsedRealtime();boolean write;
+        synchronized(STATUS_LOCK){
+            state=fallback>0?"译文未及时返回，当前显示原文":"译文已显示";
+            write=now-lastDisplayLog>=DISPLAY_LOG_INTERVAL_MS||lastDisplayLog==Long.MIN_VALUE;
+            if(write)lastDisplayLog=now;
+        }
+        if(write)DiagnosticLog.write("translation","displayed="+translated+" fallback="+fallback);
     }
     private static void translate(Context context,TranslationSettings settings,JSONArray lines,JSONArray history,HashMap<String,String> keys){
         try{
@@ -187,9 +241,10 @@ public final class TranslationService {
                 ready.put(id,value);
             }
             for(java.util.Map.Entry<String,String> line:ready.entrySet())store(context,keys.get(line.getKey()),line.getValue());
+            completed();
             state="译文已缓存";DiagnosticLog.write("translation","completed "+ready.size()+" lines");
         }catch(Exception error) {
-            state="翻译暂不可用，显示原文";
+            unavailable();
             synchronized(pending){retryAfter=SystemClock.elapsedRealtime()+30000;}
             String detail=error.getMessage();
             String safe=detail!=null&&detail.matches("API 返回 HTTP [0-9]{3}")?" "+detail:"";

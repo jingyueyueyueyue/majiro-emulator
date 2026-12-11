@@ -1,6 +1,7 @@
 """Run production media extraction below the resource size and inventory real large members."""
 from pathlib import Path
 import json
+import shutil
 import subprocess
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "convert"))
@@ -14,16 +15,24 @@ def main():
     java = Path(read_json(ROOT / "reports/android_toolchain.json")["java"]) / "bin"
     sources = [source / "MediaCache.java", source / "MediaSliceInputStream.java",
                ROOT / "scripts/tests/StreamingMediaChecks.java"]
-    for label, command in (
-        ("compile", [str(java / "javac.exe"), "-encoding", "UTF-8", "-d", str(folder), *map(str, sources)]),
-        ("run", [str(java / "java.exe"), "-Xmx24m", "-cp", str(folder),
-                 "org.majiro.player.StreamingMediaChecks", str(folder / "files")]),
-    ):
-        result = subprocess.run(command, capture_output=True, timeout=180, cwd=folder)
-        (folder / (label + ".txt")).write_bytes(result.stdout + result.stderr)
-        if result.returncode:
-            raise RuntimeError(label + " failed: " + str(folder / (label + ".txt")))
-    physical = json.loads(result.stdout)
+    scratch = (folder / "files").resolve()
+    assert scratch.is_relative_to((ROOT / "archive").resolve())
+    try:
+        for label, command in (
+            ("compile", [str(java / "javac.exe"), "-encoding", "UTF-8", "-d", str(folder), *map(str, sources)]),
+            ("run", [str(java / "java.exe"), "-Xmx24m", "-cp", str(folder),
+                     "org.majiro.player.StreamingMediaChecks", str(scratch)]),
+        ):
+            result = subprocess.run(command, capture_output=True, timeout=180, cwd=folder)
+            (folder / (label + ".txt")).write_bytes(result.stdout + result.stderr)
+            if result.returncode:
+                raise RuntimeError(label + " failed: " + str(folder / (label + ".txt")))
+        physical = json.loads(result.stdout)
+    finally:
+        if scratch.exists():
+            shutil.rmtree(scratch)
+        for compiled in folder.rglob("*.class"):
+            compiled.unlink()
     large = []
     archives = 0
     for game in read_json(ROOT / "config/recovered_library.json")["games"]:
@@ -49,16 +58,11 @@ def main():
               "scope": "real production Java streaming/cache/range with 24 MiB heap, 96 MiB resource, length-only cache policy, truncation/eviction and failures; real ARC large-audio inventory",
               "same_length_corruption_checked": False,
               "runtime_cache_checksum_validation": False,
-              "content_addressed_filename_compatibility": True}
+              "content_addressed_filename_compatibility": True,
+              "new_spools_use_content_addressed_filenames": False,
+              "fixture_checks_written_payload_bytes": True}
     write_json(ROOT / "reports/streaming_media_tests.json", report)
     write_json(folder / "report.json", report)
-    # Keep receipts and logs; synthetic large fixtures are rebuildable scratch.
-    import shutil
-    scratch = (folder / "files").resolve()
-    assert scratch.is_relative_to((ROOT / "archive").resolve())
-    shutil.rmtree(scratch)
-    for compiled in folder.rglob("*.class"):
-        compiled.unlink()
     print(json.dumps({"status": "passed", "physical": physical, "large_audio_members": len(large),
                       "evidence": report["evidence"]}))
     return 0

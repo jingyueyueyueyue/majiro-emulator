@@ -17,7 +17,7 @@ def main():
     relative = "player/android/src/org/majiro/player/MediaCache.java"
     source = ROOT / relative
     harness = ROOT / "scripts/tests/MediaHashChecks.java"
-    baseline_revision = subprocess.run(["git", "rev-parse", "709330c^"], cwd=ROOT,
+    baseline_revision = subprocess.run(["git", "rev-parse", "e201a94"], cwd=ROOT,
                                        check=True, capture_output=True, text=True).stdout.strip()
     baseline = subprocess.run(["git", "show", baseline_revision + ":" + relative], cwd=ROOT,
                               check=True, capture_output=True).stdout
@@ -28,8 +28,8 @@ def main():
                                 "after": hashlib.sha256(current).hexdigest(),
                                 "harness": sha256(harness)},
               "evidence": str(folder.relative_to(ROOT)),
-              "instrumentation": "Copies of production sources replace FileInputStream/FileOutputStream constructors and count fsync calls. A test-only JCA provider counts digest calls/bytes. Runtime logic and SHA-256 results are unchanged.",
-              "boundary": "After optimization, availability and length are checked. A same-length payload modification is intentionally accepted; missing or truncated files are still rebuilt.",
+              "instrumentation": "Test-only stream wrappers and JCA provider count disk writes, reads, fsync calls and SHA-256 bytes in both production implementations.",
+              "boundary": "Distinct 1 MiB inputs force materialization misses in both versions. Repeated native lookups use the returned path and check availability and length.",
               "results": {}}
     try:
         for label, raw in (("before", baseline), ("after", current)):
@@ -56,7 +56,7 @@ def main():
                 samples.append(json.loads(run.stdout))
                 shutil.rmtree(scratch)
             result = dict(samples[0])
-            for workload in ("cold_validation", "warm_validation_1000", "resident_hits_16", "stream_hits_8"):
+            for workload in ("cold_validation", "warm_validation_1000", "resident_misses_16", "stream_misses_8"):
                 result[workload] = dict(result[workload])
                 for sample in samples[1:]:
                     assert {k:v for k,v in sample[workload].items() if k != "wall_us"} == {

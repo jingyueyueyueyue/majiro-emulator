@@ -5,9 +5,12 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 /** Data-only local resource layers. No title, game ID or executable is consulted. */
 final class PatchManifest {
+    private static final Pattern RESOURCE_NAME=Pattern.compile("[^\\p{Cntrl}]+\\.(mjo|cfg|env|txt)");
+    private static final Pattern SHA256=Pattern.compile("[0-9a-f]{64}");
     static final class Layer {
         final String directory,kind,encoding;
         Layer(String directory,String kind){this(directory,kind,kind.equals("source_mjo")?"cp932":"cp932-tunnel");}
@@ -181,10 +184,10 @@ final class PatchManifest {
             String name=keys.next();
             if(metadata)path(name);
             else if(!name.equals(name.toLowerCase(Locale.ROOT))||name.indexOf('/')>=0||
-                name.indexOf('\\')>=0||name.indexOf(':')>=0||!name.matches("[^\\p{Cntrl}]+\\.(mjo|cfg|env|txt)"))
+                name.indexOf('\\')>=0||name.indexOf(':')>=0||!RESOURCE_NAME.matcher(name).matches())
                 throw new IllegalArgumentException("invalid text resource hash key");
             String hash=input.getString(name);
-            if(!hash.matches("[0-9a-f]{64}"))throw new IllegalArgumentException("invalid text resource digest");
+            if(!SHA256.matcher(hash).matches())throw new IllegalArgumentException("invalid text resource digest");
             result.put(name,hash);
         }
     }

@@ -45,7 +45,7 @@ public final class MediaHashChecks {
     }
     public static void main(String[] args) throws Exception {
         File root=new File(args[0]);root.mkdirs();
-        final boolean lengthOnly=Boolean.parseBoolean(args[1]);
+        final boolean noPayloadHash=Boolean.parseBoolean(args[1]);
         byte[] bytes=new byte[1024*1024+17];
         for(int i=0;i<bytes.length;++i)bytes[i]=(byte)(i*31+7);
         File directory=new File(root,"media");directory.mkdirs();
@@ -61,34 +61,39 @@ public final class MediaHashChecks {
         String warm=snapshot("warm_validation_1000",System.nanoTime()-start);
         check(digestCalls==0&&readBytes==0,"warm validation reread payload");
         reset();start=System.nanoTime();
-        for(int i=0;i<16;++i)
-            check(MediaCache.materialize(root,"fixture.OGG",bytes).equals(cached),"byte cache name changed");
-        String resident=snapshot("resident_hits_16",System.nanoTime()-start);
-        check(digestCalls==(lengthOnly?16:32),"unexpected resident digest count");
-        check(readBytes==(lengthOnly?0:16L*bytes.length),"unexpected resident read count: "+readBytes);
-        check(writeBytes==(lengthOnly?0:16L*bytes.length),"unexpected resident write count");
+        for(int i=0;i<16;++i){
+            bytes[0]=(byte)(80+i);
+            check(MediaCache.isValid(MediaCache.materialize(root,"fixture.OGG",bytes),bytes.length),"resident publication failed");
+        }
+        String resident=snapshot("resident_misses_16",System.nanoTime()-start);
+        check(digestCalls==(noPayloadHash?0:16),"unexpected resident digest count");
+        check(readBytes==0&&writeBytes==16L*bytes.length,"unexpected resident disk traffic");
+        check(syncCalls==(noPayloadHash?0:16),"unexpected resident fsync count");
         reset();start=System.nanoTime();
-        for(int i=0;i<8;++i)
-            check(MediaCache.materialize(root,"media","fixture.ogg",new ByteArrayInputStream(bytes),bytes.length).equals(cached),"stream cache name changed");
-        String streaming=snapshot("stream_hits_8",System.nanoTime()-start);
-        check(digestCalls==(lengthOnly?8:16),"unexpected stream digest count");
-        check(readBytes==(lengthOnly?0:8L*bytes.length),"unexpected stream cache read count");
+        for(int i=0;i<8;++i){
+            bytes[0]=(byte)(100+i);
+            File file=MediaCache.materialize(root,"media","fixture.ogg",new ByteArrayInputStream(bytes),bytes.length);
+            check(MediaCache.isValid(file,bytes.length),"stream publication failed");
+        }
+        String streaming=snapshot("stream_misses_8",System.nanoTime()-start);
+        check(digestCalls==(noPayloadHash?0:8),"unexpected stream digest count");
+        check(readBytes==0,"unexpected stream cache read count");
         check(writeBytes==8L*bytes.length,"unexpected streamed source writes");
-        check(syncCalls==(lengthOnly?0:8),"unexpected stream fsync count");
+        check(syncCalls==(noPayloadHash?0:8),"unexpected stream fsync count");
         try(RandomAccessFile damage=new RandomAccessFile(cached,"rw")){
             damage.seek(bytes.length/2);damage.write(42);
         }
         Files.setLastModifiedTime(cached.toPath(),java.nio.file.attribute.FileTime.fromMillis(123459000));
         boolean changedAccepted=MediaCache.isValid(cached,bytes.length);
-        check(changedAccepted==lengthOnly,"same-size validation boundary changed");
+        check(changedAccepted,"same-size validation boundary changed");
         try(RandomAccessFile damage=new RandomAccessFile(cached,"rw")){damage.setLength(bytes.length-1);}
         check(!MediaCache.isValid(cached,bytes.length),"truncated cache accepted");
-        MediaCache.materialize(root,"fixture.ogg",bytes);
-        check(java.util.Arrays.equals(bytes,Files.readAllBytes(cached.toPath())),"truncated cache not repaired");
+        File rebuilt=MediaCache.materialize(root,"fixture.ogg",bytes);
+        check(java.util.Arrays.equals(bytes,Files.readAllBytes(rebuilt.toPath())),"truncated cache not rebuilt");
         Files.delete(cached.toPath());
         check(!MediaCache.isValid(cached,bytes.length),"missing cache accepted");
-        MediaCache.materialize(root,"fixture.ogg",bytes);
-        check(java.util.Arrays.equals(bytes,Files.readAllBytes(cached.toPath())),"missing cache not repaired");
+        rebuilt=MediaCache.materialize(root,"fixture.ogg",bytes);
+        check(java.util.Arrays.equals(bytes,Files.readAllBytes(rebuilt.toPath())),"missing cache not rebuilt");
         System.out.println("{\"status\":\"passed\",\"checks\":"+checks+
             ",\"fixture_bytes\":"+bytes.length+","+cold+","+warm+","+resident+","+streaming+
             ",\"same_size_changed_cache_accepted\":"+changedAccepted+"}");

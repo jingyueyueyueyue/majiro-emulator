@@ -2,6 +2,7 @@
 // Uses original byte strings for passwords and base names.
 #include "majiro_image.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -39,6 +40,27 @@ std::array<uint8_t, 1024> key_for(const std::vector<uint8_t>& password) {
     }
     return key;
 }
+bool rle_block_copy_enabled() {
+    static const bool enabled=[] {
+        const char* setting=std::getenv("MAJIRO_IMAGE_RLE_BLOCKS");
+        return !setting||std::strcmp(setting,"0")!=0;
+    }();
+    return enabled;
+}
+void copy_backreference(std::vector<uint8_t>& output,size_t pos,size_t bytes,size_t distance) {
+    if(!rle_block_copy_enabled()) {
+        for(size_t i=0;i<bytes;++i)output[pos+i]=output[pos+i-distance];
+        return;
+    }
+    const size_t initial=std::min(bytes,distance);
+    std::memcpy(output.data()+pos,output.data()+pos-distance,initial);
+    size_t copied=initial;
+    while(copied<bytes) {
+        const size_t block=std::min(copied,bytes-copied);
+        std::memcpy(output.data()+pos+copied,output.data()+pos,block);
+        copied+=block;
+    }
+}
 std::vector<uint8_t> decompress(const std::vector<uint8_t>& data, uint32_t w, uint32_t h,
                                 unsigned pixel_bytes, bool encrypted) {
     size_t remaining = size_t(w) * h, pos = 0, cursor = 0, literal = 0;
@@ -71,8 +93,7 @@ std::vector<uint8_t> decompress(const std::vector<uint8_t>& data, uint32_t w, ui
             int64_t displacement = (int64_t(shift >> 4) - int64_t(shift & 15) * w) * pixel_bytes;
             need(count <= remaining && displacement < 0
                  && int64_t(pos) + displacement >= 0, "image backreference exceeds bounds");
-            for (size_t i = 0; i < count * pixel_bytes; ++i)
-                output[pos + i] = output[static_cast<size_t>(int64_t(pos + i) + displacement)];
+            copy_backreference(output,pos,count*pixel_bytes,size_t(-displacement));
             pos += count * pixel_bytes; remaining -= count;
         }
     }

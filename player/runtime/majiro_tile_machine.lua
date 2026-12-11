@@ -120,7 +120,8 @@ function M.run(data,context)
   for steps=1,2000000 do
     if pc==0 then return s(r.eax),steps end
     if context.trace then context.trace(pc,r.eax,r.ebx,r.ecx,r.edx,r.esi,r.edi,r.esp,r.ebp)end
-    local ins=assert(data.instructions[pc],'unconverted tile instruction '..string.format('%x',pc))
+    local ins=data.instructions[pc]
+    if not ins then error('unconverted tile instruction '..string.format('%x',pc))end
     local op,next,a,b=ins[1],ins[2],ins[3],ins[4];pc=next
     if op=='mov'then assign(a,value(b))
     elseif op=='lea'then assign(a,address(b))

@@ -1,6 +1,10 @@
 -- Message window state. History and live text have separate ownership.
 local M={}
 function M.install(define,state,options,emit)
+  local char_width=options.text_width
+  if not char_width and options.modules then
+    char_width=options.modules('runtime/majiro_text.lua').width_cache(options)
+  end
   local c={visible=false,text='',last_message='',history_text='',name='',x=0,y=0,
     color=0xffffff,font='',history={},history_page={},history_depth=0,
     enabled_history=true,zero_time=false,text_speed=-1}
@@ -155,20 +159,56 @@ function M.install(define,state,options,emit)
       regions[#regions+1]={area[1],x,y,c.x-x,font[2],1}
       part='';steps={}
     end
-    for char in entry.text:gmatch('[%z\1-\127\194-\244][\128-\191]*')do
+    local function advance(char)
+      if char_width then return font[3]*char_width(char)end
       local encode=options.display_bytes or options.cp932
       local bytes=encode and #encode(char)or #char
-      local advance=font[3]*(bytes==1 and 1 or 2)
-      if char=='\n'then
-        segment();c.x=area[2];c.y=c.y+font[4];x,y=c.x,c.y
-      else
-        if c.x>area[2]and c.x+advance>area[2]+area[4]then
-          segment();c.x=area[2];c.y=c.y+font[4];x,y=c.x,c.y
+      return font[3]*(bytes==1 and 1 or 2)
+    end
+    local function same_values(left,right)
+      if type(left)~='table'or type(right)~='table'then return false end
+      for key,value in pairs(left)do if right[key]~=value then return false end end
+      for key,value in pairs(right)do if left[key]~=value then return false end end
+      return true
+    end
+    local reused=false
+    local records=entry.page or{}
+    if options.history_layout_cache~=false and not entry.text:find('\n',1,true)and#records>0 and
+        same_values(font,entry.font_spec)and same_values(area,entry.configuration)then
+      local text={};local valid=type(records[1])=='table'and records[1].x==c.x and records[1].y==c.y
+      for _,record in ipairs(records)do
+        if type(record)~='table'then valid=false
+        else
+          text[#text+1]=record.text or''
+          valid=valid and type(record.text)=='string'and record.text~=''and
+            type(record.x)=='number'and type(record.y)=='number'
         end
-        part=part..char;steps[#steps+1]=tostring(advance);c.x=c.x+advance
+      end
+      if valid and table.concat(text)==entry.text then
+        reused=true
+        for _,record in ipairs(records)do
+          part,x,y=record.text,record.x,record.y;steps={};c.y=record.y;c.x=record.x
+          for char in part:gmatch('[%z\1-\127\194-\244][\128-\191]*')do
+            local width=advance(char);steps[#steps+1]=tostring(width);c.x=c.x+width
+          end
+          segment()
+        end
       end
     end
-    segment()
+    if not reused then
+      for char in entry.text:gmatch('[%z\1-\127\194-\244][\128-\191]*')do
+        local width=advance(char)
+        if char=='\n'then
+          segment();c.x=area[2];c.y=c.y+font[4];x,y=c.x,c.y
+        else
+          if c.x>area[2]and c.x+width>area[2]+area[4]then
+            segment();c.x=area[2];c.y=c.y+font[4];x,y=c.x,c.y
+          end
+          part=part..char;steps[#steps+1]=tostring(width);c.x=c.x+width
+        end
+      end
+      segment()
+    end
     if entry.voice then
       c.voice_rects[1]={top=voice_top,height=c.y-voice_top+font[2],
         name=entry.voice,alt_name=entry.voice_alt or''}

@@ -89,6 +89,7 @@ function M.new(options)
     local reply=raw_graphics(request);remember_graphics(request,reply);return reply
   end end
   local providers={}
+  local empty_args=options.reuse_empty_args~=false and{}or nil
   local result_types={}
   -- Keep immutable labels and result types together; unnamed native
   -- extensions must not format their hash again on every call. Providers
@@ -899,18 +900,20 @@ function M.new(options)
     state.screen_snapshot=id
   end
   state.after_show=release_screen_snapshot
+  local text_module=options.modules('runtime/majiro_text.lua')
+  options.text_width=text_module.width_cache(options)
   local console,console_actions=options.modules('runtime/majiro_console.lua').install(define,state,options,emit)
   options.modules('runtime/majiro_settings.lua').install(define,state,options)
   state.media_providers=providers
   options.modules('runtime/majiro_media.lua').install(define,state,options)
   options.modules('runtime/majiro_fontout.lua').install(define,state,options,graphics)
   strings=options.modules('runtime/majiro_strings.lua').install(define,state,options)
-  options.fast_mode=function(vm)return providers['$is_fast_mode'](vm,{})~=0 end
+  options.fast_mode=function(vm)return providers['$is_fast_mode'](vm,empty_args or{})~=0 end
   local screen=options.modules('runtime/majiro_screen.lua').install(define,state,options)
   local input=options.modules('runtime/majiro_input.lua').install(define,state,options,screen)
   options.modules('runtime/majiro_capture.lua').install(define,state,options)
   options.modules('runtime/majiro_platform.lua').install(define,state,options,screen)
-  local text=options.modules('runtime/majiro_text.lua').install(state,options,emit,providers)
+  local text=text_module.install(state,options,emit,providers)
   local saves=options.modules('runtime/majiro_save.lua').install(define,state,options,providers,graphics)
   options.modules('runtime/majiro_psp_storage.lua').install(define,state,options,saves)
   options.modules('runtime/majiro_psp_dialog.lua').install(define,state,options)
@@ -1289,7 +1292,7 @@ function M.new(options)
       -- Original scheduler 0x439277 -> 0x439286 activates a forward
       -- left-selection handler in the main context while fast mode is on.
       -- This also releases a PAUSE entered before CTRL/the skip button.
-      if input_boundary and vm.thread_id==1 and providers['$is_fast_mode'](vm,{})~=0 then
+      if input_boundary and vm.thread_id==1 and providers['$is_fast_mode'](vm,empty_args or{})~=0 then
         vm:signal('left',true)
       end
       -- An active source button area owns the left click. A stale text
@@ -1305,7 +1308,7 @@ function M.new(options)
       if not wait then return end
       -- Original 0x4424F8 cancels the main context's existing $wait as
       -- soon as source fast mode is active; background timers keep running.
-      if wait.fast_interrupt and vm.thread_id==1 and providers['$is_fast_mode'](vm,{})~=0 then
+      if wait.fast_interrupt and vm.thread_id==1 and providers['$is_fast_mode'](vm,empty_args or{})~=0 then
         vm.waiting=nil
         if wait.wants_result then vm:push(wait.resume_value or 0)end
         return

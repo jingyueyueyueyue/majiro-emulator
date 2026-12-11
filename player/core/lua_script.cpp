@@ -10,7 +10,10 @@ extern "C" {
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <set>
 #include <stdexcept>
@@ -105,9 +108,13 @@ namespace {
 // scripts retain at most their row count; large scripts use a bounded two-way
 // cache so distant compositor functions do not repeatedly evict one another.
 constexpr int row_cache_size=16384;
-struct CompactCode {
+struct ParsedCode {
+    ScriptSummary checked;
     std::vector<uint8_t> bytes;
     std::vector<uint32_t> offsets;
+};
+struct CompactCode {
+    std::shared_ptr<const ParsedCode> parsed;
     std::function<std::string(const std::vector<uint8_t>&)> decode;
     std::vector<uint32_t> cached_indices;
     std::vector<uint8_t> next_way;
@@ -132,23 +139,23 @@ int script_field(lua_State* lua) {
     return 1;
 }
 int compact_length(lua_State* lua) {
-    lua_pushinteger(lua,static_cast<CompactCode*>(lua_touserdata(lua,1))->offsets.size());return 1;
+    lua_pushinteger(lua,static_cast<CompactCode*>(lua_touserdata(lua,1))->parsed->offsets.size());return 1;
 }
 int compact_position(lua_State* lua) {
     auto& data=*static_cast<CompactCode*>(lua_touserdata(lua,lua_upvalueindex(1)));
     const double key=lua_tonumber(lua,2);
     if(lua_type(lua,2)!=LUA_TNUMBER||key<0||key>4294967295.0||key!=uint32_t(key))return 0;
-    auto found=std::lower_bound(data.offsets.begin(),data.offsets.end(),uint32_t(key));
-    if(found==data.offsets.end()||*found!=uint32_t(key))return 0;
+    auto found=std::lower_bound(data.parsed->offsets.begin(),data.parsed->offsets.end(),uint32_t(key));
+    if(found==data.parsed->offsets.end()||*found!=uint32_t(key))return 0;
     // Branch and call targets are immutable. After the first checked lookup,
     // ordinary Lua table access can stay inside a LuaJIT trace.
-    lua_pushvalue(lua,2);lua_pushinteger(lua,found-data.offsets.begin()+1);
+    lua_pushvalue(lua,2);lua_pushinteger(lua,found-data.parsed->offsets.begin()+1);
     lua_rawset(lua,1);
-    lua_pushinteger(lua,found-data.offsets.begin()+1);return 1;
+    lua_pushinteger(lua,found-data.parsed->offsets.begin()+1);return 1;
 }
 void compact_row(lua_State* lua,CompactCode& data,size_t index) {
-    const auto& code=data.bytes;
-    size_t cursor=data.offsets[index];
+    const auto& code=data.parsed->bytes;
+    size_t cursor=data.parsed->offsets[index];
     const auto offset=cursor;
     uint16_t opcode=u16(code.data()+cursor);cursor+=2;
     auto definition=opcode_definition(opcode);
@@ -194,7 +201,7 @@ int compact_index(lua_State* lua) {
     try{
         auto& data=*static_cast<CompactCode*>(lua_touserdata(lua,1));
         const double index=lua_tonumber(lua,2);
-        if(lua_type(lua,2)!=LUA_TNUMBER||index<1||index>data.offsets.size()||index!=size_t(index))return 0;
+        if(lua_type(lua,2)!=LUA_TNUMBER||index<1||index>data.parsed->offsets.size()||index!=size_t(index))return 0;
         const auto set=data.cache_ways==1?size_t(index)-1:
             (size_t(index)-1)%(data.cached_indices.size()/2);
         int slot=int(set*data.cache_ways)+1;
@@ -220,8 +227,8 @@ int compact_materialize(lua_State* lua) {
         lua_getfield(lua,1,"code");
         if(!lua_isuserdata(lua,-1))return 0;
         auto& data=*static_cast<CompactCode*>(lua_touserdata(lua,-1));
-        lua_createtable(lua,data.offsets.size(),0);
-        for(size_t i=0;i<data.offsets.size();++i){compact_row(lua,data,i);lua_rawseti(lua,-2,i+1);}
+        lua_createtable(lua,data.parsed->offsets.size(),0);
+        for(size_t i=0;i<data.parsed->offsets.size();++i){compact_row(lua,data,i);lua_rawseti(lua,-2,i+1);}
         lua_setfield(lua,1,"code");
         // Patches own mutable rows and positions after materialization.
         lua_pushnil(lua);lua_setfield(lua,1,"execution_code");
@@ -233,19 +240,61 @@ int compact_materialize(lua_State* lua) {
         lua_pushnil(lua);lua_setfield(lua,1,"positions");return 0;
     }catch(const std::exception& error){return luaL_error(lua,"materialize bytecode: %s",error.what());}
 }
+std::pair<std::shared_ptr<const ParsedCode>,bool> parsed_script(
+        const std::string& name,const std::string& sha256,const std::vector<uint8_t>& data) {
+    const char* cache_policy=std::getenv("MAJIRO_SCRIPT_PARSE_CACHE");
+    const bool cacheable=sha256.size()==64&&std::all_of(sha256.begin(),sha256.end(),[](char value){
+        return(value>='0'&&value<='9')||(value>='a'&&value<='f');
+    })&&(!cache_policy||cache_policy[0]!='0'||cache_policy[1]!='\0');
+    struct Entry { std::weak_ptr<const ParsedCode> code; size_t bytes; };
+    static std::mutex mutex;
+    static std::unordered_map<std::string,Entry> cache;
+    static size_t cache_bytes=0;
+    const std::string key=name+'\n'+sha256;
+    auto purge=[&]{
+        for(auto it=cache.begin();it!=cache.end();) {
+            if(!it->second.code.expired()) { ++it;continue; }
+            cache_bytes-=it->second.bytes;it=cache.erase(it);
+        }
+    };
+    if(cacheable) {
+        std::lock_guard<std::mutex> lock(mutex);purge();
+        auto found=cache.find(key);
+        if(found!=cache.end()) {
+            auto existing=found->second.code.lock();
+            if(existing)return {existing,true};
+        }
+    }
+    auto parsed=std::make_shared<ParsedCode>();
+    parsed->checked=read_script(data,&parsed->offsets,&parsed->bytes);
+    if(cacheable) {
+        const size_t bytes=parsed->bytes.size()+parsed->offsets.size()*sizeof(uint32_t);
+        std::lock_guard<std::mutex> lock(mutex);purge();
+        auto found=cache.find(key);
+        if(found!=cache.end()) {
+            auto existing=found->second.code.lock();
+            if(existing)return {existing,true};
+        }
+        if(cache.size()<16&&bytes<=16*1024*1024&&cache_bytes+bytes<=16*1024*1024) {
+            cache.emplace(key,Entry{parsed,bytes});cache_bytes+=bytes;
+        }
+    }
+    return {parsed,false};
+}
 #include "native_vm.inc"
 }
 int native_vm_run(lua_State* lua) { return compact_vm_run(lua); }
 void push_script(lua_State* lua, const std::string& name, const std::vector<uint8_t>& data,
                  const std::string& sha256,
                  const std::function<std::string(const std::vector<uint8_t>&)>& decode) {
-    std::vector<uint8_t> code;
-    std::vector<uint32_t> offsets;
-    auto checked = read_script(data, &offsets, &code);
+    auto parsed_result=parsed_script(name,sha256,data);
+    auto& parsed=parsed_result.first;
+    const auto& checked=parsed->checked;
     lua_newtable(lua);
     number(lua, "schema", 1); text(lua, "name", name); text(lua, "source_sha256", sha256);
     number(lua, "main", checked.main); number(lua, "line_count", u32(data.data() + 20));
-    number(lua, "code_size", code.size());
+    number(lua, "code_size", parsed->bytes.size());
+    number(lua,"compact_parse_cached",parsed_result.second?1:0);
     constexpr size_t entry_size = 8;
     const auto* function_bytes = data.data()+28;
     std::vector<uint32_t> order(checked.functions);
@@ -274,12 +323,12 @@ void push_script(lua_State* lua, const std::string& name, const std::vector<uint
         lua_pushcfunction(lua,compact_length);lua_setfield(lua,-2,"__len");
     }
     lua_setmetatable(lua,-2);lua_newtable(lua);lua_setfenv(lua,-2);
-    compact->bytes=std::move(code);compact->offsets=std::move(offsets);compact->decode=decode;
+    compact->parsed=parsed;compact->decode=decode;
     // Both execution tables have fixed dense keys. The VM checks the stored
     // instruction index before using a row; misses use the original userdata.
     // Raw inspection and execution share this same bounded decoded working set.
-    const int cache_capacity=int(std::max(size_t(1),std::min(size_t(row_cache_size),compact->offsets.size())));
-    compact->cache_ways=compact->offsets.size()>size_t(row_cache_size)?2:1;
+    const int cache_capacity=int(std::max(size_t(1),std::min(size_t(row_cache_size),compact->parsed->offsets.size())));
+    compact->cache_ways=compact->parsed->offsets.size()>size_t(row_cache_size)?2:1;
     compact->cached_indices.resize(size_t(cache_capacity),0);
     if(compact->cache_ways==2)compact->next_way.resize(size_t(cache_capacity/2),0);
     lua_createtable(lua,cache_capacity,0);
@@ -299,8 +348,8 @@ void push_script(lua_State* lua, const std::string& name, const std::vector<uint
     lua_pushcclosure(lua,compact_position,1);lua_setfield(lua,-2,"__index");
     lua_setmetatable(lua,-2);lua_setfield(lua,-3,"positions");
     lua_setfield(lua,-2,"code");
-    number(lua,"compact_native_bytes",compact->bytes.capacity()+compact->offsets.capacity()*sizeof(uint32_t)
-        +compact->cached_indices.capacity()*sizeof(uint32_t)+compact->next_way.capacity());
+    number(lua,"compact_native_bytes",compact->cached_indices.capacity()*sizeof(uint32_t)+compact->next_way.capacity());
+    number(lua,"compact_shared_bytes",parsed->bytes.capacity()+parsed->offsets.capacity()*sizeof(uint32_t));
     lua_pushcfunction(lua,compact_materialize);lua_setfield(lua,-2,"materialize");
 }
 }

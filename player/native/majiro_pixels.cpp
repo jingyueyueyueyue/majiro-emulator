@@ -190,6 +190,27 @@ static uint8_t alpha_at(const Page& p,size_t pixel) {
     if(!p.antidata)return p.rgba[pixel*4+3];
     return uint8_t(255-get(p.antidata).rgba[pixel*4]);
 }
+static uint8_t alpha_at(const Page& p,const Page* mask,size_t pixel) {
+#ifdef MAJIRO_PIXELS_DISABLE_C3
+    (void)mask;return alpha_at(p,pixel);
+#else
+    return mask?uint8_t(255-mask->rgba[pixel*4]):p.rgba[pixel*4+3];
+#endif
+}
+static const Page* loop_mask(const Page& p) {
+#ifdef MAJIRO_PIXELS_DISABLE_C3
+    (void)p;return nullptr;
+#else
+    return p.antidata?&get(p.antidata):nullptr;
+#endif
+}
+static Page* loop_mask(Page& p) {
+#ifdef MAJIRO_PIXELS_DISABLE_C3
+    (void)p;return nullptr;
+#else
+    return p.antidata?&get(p.antidata):nullptr;
+#endif
+}
 static void put(int id,Page&& value) {
     require(id>0 && pages.find(id)==pages.end(),"duplicate/invalid page handle");
     pages.emplace(id,std::move(value));
@@ -292,12 +313,13 @@ static void png(const Page& p,const std::string& path) {
     checked(frame->SetPixelFormat(&format),"PNG format");
     require(IsEqualGUID(format,GUID_WICPixelFormat32bppBGRA),"PNG encoder changed pixel format");
     std::vector<uint8_t> bgra=p.rgba;
+    const Page* mask=loop_mask(p);
     for(size_t i=0;i<bgra.size();i+=4){
         if(p.depth==8){
             uint32_t color=p.palette[p.rgba[i]];
             bgra[i]=uint8_t(color);bgra[i+1]=uint8_t(color>>8);
             bgra[i+2]=uint8_t(color>>16);bgra[i+3]=255;
-        }else {std::swap(bgra[i],bgra[i+2]);bgra[i+3]=alpha_at(p,i/4);}
+        }else {std::swap(bgra[i],bgra[i+2]);bgra[i+3]=alpha_at(p,mask,i/4);}
     }
     checked(frame->WritePixels(p.h,p.w*4,UINT(bgra.size()),bgra.data()),"PNG write");
     checked(frame->Commit(),"PNG frame commit");checked(encoder->Commit(),"PNG commit");
@@ -403,6 +425,7 @@ static void composite(Page& destination,const Page& source,int sx,int sy,int w,i
         return true;
     };
     const uint8_t* mask_pixels=source.antidata?get(source.antidata).rgba.data():nullptr;
+    Page* destination_mask=loop_mask(destination);
     const bool has_mask=source.alpha||mask_pixels;
     const double base_x=x-(centered?w/2.0:0),base_y=y-(centered?h/2.0:0);
     bool unit_samples=xs==1&&ys==1;
@@ -462,7 +485,7 @@ static void composite(Page& destination,const Page& source,int sx,int sy,int w,i
                 if(raw){
                     std::memcpy(out,color,4);out[3]=alpha;
                     if(destination.antidata){
-                        auto& mask=get(destination.antidata);
+                        auto& mask=destination_mask?*destination_mask:get(destination.antidata);
                         mask.rgba[to]=mask.rgba[to+1]=mask.rgba[to+2]=uint8_t(255-alpha);
                     }
                     continue;
@@ -493,6 +516,20 @@ static void composite(Page& destination,const Page& source,int sx,int sy,int w,i
     int top=int(std::max(0.0,std::floor(min_y))),bottom=int(std::min(double(destination.h),std::ceil(max_y)));
     left=std::max(left,clipx);right=int(std::min(int64_t(right),int64_t(clipx)+clipw));
     top=std::max(top,clipy);bottom=int(std::min(int64_t(bottom),int64_t(clipy)+cliph));
+    if(right<=left||bottom<=top)return;
+#ifndef MAJIRO_PIXELS_DISABLE_C4
+    std::vector<int32_t> axis_pixels;
+    if(axis_aligned&&allow_fast){
+        axis_pixels.assign(size_t(right-left),-1);
+        for(int dx=left;dx<right;++dx){
+            const double rx=dx+0.5-x;
+            const double u=rx/xs+origin_x;
+            if(u<0||u>=w)continue;
+            const int64_t px=int64_t(sx)+int64_t(std::floor(u));
+            if(px>=0&&px<source.w)axis_pixels[size_t(dx-left)]=int32_t(px);
+        }
+    }
+#endif
     for(int dy=top;dy<bottom;++dy){
         int64_t axis_py=0;
         if(axis_aligned){
@@ -502,13 +539,44 @@ static void composite(Page& destination,const Page& source,int sx,int sy,int w,i
             axis_py=int64_t(sy)+int64_t(std::floor(v));
             if(axis_py<0||axis_py>=source.h)continue;
         }
+#ifndef MAJIRO_PIXELS_DISABLE_C4
+        const bool row_copy=raw&&!mask_pixels&&!destination.antidata;
+        const bool row_blend=!raw&&(!has_mask||!mask_pixels)&&anti>=0;
+        if(!axis_pixels.empty()&&source.depth==32&&!special&&(row_copy||row_blend)){
+            int dx=left;
+            while(dx<right){
+                const int px=axis_pixels[size_t(dx-left)];
+                if(px<0){++dx;continue;}
+                int end=dx+1;
+                while(end<right&&axis_pixels[size_t(end-left)]==px+(end-dx))++end;
+                const size_t count=size_t(end-dx);
+                const size_t from=(size_t(axis_py)*source.w+px)*4;
+                const size_t to=(size_t(dy)*destination.w+dx)*4;
+                auto* out=destination.rgba.data()+to;
+                const auto* color=source.rgba.data()+from;
+                if(row_copy||(!has_mask&&anti==0))std::memcpy(out,color,count*4);
+                else if(has_mask)majiro::raster::blend_masked<false>(out,color,nullptr,count,unsigned(anti));
+                else majiro::raster::blend_constant(out,color,count*4,unsigned(anti));
+                dx=end;
+            }
+            continue;
+        }
+#endif
         for(int dx=left;dx<right;++dx){
             const double rx=dx+0.5-x;
             double u;int64_t px,py;
             if(axis_aligned){
-                u=rx/xs+origin_x;
-                if(u<0||u>=w)continue;
-                px=int64_t(sx)+int64_t(std::floor(u));py=axis_py;
+#ifndef MAJIRO_PIXELS_DISABLE_C4
+                if(!axis_pixels.empty()){
+                    px=axis_pixels[size_t(dx-left)];py=axis_py;
+                    if(px<0)continue;
+                }else
+#endif
+                {
+                    u=rx/xs+origin_x;
+                    if(u<0||u>=w)continue;
+                    px=int64_t(sx)+int64_t(std::floor(u));py=axis_py;
+                }
             }else{
                 const double ry=dy+0.5-y;
                 const double v=(-sn*rx+cs*ry)/ys+origin_y;
@@ -528,7 +596,7 @@ static void composite(Page& destination,const Page& source,int sx,int sy,int w,i
                 color[3]=mask_pixels?uint8_t(255-mask_pixels[from]):source.rgba[from+3];
                 std::memcpy(destination.rgba.data()+to,color,4);
                 if(destination.antidata){
-                    auto& mask=get(destination.antidata);
+                    auto& mask=destination_mask?*destination_mask:get(destination.antidata);
                     mask.rgba[to]=mask.rgba[to+1]=mask.rgba[to+2]=uint8_t(255-color[3]);
                 }
                 continue;
@@ -1159,13 +1227,15 @@ static std::string run(const std::string& request) {
             if(!copying){
                 const int64_t span=right-left,rows=bottom-top;
                 if(masked){
+                    const Page* source_mask=loop_mask(s);
+                    Page* target_mask=loop_mask(d);
                     // Masked RGB kernels walk live pixels left-to-right,
                     // top-to-bottom. The reverse-alpha union is a separate
                     // pass after every color row, even for overlapping pages.
                     for(int64_t yy=top;yy<bottom;++yy)for(int64_t xx=left;xx<right;++xx){
                         const size_t from=(size_t(sy+yy)*s.w+size_t(sx+xx))*4;
                         const size_t to=(size_t(dy+yy)*d.w+size_t(dx+xx))*4;
-                        const int transparency=255-alpha_at(s,from/4)+anti;
+                        const int transparency=255-alpha_at(s,source_mask,from/4)+anti;
                         if(transparency>=255||((color_bytes==3||anti>0)&&transparency>=254))continue;
                         const bool direct=transparency<=(color_bytes==3?1:0);
                         for(int c=0;c<color_bytes;++c)
@@ -1176,8 +1246,8 @@ static std::string run(const std::string& request) {
                     if(d.antidata)for(int64_t yy=top;yy<bottom;++yy)for(int64_t xx=left;xx<right;++xx){
                         const size_t from=(size_t(sy+yy)*s.w+size_t(sx+xx))*4;
                         const size_t to=(size_t(dy+yy)*d.w+size_t(dx+xx))*4;
-                        auto& target=get(d.antidata);
-                        const unsigned mask=255-alpha_at(s,from/4);
+                        auto& target=target_mask?*target_mask:get(d.antidata);
+                        const unsigned mask=255-alpha_at(s,source_mask,from/4);
                         const auto value=uint8_t(unsigned(target.rgba[to])*(mask+1)>>8);
                         target.rgba[to]=target.rgba[to+1]=target.rgba[to+2]=value;
                     }
@@ -1266,11 +1336,13 @@ static std::string run(const std::string& request) {
             }
             std::vector<uint8_t> frozen(row_bytes*size_t(bottom-top));
             std::vector<uint8_t> frozen_mask(d.antidata?size_t(right-left)*size_t(bottom-top):0);
+            const Page* source_mask=loop_mask(s);
+            Page* target_mask=loop_mask(d);
             for(int64_t y=top;y<bottom;++y) {
                 std::memcpy(frozen.data()+size_t(y-top)*row_bytes,
                     s.rgba.data()+(size_t(int64_t(sy)+y)*s.w+size_t(int64_t(sx)+left))*4,row_bytes);
                 if(masked)for(int64_t x=left;x<right;++x){
-                    const auto alpha=alpha_at(s,size_t(int64_t(sy)+y)*s.w+size_t(int64_t(sx)+x));
+                    const auto alpha=alpha_at(s,source_mask,size_t(int64_t(sy)+y)*s.w+size_t(int64_t(sx)+x));
                     if(d.antidata)frozen_mask[size_t(y-top)*size_t(right-left)+size_t(x-left)]=uint8_t(255-alpha);
                     frozen[size_t(y-top)*row_bytes+size_t(x-left)*4+3]=alpha;
                 }
@@ -1284,7 +1356,7 @@ static std::string run(const std::string& request) {
                 // strip must retain the destination's existing silhouette.
                 if(d.antidata&&masked)for(int64_t x=left;x<right;++x){
                     const size_t pixel=size_t(int64_t(dy)+y)*d.w+size_t(int64_t(dx)+x);
-                    auto& mask=get(d.antidata);
+                    auto& mask=target_mask?*target_mask:get(d.antidata);
                     const uint8_t value=frozen_mask[size_t(y-top)*size_t(right-left)+size_t(x-left)];
                     mask.rgba[pixel*4]=mask.rgba[pixel*4+1]=mask.rgba[pixel*4+2]=value;
                 }
@@ -1353,8 +1425,9 @@ static std::string run(const std::string& request) {
         const auto& s=get(source);auto& d=get(dest);
         require(s.depth==32&&d.depth==32&&w>0&&h>0&&w<=s.w&&h<=s.h,"projected quad source bounds");
         std::vector<uint32_t> texture(size_t(w)*h);
+        const Page* source_mask=loop_mask(s);
         for(int y=0;y<h;++y)for(int x=0;x<w;++x){const auto at=(size_t(y)*s.w+x)*4;
-            texture[size_t(y)*w+x]=s.rgba[at]|uint32_t(s.rgba[at+1])<<8|uint32_t(s.rgba[at+2])<<16|uint32_t(alpha_at(s,at/4))<<24;}
+            texture[size_t(y)*w+x]=s.rgba[at]|uint32_t(s.rgba[at+1])<<8|uint32_t(s.rgba[at+2])<<16|uint32_t(alpha_at(s,source_mask,at/4))<<24;}
         majiro::psp::projected_quad(d.rgba,d.w,d.h,texture,w,h,points,color,left,top,right,bottom,scale);
         return "OK";
     }
@@ -1461,13 +1534,14 @@ static std::string run(const std::string& request) {
         require(sx>=0&&sy>=0&&nx>=0&&ny>=0&&int64_t(sx)+w<=s.w&&int64_t(nx)+w<=s.w&&
             int64_t(sy)+h<=s.h&&int64_t(ny)+h<=s.h,"smooth animation frame outside page");
         Page* out=d.antidata?&get(d.antidata):nullptr;
+        const Page* source_mask=loop_mask(s);
         if(anti==255){
             for(int y=0;y<h;++y){
                 const size_t from=(size_t(sy+y)*s.w+sx)*4,to=size_t(y)*w*4;
                 std::memcpy(d.rgba.data()+to,s.rgba.data()+from,size_t(w)*4);
                 if(out)for(int x=0;x<w;++x){
                     const size_t pixel=(size_t(sy+y)*s.w+sx+x),at=(size_t(y)*w+x)*4;
-                    out->rgba[at]=out->rgba[at+1]=out->rgba[at+2]=uint8_t(255-alpha_at(s,pixel));
+                    out->rgba[at]=out->rgba[at+1]=out->rgba[at+2]=uint8_t(255-alpha_at(s,source_mask,pixel));
                 }
             }
             return "OK";
@@ -1485,7 +1559,7 @@ static std::string run(const std::string& request) {
             const size_t to=(size_t(y)*w+x)*4;
             for(int c=0;c<4;++c)d.rgba[to+c]=uint8_t((s.rgba[from+c]*(anti+1)+s.rgba[next+c]*(256-anti))>>8);
             if(out){
-                const auto a=255-alpha_at(s,from/4),b=255-alpha_at(s,next/4);
+                const auto a=255-alpha_at(s,source_mask,from/4),b=255-alpha_at(s,source_mask,next/4);
                 const auto value=(a*(anti+1)+b*(256-anti))>>8;
                 out->rgba[to]=out->rgba[to+1]=out->rgba[to+2]=uint8_t(value);}
         }
@@ -1502,6 +1576,7 @@ static std::string run(const std::string& request) {
             "thumbnail source rectangle outside page");
         const int cw=w/dw,ch=h/dh;
         const int offsets[4][2]={{cw/5,ch/5},{2*cw/5,3*ch/5},{3*cw/5,4*ch/5},{4*cw/5,2*ch/5}};
+        Page* target_mask=loop_mask(output);
         for(int64_t y=std::max(int64_t(0),-int64_t(dy));y<std::min<int64_t>(dh,int64_t(output.h)-dy);++y)
             for(int64_t x=std::max(int64_t(0),-int64_t(dx));x<std::min<int64_t>(dw,int64_t(output.w)-dx);++x){
                 const int px=sx+int(int64_t(w)*x/dw),py=sy+int(int64_t(h)*y/dh);
@@ -1512,7 +1587,7 @@ static std::string run(const std::string& request) {
                         total+=frozen.rgba[(size_t(py+shift[1])*frozen.w+size_t(px+shift[0]))*4+c];
                     output.rgba[to+c]=uint8_t(total/4);
                 }
-                if(output.antidata){auto& mask=get(output.antidata);
+                if(output.antidata){auto& mask=target_mask?*target_mask:get(output.antidata);
                     mask.rgba[to]=mask.rgba[to+1]=mask.rgba[to+2]=0;}
             }
         return "OK";
@@ -1547,6 +1622,28 @@ static std::string run(const std::string& request) {
         if(left>=right||top>=bottom)return "OK";
         // Keep live source traversal, as the original row blender does.
         Page* destination_mask=d.antidata?&get(d.antidata):nullptr;
+#ifndef MAJIRO_PIXELS_DISABLE_C5
+        if(source!=dest)for(int64_t y=top;y<bottom;++y){
+            int64_t x=left;
+            while(x<right){
+                const size_t from=(size_t(sy+y)*s.w+sx+x)*4;
+                const unsigned anti=table[mask.rgba[from]];
+                int64_t end=x+1;
+                while(end<right&&table[mask.rgba[(size_t(sy+y)*s.w+sx+end)*4]]==anti)++end;
+                const size_t to=(size_t(dy+y)*d.w+dx+x)*4,count=size_t(end-x);
+                if(anti!=255){
+                    if(anti==0)std::memcpy(d.rgba.data()+to,s.rgba.data()+from,count*4);
+                    else majiro::raster::blend_constant(d.rgba.data()+to,s.rgba.data()+from,count*4,anti);
+                    if(destination_mask)for(size_t n=0;n<count;++n){
+                        const size_t at=to+n*4;const unsigned previous=destination_mask->rgba[at];
+                        const auto value=uint8_t((previous*(anti+1))>>8);
+                        destination_mask->rgba[at]=destination_mask->rgba[at+1]=destination_mask->rgba[at+2]=value;
+                    }
+                }
+                x=end;
+            }
+        }else
+#endif
         for(int64_t y=top;y<bottom;++y)for(int64_t x=left;x<right;++x){
             const size_t from=(size_t(sy+y)*s.w+sx+x)*4,to=(size_t(dy+y)*d.w+dx+x)*4;
             const unsigned anti=table[mask.rgba[from]];
@@ -1569,6 +1666,8 @@ static std::string run(const std::string& request) {
         for(auto& value:table)require(bool(in>>value),"fuchidori lookup");
         const int64_t width=std::min(s.w,mask.w),height=std::min(s.h,mask.h);
         const bool alpha=s.antidata&&d.antidata;
+        Page* source_mask=alpha?loop_mask(s):nullptr;
+        Page* destination_mask=alpha?loop_mask(d):nullptr;
         for(int64_t y=std::max(int64_t(0),-int64_t(dy));y<std::min<int64_t>(height,int64_t(d.h)-dy);++y)
             for(int64_t x=std::max(int64_t(0),-int64_t(dx));x<std::min<int64_t>(width,int64_t(d.w)-dx);++x){
                 const size_t from=(size_t(y)*s.w+x)*4,to=(size_t(y+dy)*d.w+size_t(x+dx))*4;
@@ -1578,7 +1677,9 @@ static std::string run(const std::string& request) {
                 if(code==0){for(int c=0;c<4;++c)d.rgba[to+c]=s.rgba[from+c];source_alpha=true;}
                 else if(code==128||group==128){
                     for(int c=0;c<3;++c)d.rgba[to+c]=uint8_t(entry>>((2-c)*8));
-                    if(alpha){auto& a=get(s.antidata);auto& b=get(d.antidata);
+                    if(alpha){
+                        auto& a=source_mask?*source_mask:get(s.antidata);
+                        auto& b=destination_mask?*destination_mask:get(d.antidata);
                         const auto value=code==128?uint8_t(unsigned(a.rgba[from])*b.rgba[to]>>8):
                             std::min({a.rgba[from],b.rgba[to],uint8_t(amount*17)});
                         b.rgba[to]=b.rgba[to+1]=b.rgba[to+2]=value;}
@@ -1593,7 +1694,9 @@ static std::string run(const std::string& request) {
                     }
                     source_alpha=group==0&&sub!=48;
                 }
-                if(alpha&&source_alpha){auto& a=get(s.antidata);auto& b=get(d.antidata);
+                if(alpha&&source_alpha){
+                    auto& a=source_mask?*source_mask:get(s.antidata);
+                    auto& b=destination_mask?*destination_mask:get(d.antidata);
                     b.rgba[to]=b.rgba[to+1]=b.rgba[to+2]=a.rgba[from];}
             }
         return "OK";
@@ -1966,8 +2069,9 @@ extern "C" __declspec(dllexport) int __cdecl PspGlyph9Batch(int dest,int white,i
 extern "C" __declspec(dllexport) int __cdecl PspTextureRgba(int id,int w,int h,uint32_t* output,size_t count){
     std::lock_guard<std::mutex> lock(guard);
     try{const auto& page=get(id);require(w>0&&h>0&&w<=page.w&&h<=page.h&&count==size_t(w)*h&&output,"texture ABI bounds");
+        const Page* mask=loop_mask(page);
         for(int y=0;y<h;++y)for(int x=0;x<w;++x){const size_t at=(size_t(y)*page.w+x)*4;
-            output[size_t(y)*w+x]=page.rgba[at]|uint32_t(page.rgba[at+1])<<8|uint32_t(page.rgba[at+2])<<16|uint32_t(alpha_at(page,at/4))<<24;}
+            output[size_t(y)*w+x]=page.rgba[at]|uint32_t(page.rgba[at+1])<<8|uint32_t(page.rgba[at+2])<<16|uint32_t(alpha_at(page,mask,at/4))<<24;}
         return 0;
     }catch(...){return -1;}
 }

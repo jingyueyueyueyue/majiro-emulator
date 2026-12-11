@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from audit_player_semantics import registered_providers
 from lua_bridge import table_value
@@ -19,6 +20,9 @@ def run():
     folder=archive_dir("host_bridge_audit");checks=[]
     java=(ROOT/"player/android/src/org/majiro/player/GameBridge.java").read_text(encoding="utf8")
     cpp=(ROOT/"player/android/game_host.cpp").read_text(encoding="utf8")
+    startup=cpp[cpp.index("perf_frequency=SDL_GetPerformanceFrequency();"):]
+    assert startup.index("initialize_jni();") < startup.index("native_string(package)")
+    checks.append("Android initializes cached JNI String methods before decoding the package name")
     service_actions=set(re.findall(r'action\.equals\("([^"]+)"\)',java))
     platform_actions=set(re.findall(r'action=="([^"]+)"',cpp))
     required_service={"font_quality","system_lcid","force_key_paste","open_url","open_help",
@@ -38,7 +42,7 @@ def run():
     boot=player_path("runtime/player_boot.lua").read_text(encoding="utf8")
     prefix=boot[:boot.index("if raw_patch then\n  assert(not text_patch")]
     host=lua.table()
-    configuration=lua.table_from({"identity":"a"*64,"width":800,"height":600},recursive=True)
+    configuration=lua.table_from({"identity":"a"*64,"width":800,"height":600,"environment":{}},recursive=True)
     lua.globals()["AUDIT_CONFIGURATION"]=configuration
     lua.globals()["AUDIT_CONFIGURATION_SOURCE"]=player_path("runtime/player_configuration.lua").read_text(encoding="utf8")
     paths={"runtime/player_configuration.lua":"local m=assert(loadstring(AUDIT_CONFIGURATION_SOURCE))();m.make=function()return AUDIT_CONFIGURATION end;return m",
@@ -154,13 +158,13 @@ def run():
     tools=read_json(ROOT/"reports/android_toolchain.json")
     android=Path(tools["sdk"])/"platforms/android-36/android.jar"
     compiler=Path(tools["java"])/"bin/javac.exe"
-    classes=folder/"classes";classes.mkdir()
     bridge_sources=list((ROOT/"player/android/src").rglob("*.java"))+list(
         (ROOT/"references/player/ijk/java").rglob("*.java"))
-    process=subprocess.run([str(compiler),"-encoding","UTF-8","-source","8","-target","8",
-        "-bootclasspath",os.pathsep.join((str(android),str(Path(tools["sdk"])/"build-tools/36.0.0/core-lambda-stubs.jar"))),
-        "-classpath",str(ROOT/"references/player/SDL3/classes.jar"),
-        "-d",str(classes),*map(str,bridge_sources)],capture_output=True)
+    with TemporaryDirectory(prefix="classes_",dir=folder) as classes:
+        process=subprocess.run([str(compiler),"-encoding","UTF-8","-source","8","-target","8",
+            "-bootclasspath",os.pathsep.join((str(android),str(Path(tools["sdk"])/"build-tools/36.0.0/core-lambda-stubs.jar"))),
+            "-classpath",str(ROOT/"references/player/SDL3/classes.jar"),
+            "-d",classes,*map(str,bridge_sources)],capture_output=True)
     (folder/(folder.name[:8]+"_javac.txt")).write_bytes(process.stdout+process.stderr)
     if process.returncode:raise RuntimeError("host audit Android compilation failed: "+str(folder))
     checks.append("all production Android host classes compile against pinned Android API 36")

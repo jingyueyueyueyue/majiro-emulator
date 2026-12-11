@@ -76,12 +76,16 @@ inline Image missing_page_image(const ImageResource& resource) {
     }
     return image;
 }
+template<class Exists>
+bool page_image_mask(const std::string& name,bool alpha,Exists exists,std::string& mask) {
+    if(!alpha||!name.ends_with(".rct"))return false;
+    mask=name.substr(0,name.size()-4)+"_.rc8";
+    return exists(mask);
+}
 template<class Exists,class Load>
 Image image_for_page(Image image,const std::string& name,bool alpha,Exists exists,Load load) {
-    if(alpha&&name.ends_with(".rct")){
-        const auto mask=name.substr(0,name.size()-4)+"_.rc8";
-        if(exists(mask))apply_mask(image,load(mask));
-    }
+    std::string mask;
+    if(page_image_mask(name,alpha,exists,mask))apply_mask(image,load(mask));
     return image;
 }
 inline bool png_has_transparency(const std::vector<uint8_t>& bytes) {

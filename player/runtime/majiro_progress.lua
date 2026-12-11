@@ -8,10 +8,10 @@ function M.pack(progress)
     else
       local scripts,extra={},{};result.bits[field]=scripts;result.extra[field]=extra
       for key,flag in pairs(value)do
-        local prefix,position
-        if type(key)=='string'then prefix,position=key:match('^(.*):(%d+)$')end
-        position=tonumber(position)
-        if flag==true and position and position<=2147483647 and tostring(position)==key:match(':(%d+)$')then
+        local prefix,suffix
+        if type(key)=='string'then prefix,suffix=key:match('^(.*):(%d+)$')end
+        local position=tonumber(suffix)
+        if flag==true and position and position<=2147483647 and tostring(position)==suffix then
           local blocks=scripts[prefix]or{};scripts[prefix]=blocks
           local block=math.floor(position/256);local bytes=blocks[block]or{};blocks[block]=bytes
           local byte=math.floor(position%256/8)+1;local bit=2^(position%8)

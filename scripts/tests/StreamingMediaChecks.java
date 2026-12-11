@@ -3,7 +3,6 @@ package org.majiro.player;
 import java.io.*;
 import java.nio.file.*;
 import java.security.MessageDigest;
-import java.util.Arrays;
 
 public final class StreamingMediaChecks {
     static int checks;
@@ -34,6 +33,13 @@ public final class StreamingMediaChecks {
         for (byte value : hash.digest()) result.append(String.format("%02x", value & 255));
         return result.toString();
     }
+    static void checkPublished(File file, long size, String expected, String description) throws Exception {
+        check(file.getName().matches("m-[0-9a-f]{32}\\.wav"), description + " cache name changed");
+        check(MediaCache.isValid(file, size), description + " failed length validation");
+        try (InputStream contents = new FileInputStream(file)) {
+            check(digest(contents).equals(expected), description + " bytes changed");
+        }
+    }
     static void reject(File root, InputStream stream, long expected) throws Exception {
         try {
             MediaCache.materialize(root, "failure", "fixture.wav", stream, expected);
@@ -49,8 +55,7 @@ public final class StreamingMediaChecks {
         check(Runtime.getRuntime().maxMemory() < size, "test needs a heap smaller than the resource");
         String expected = digest(pattern(size));
         File loose = MediaCache.materialize(root, "loose", "large.WAV", pattern(size), -1);
-        check(loose.length() == size && loose.getName().equals(expected + ".wav"), "large loose stream changed");
-        check(MediaCache.isValid(loose, size), "large cache validation failed");
+        checkPublished(loose, size, expected, "large loose stream");
         // Real file prefix/suffix ensure an archive slice cannot leak neighbors.
         File archive = new File(root, "archive.bin");
         try (OutputStream output = new FileOutputStream(archive); InputStream input = pattern(size)) {
@@ -67,30 +72,32 @@ public final class StreamingMediaChecks {
                 return source.read(buffer, at, Math.min(count, 49151));
             });
             File cached = MediaCache.materialize(root, "media", "large.wav", slice, size);
-            check(cached.length() == size && cached.getName().equals(expected + ".wav"), "archive range changed");
+            checkPublished(cached, size, expected, "archive range");
             check(maximum[0] <= 65536 && source.getFilePointer() == 19 + size, "unbounded or neighbor read");
             check(slice.read(new byte[1], 0, 0) == 0 && slice.read() == -1, "slice EOF contract");
             try (RandomAccessFile damage = new RandomAccessFile(cached, "rw")) {
                 damage.seek(size / 2); damage.write(0);
             }
             check(MediaCache.isValid(cached, size), "length-only cache policy rejected same-size file");
-            source.seek(0);
-            cached = MediaCache.materialize(root, "media", "large.wav",
-                new MediaSliceInputStream(19, size, (position, buffer, at, count) -> {
-                    source.seek(position); return source.read(buffer, at, count);
-                }), size);
-            check(MediaCache.isValid(cached, size), "large same-size cache rejected");
             try (RandomAccessFile retained = new RandomAccessFile(cached, "r")) {
                 retained.seek(size / 2);check(retained.read()==0, "same-size content was unexpectedly verified or rewritten");
             }
             try (RandomAccessFile truncated = new RandomAccessFile(cached, "rw")) {truncated.setLength(size-1);}
             check(!MediaCache.isValid(cached, size), "truncated cache accepted");
-            cached = MediaCache.materialize(root, "media", "large.wav", pattern(size), size);
-            check(MediaCache.isValid(cached, size), "large truncated cache not rebuilt");
-            Files.delete(cached.toPath());
-            cached = MediaCache.materialize(root, "media", "large.wav", pattern(size), size);
-            check(MediaCache.isValid(cached, size), "large evicted cache not rebuilt");
+            File rebuilt = MediaCache.materialize(root, "media", "large.wav", pattern(size), size);
+            check(!rebuilt.equals(cached), "truncated spool reused its old path");
+            checkPublished(rebuilt, size, expected, "rebuilt truncated cache");
+            Files.delete(rebuilt.toPath());
+            check(!MediaCache.isValid(rebuilt, size), "evicted cache accepted");
+            File replaced = MediaCache.materialize(root, "media", "large.wav", pattern(size), size);
+            check(!replaced.equals(rebuilt), "evicted spool reused its old path");
+            checkPublished(replaced, size, expected, "rebuilt evicted cache");
         }
+        byte[] legacyBytes = {1, 2, 3};
+        String legacyName = digest(new ByteArrayInputStream(legacyBytes)) + ".wav";
+        File legacy = new File(root, legacyName);
+        Files.write(legacy.toPath(), legacyBytes);
+        check(MediaCache.isValid(legacy, legacyBytes.length), "legacy SHA-256 cache name rejected");
         reject(root, pattern(7), 8);
         reject(root, pattern(9), 8);
         reject(root, new InputStream() {

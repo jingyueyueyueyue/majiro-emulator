@@ -9,6 +9,7 @@
 #include <SDL3/SDL_main.h>
 #include "render_recovery.hpp"
 #include "media_cache.hpp"
+#include "image_host_cache.hpp"
 #include "lua_memory.hpp"
 #include "event_wait.hpp"
 #include "direct_pointer.hpp"
@@ -33,16 +34,21 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <ctime>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <map>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include "psp_ellipse_trig.hpp"
 #if __has_include("psp_math.generated.hpp")
@@ -55,14 +61,32 @@ extern "C" {
 }
 
 namespace {
+bool setting_enabled(const char* name) {
+    const char* value=std::getenv(name);
+    return !value||std::strcmp(value,"0")!=0;
+}
 thread_local JNIEnv* env;
+thread_local std::vector<std::function<void()>>* presentation_collection=nullptr;
 std::unique_ptr<majiro::OwnerExecutor> logic_executor;
 std::unique_ptr<majiro::android_host::EventWait> event_wait;
 uint64_t submitted_sequence=0;
 std::atomic<uint64_t> completed_sequence{0};
 bool gpu_backend=false;
 bool force_cpu_backend=false;
+const bool jni_cache_enabled=setting_enabled("MAJIRO_JNI_CACHE");
+const bool diagnostics_optimized=setting_enabled("MAJIRO_DIAGNOSTICS_OPTIMIZED");
+const bool action_strings_optimized=setting_enabled("MAJIRO_HOST_ACTION_STRINGS");
+const bool present_receipt_batched=setting_enabled("MAJIRO_PRESENT_RECEIPT_BATCH");
+const bool image_asset_on_producer=setting_enabled("MAJIRO_IMAGE_ASSET_PRODUCER");
+const bool image_cache_shared=setting_enabled("MAJIRO_IMAGE_CACHE_SHARE");
+JavaVM* java_vm=nullptr;
 jclass bridge;
+jclass string_class=nullptr,throwable_class=nullptr;
+jmethodID string_ctor=nullptr,string_get_bytes=nullptr,throwable_to_string=nullptr;
+std::mutex jni_method_mutex;
+std::map<std::pair<std::string,std::string>,jmethodID> jni_methods;
+std::atomic<uint64_t> jni_method_hits{0},jni_method_lookups{0},jni_class_hits{0};
+std::atomic<uint64_t> host_action_strings_avoided{0},present_receipt_batches{0};
 lua_State* lua;
 SDL_Renderer* renderer;
 majiro::android_host::Presentation presentation;
@@ -136,16 +160,11 @@ std::map<std::string,std::string> archive_text_snapshot;
 std::map<std::string,std::map<std::string,bool>> packaged_png_alpha;
 bool text_snapshot_ready=false;
 majiro::TextSnapshotCache text_bytes;
-struct CachedImage {
-    majiro::Image image;
-    size_t bytes = 0;
-    uint64_t last_used = 0;
-};
-std::map<std::string, CachedImage> image_cache;
+majiro::android_host::ImageHostCache image_cache{setting_enabled("MAJIRO_IMAGE_LRU")};
 size_t image_cache_budget = 64u * 1024u * 1024u;
-size_t image_cache_bytes = 0;
-uint64_t image_cache_clock = 0;
 uint64_t image_cache_hits = 0, image_cache_misses = 0, image_cache_evictions = 0;
+uint64_t image_dependency_shared_loads=0,image_dependency_shared_bytes=0;
+uint64_t image_cache_output_copies=0,image_cache_output_copy_bytes=0,image_unique_move_returns=0;
 uint64_t image_read_us=0,image_decode_us=0,image_copy_us=0,image_patch_us=0,image_patch_hashes=0;
 uint64_t image_native_png_hits=0,image_native_png_fallbacks=0,image_native_png_us=0;
 uint64_t image_native_png_rgba_bytes=0,image_bridge_copy_bytes_avoided=0;
@@ -212,6 +231,8 @@ bool cursor_warp_pending=false;
 SDL_Cursor* script_cursor=nullptr;
 float cursor_warp_x=0,cursor_warp_y=0;
 void clear_image_cache();
+void schedule_presentation_with_receipt(std::function<void()> draw,std::function<void()> receipt);
+void dispatch_presentation(std::function<void()> draw);
 uint64_t elapsed_us(uint64_t began) {
     if (!perf_frequency) return 0;
     return (SDL_GetPerformanceCounter()-began)*1000000/perf_frequency;
@@ -239,21 +260,62 @@ bool update_client_dimensions(int width,int height){
     }
     return false;
 }
+void checked_java();
+jobject global_reference(jobject value) {
+    return env->NewGlobalRef(value);
+}
+void initialize_jni() {
+    need(env->GetJavaVM(&java_vm)==JNI_OK,"Android JavaVM unavailable");
+    if(!jni_cache_enabled)return;
+    auto strings=env->FindClass("java/lang/String");
+    auto throwable=env->FindClass("java/lang/Throwable");
+    string_class=static_cast<jclass>(global_reference(strings));
+    throwable_class=static_cast<jclass>(global_reference(throwable));
+    string_ctor=env->GetMethodID(string_class,"<init>","([BLjava/lang/String;)V");
+    string_get_bytes=env->GetMethodID(string_class,"getBytes","(Ljava/lang/String;)[B");
+    throwable_to_string=env->GetMethodID(throwable_class,"toString","()Ljava/lang/String;");
+    env->DeleteLocalRef(strings);env->DeleteLocalRef(throwable);checked_java();
+}
+void release_jni() {
+    std::lock_guard lock(jni_method_mutex);
+    jni_methods.clear();string_ctor=string_get_bytes=throwable_to_string=nullptr;
+    if(string_class)env->DeleteGlobalRef(string_class);
+    if(throwable_class)env->DeleteGlobalRef(throwable_class);
+    string_class=throwable_class=nullptr;java_vm=nullptr;
+}
 void checked_java() {
-    if (!env->ExceptionCheck()) return;
-    jthrowable error = env->ExceptionOccurred();
+    if(!env->ExceptionCheck())return;
+    jthrowable error=env->ExceptionOccurred();
     env->ExceptionClear();
-    jclass cls = env->FindClass("java/lang/Throwable");
-    auto method = env->GetMethodID(cls, "toString", "()Ljava/lang/String;");
-    auto message = static_cast<jstring>(env->CallObjectMethod(error, method));
-    const char* text = env->GetStringUTFChars(message, nullptr);
-    std::string copy = text ? text : "Java host error";
-    if (text) env->ReleaseStringUTFChars(message, text);
-    env->DeleteLocalRef(message); env->DeleteLocalRef(cls); env->DeleteLocalRef(error);
+    jclass cls=throwable_class;
+    auto convert=throwable_to_string;
+    if(!jni_cache_enabled||!cls||!convert){
+        cls=env->FindClass("java/lang/Throwable");
+        convert=env->GetMethodID(cls,"toString","()Ljava/lang/String;");
+        auto message=static_cast<jstring>(env->CallObjectMethod(error,convert));
+        const char* text=env->GetStringUTFChars(message,nullptr);
+        std::string copy=text?text:"Java host error";
+        if(text)env->ReleaseStringUTFChars(message,text);
+        env->DeleteLocalRef(message);env->DeleteLocalRef(cls);env->DeleteLocalRef(error);
+        throw std::runtime_error(copy);
+    }
+    auto message=static_cast<jstring>(env->CallObjectMethod(error,convert));
+    const char* text=env->GetStringUTFChars(message,nullptr);
+    std::string copy=text?text:"Java host error";
+    if(text)env->ReleaseStringUTFChars(message,text);
+    env->DeleteLocalRef(message);env->DeleteLocalRef(error);
     throw std::runtime_error(copy);
 }
-jmethodID method(const char* name, const char* signature) {
-    auto result = env->GetStaticMethodID(bridge, name, signature); checked_java(); return result;
+jmethodID method(const char* name,const char* signature) {
+    if(!jni_cache_enabled){
+        auto result=env->GetStaticMethodID(bridge,name,signature);checked_java();return result;
+    }
+    const auto key=std::make_pair(std::string(name),std::string(signature));
+    std::lock_guard lock(jni_method_mutex);
+    auto cached=jni_methods.find(key);
+    if(cached!=jni_methods.end()){++jni_method_hits;return cached->second;}
+    auto result=env->GetStaticMethodID(bridge,name,signature);checked_java();
+    jni_methods.emplace(key,result);++jni_method_lookups;return result;
 }
 jbyteArray byte_array(const std::vector<uint8_t>& bytes) {
     auto value = env->NewByteArray(static_cast<jsize>(bytes.size())); checked_java();
@@ -265,26 +327,32 @@ jbyteArray byte_array(const std::string& bytes) {
     return byte_array(std::vector<uint8_t>(bytes.begin(), bytes.end()));
 }
 jstring java_string(const std::string& text) {
-    jclass cls = env->FindClass("java/lang/String");
-    auto ctor = env->GetMethodID(cls, "<init>", "([BLjava/lang/String;)V");
-    auto bytes = byte_array(text);
-    auto encoding = env->NewStringUTF("UTF-8");
-    auto value = static_cast<jstring>(env->NewObject(cls, ctor, bytes, encoding));
+    jclass cls=string_class;
+    auto ctor=string_ctor;
+    if(!jni_cache_enabled){cls=env->FindClass("java/lang/String");ctor=env->GetMethodID(cls,"<init>","([BLjava/lang/String;)V");}
+    else ++jni_class_hits;
+    auto bytes=byte_array(text);
+    auto encoding=env->NewStringUTF("UTF-8");
+    auto value=static_cast<jstring>(env->NewObject(cls,ctor,bytes,encoding));
     checked_java();
-    env->DeleteLocalRef(bytes); env->DeleteLocalRef(encoding); env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(bytes);env->DeleteLocalRef(encoding);
+    if(!jni_cache_enabled)env->DeleteLocalRef(cls);
     return value;
 }
 std::string native_string(jstring value) {
-    if (!value) return {};
-    jclass cls = env->FindClass("java/lang/String");
-    auto encoding = env->NewStringUTF("UTF-8");
-    auto bytes = static_cast<jbyteArray>(env->CallObjectMethod(
-        value, env->GetMethodID(cls, "getBytes", "(Ljava/lang/String;)[B"), encoding));
+    if(!value)return {};
+    jclass cls=string_class;
+    auto get_bytes=string_get_bytes;
+    if(!jni_cache_enabled){cls=env->FindClass("java/lang/String");get_bytes=env->GetMethodID(cls,"getBytes","(Ljava/lang/String;)[B");}
+    else ++jni_class_hits;
+    auto encoding=env->NewStringUTF("UTF-8");
+    auto bytes=static_cast<jbyteArray>(env->CallObjectMethod(value,get_bytes,encoding));
     checked_java();
-    std::string result(static_cast<size_t>(env->GetArrayLength(bytes)), '\0');
-    if (!result.empty()) env->GetByteArrayRegion(bytes, 0, result.size(), reinterpret_cast<jbyte*>(result.data()));
-    env->DeleteLocalRef(bytes); env->DeleteLocalRef(encoding); env->DeleteLocalRef(cls);
-    checked_java(); return result;
+    std::string result(static_cast<size_t>(env->GetArrayLength(bytes)),'\0');
+    if(!result.empty())env->GetByteArrayRegion(bytes,0,result.size(),reinterpret_cast<jbyte*>(result.data()));
+    env->DeleteLocalRef(bytes);env->DeleteLocalRef(encoding);
+    if(!jni_cache_enabled)env->DeleteLocalRef(cls);
+    checked_java();return result;
 }
 std::vector<uint8_t> native_bytes(jbyteArray bytes) {
     if (!bytes) return {};
@@ -616,71 +684,140 @@ int picture_key(lua_State* state){
     clear_image_cache();return 0;
 }
 void debug(const std::string& text);
+class DiagnosticQueue {
+    static constexpr size_t capacity=2;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<std::string> queue;
+    std::thread worker;
+    std::function<void(const std::string&)> writer;
+    bool stopping=false,started=false;
+    std::atomic<bool> running{false};
+public:
+    std::atomic<uint64_t> written{0},dropped{0},failures{0};
+    ~DiagnosticQueue(){shutdown();}
+    void start(JavaVM* vm,std::function<void(const std::string&)> callback) {
+        writer=std::move(callback);started=true;running=true;
+        worker=std::thread([this,vm]{
+            JNIEnv* worker_env=nullptr;
+            bool attached=false;
+            if(vm->GetEnv(reinterpret_cast<void**>(&worker_env),JNI_VERSION_1_6)!=JNI_OK) {
+                if(vm->AttachCurrentThread(&worker_env,nullptr)!=JNI_OK) {
+                    running=false;++failures;
+                    __android_log_print(ANDROID_LOG_ERROR,"MajiroPlayer","diagnostic JNI attachment failed");
+                    return;
+                }
+                attached=true;
+            }
+            env=worker_env;
+            std::unique_lock lock(mutex);
+            for(;;) {
+                changed.wait(lock,[&]{return stopping||!queue.empty();});
+                if(stopping&&queue.empty())break;
+                auto text=std::move(queue.front());queue.pop_front();
+                lock.unlock();
+                try{writer(text);++written;}
+                catch(...){++failures;__android_log_print(ANDROID_LOG_ERROR,"MajiroPlayer","diagnostic write failed");}
+                lock.lock();
+            }
+            env=nullptr;
+            if(attached)vm->DetachCurrentThread();
+            running=false;
+        });
+    }
+    bool post(const std::string& text) {
+        if(!running)return false;
+        std::lock_guard lock(mutex);
+        if(stopping||!running)return false;
+        if(queue.size()>=capacity){queue.pop_front();++dropped;}
+        queue.push_back(text);changed.notify_one();return true;
+    }
+    size_t pending() {
+        std::lock_guard lock(mutex);return queue.size();
+    }
+    void shutdown() {
+        if(!started)return;
+        {
+            std::lock_guard lock(mutex);stopping=true;changed.notify_all();
+        }
+        if(worker.joinable())worker.join();
+        started=false;running=false;
+    }
+};
+std::unique_ptr<DiagnosticQueue> diagnostic_queue;
+std::atomic<bool> last_run_written{false};
 size_t image_bytes(const majiro::Image& image) {
     return image.rgba.size() + image.indices.size();
 }
 void clear_image_cache() {
     image_cache.clear();
-    image_cache_bytes = 0;
 }
 void trim_image_cache(const std::string& protected_name) {
-    while (image_cache_bytes > image_cache_budget && image_cache.size() > 1) {
-        auto candidate = image_cache.end();
-        for (auto it = image_cache.begin(); it != image_cache.end(); ++it) {
-            if (it->first == protected_name) continue;
-            if (candidate == image_cache.end() || it->second.last_used < candidate->second.last_used)
-                candidate = it;
-        }
-        if (candidate == image_cache.end()) break;
-        image_cache_bytes -= candidate->second.bytes;
-        image_cache.erase(candidate);
-        ++image_cache_evictions;
-    }
+    image_cache_evictions+=image_cache.trim(protected_name,image_cache_budget);
 }
-majiro::Image load_image(std::string name, bool with_alpha=false, std::set<std::string> active = {}) {
+using SharedImage=std::shared_ptr<majiro::Image>;
+majiro::Image load_image(std::string name,bool with_alpha=false,std::set<std::string> active={});
+SharedImage load_shared_image(std::string name,bool with_alpha=false,std::set<std::string> active={}) {
     if(name=="movie://texture"){
         need(movie_rgba.width>0&&movie_rgba.height>0&&!movie_rgba.rgba.empty(),"movie frame unavailable");
-        return movie_rgba;
+        return std::make_shared<majiro::Image>(movie_rgba);
     }
-    if (name.rfind("save://", 0) == 0) {
-        auto bytes = java_read(name); auto data = byte_array(bytes);
-        auto array = static_cast<jintArray>(env->CallStaticObjectMethod(bridge, method("bitmap", "([B)[I"), data));
-        env->DeleteLocalRef(data); checked_java();
+    if(name.rfind("save://",0)==0){
+        auto bytes=java_read(name);auto data=byte_array(bytes);
+        auto array=static_cast<jintArray>(env->CallStaticObjectMethod(bridge,method("bitmap","([B)[I"),data));
+        env->DeleteLocalRef(data);checked_java();
         std::vector<jint> values(static_cast<size_t>(env->GetArrayLength(array)));
-        env->GetIntArrayRegion(array, 0, values.size(), values.data()); env->DeleteLocalRef(array);
-        majiro::Image image; image.width = values[0]; image.height = values[1];
-        image.rgba.resize(size_t(image.width) * image.height * 4);
-        for (size_t i = 2; i < values.size(); ++i) {
-            auto value = uint32_t(values[i]); auto at = (i - 2) * 4;
-            image.rgba[at] = uint8_t(value >> 16); image.rgba[at + 1] = uint8_t(value >> 8);
-            image.rgba[at + 2] = uint8_t(value); image.rgba[at + 3] = uint8_t(value >> 24);
+        env->GetIntArrayRegion(array,0,values.size(),values.data());env->DeleteLocalRef(array);
+        majiro::Image image;image.width=values[0];image.height=values[1];
+        image.rgba.resize(size_t(image.width)*image.height*4);
+        for(size_t i=2;i<values.size();++i){
+            auto value=uint32_t(values[i]);auto at=(i-2)*4;
+            image.rgba[at]=uint8_t(value>>16);image.rgba[at+1]=uint8_t(value>>8);
+            image.rgba[at+2]=uint8_t(value);image.rgba[at+3]=uint8_t(value>>24);
         }
-        return image;
+        return std::make_shared<majiro::Image>(std::move(image));
     }
     const auto resource=image_resource(name);
     if(resource.missing_page){
         debug("optional image absent; using original 1x1 page: "+name);
-        return majiro::missing_page_image(resource);
+        return std::make_shared<majiro::Image>(majiro::missing_page_image(resource));
     }
-    if(resource.derived_mask())return majiro::transparency_mask(load_image(resource.alpha_source,false,active));
+    if(resource.derived_mask()){
+        if(image_cache_shared){
+            auto color=load_shared_image(resource.alpha_source,false,active);
+            return std::make_shared<majiro::Image>(majiro::transparency_mask(*color));
+        }
+        return std::make_shared<majiro::Image>(majiro::transparency_mask(
+            load_image(resource.alpha_source,false,active)));
+    }
     name=resource.name;
-    need(active.size() < 12 && active.insert(name).second, "image base cycle or depth");
-    auto finish=[&](majiro::Image image){
+    need(active.size()<12&&active.insert(name).second,"image base cycle or depth");
+    auto finish=[&](SharedImage image)->SharedImage {
         // A normal page is independent of its companion RC8. Only
         // page_create_file_withalfa asks the host to combine that mask.
-        return majiro::image_for_page(std::move(image),name,with_alpha,
-            [](const auto& mask){return members.count(mask)||loose_names.count(mask);},
-            [&](const auto& mask){return load_image(mask,false,active);});
+        std::string mask;
+        if(!majiro::page_image_mask(name,with_alpha,
+                [](const auto& candidate){return members.count(candidate)||loose_names.count(candidate);},mask))
+            return image;
+        if(image_cache_shared){
+            auto combined=std::make_shared<majiro::Image>(*image);
+            auto mask_image=load_shared_image(mask,false,active);
+            ++image_dependency_shared_loads;image_dependency_shared_bytes+=image_bytes(*mask_image);
+            majiro::apply_mask(*combined,*mask_image);
+            return combined;
+        }
+        auto mask_image=load_image(mask,false,active);
+        majiro::apply_mask(*image,mask_image);
+        return image;
     };
-    auto cached = image_cache.find(name);
-    if (cached != image_cache.end()) {
-        cached->second.last_used = ++image_cache_clock;
+    if(auto cached=image_cache.find(name)){
         ++image_cache_hits;
-        return finish(cached->second.image);
+        if(image_cache_shared)return finish(std::move(cached));
+        return finish(std::make_shared<majiro::Image>(*cached));
     }
     ++image_cache_misses;
     const auto read_began=SDL_GetPerformanceCounter();
-    auto bytes = read_member(name);
+    auto bytes=read_member(name);
     image_read_us+=elapsed_us(read_began);
     if(translation_mode=="local"){
         const auto patch_began=SDL_GetPerformanceCounter();
@@ -700,62 +837,76 @@ majiro::Image load_image(std::string name, bool with_alpha=false, std::set<std::
         image_patch_us+=elapsed_us(patch_began);
     }
     majiro::Image image;
-    if (bytes.size() >= 8 && ((bytes[0] == 0x89 && bytes[1] == 'P')||
-            (bytes[0]=='B'&&bytes[1]=='M'))) {
+    if(bytes.size()>=8&&((bytes[0]==0x89&&bytes[1]=='P')||
+            (bytes[0]=='B'&&bytes[1]=='M'))){
         const auto decode_began=SDL_GetPerformanceCounter();
         auto native_png=bytes[0]==0x89?majiro::png_opaque::decode(bytes):std::nullopt;
         if(bytes[0]==0x89)image_native_png_us+=elapsed_us(decode_began);
-        if(native_png) {
+        if(native_png){
             image=std::move(*native_png);
             ++image_native_png_hits;
             image_native_png_rgba_bytes+=image.rgba.size();
             // Encoded byte[] + Bitmap.getPixels + GetIntArrayRegion + ARGB swizzle.
             image_bridge_copy_bytes_avoided+=bytes.size()+image.rgba.size()*3+16;
             image_decode_us+=elapsed_us(decode_began);
-        } else {
+        }else{
             if(bytes[0]==0x89)++image_native_png_fallbacks;
-            auto data = byte_array(bytes);
-            auto array = static_cast<jintArray>(env->CallStaticObjectMethod(bridge, method("bitmap", "([B)[I"), data));
-            env->DeleteLocalRef(data); checked_java();
+            auto data=byte_array(bytes);
+            auto array=static_cast<jintArray>(env->CallStaticObjectMethod(bridge,method("bitmap","([B)[I"),data));
+            env->DeleteLocalRef(data);checked_java();
             image_decode_us+=elapsed_us(decode_began);
             const auto copy_began=SDL_GetPerformanceCounter();
             std::vector<jint> values(static_cast<size_t>(env->GetArrayLength(array)));
-            env->GetIntArrayRegion(array, 0, values.size(), values.data()); env->DeleteLocalRef(array);
-            image.width = values[0]; image.height = values[1]; image.rgba.resize(size_t(image.width) * image.height * 4);
-            for (size_t i = 2; i < values.size(); ++i) {
-                auto value = uint32_t(values[i]); auto at = (i - 2) * 4;
-                image.rgba[at] = uint8_t(value >> 16); image.rgba[at + 1] = uint8_t(value >> 8);
-                image.rgba[at + 2] = uint8_t(value); image.rgba[at + 3] = uint8_t(value >> 24);
+            env->GetIntArrayRegion(array,0,values.size(),values.data());env->DeleteLocalRef(array);
+            image.width=values[0];image.height=values[1];image.rgba.resize(size_t(image.width)*image.height*4);
+            for(size_t i=2;i<values.size();++i){
+                auto value=uint32_t(values[i]);auto at=(i-2)*4;
+                image.rgba[at]=uint8_t(value>>16);image.rgba[at+1]=uint8_t(value>>8);
+                image.rgba[at+2]=uint8_t(value);image.rgba[at+3]=uint8_t(value>>24);
             }
             image_copy_us+=elapsed_us(copy_began);
         }
         const auto indices_began=SDL_GetPerformanceCounter();
-        if (name.size() >= 4 && name.substr(name.size() - 4) == ".rc8") {
-            image.indices.resize(size_t(image.width) * image.height);
-            for (unsigned i = 0; i < 256; ++i)
-                image.palette[i * 3] = image.palette[i * 3 + 1] = image.palette[i * 3 + 2] = uint8_t(i);
-            for (size_t i = 0; i < image.indices.size(); ++i) image.indices[i] = image.rgba[i * 4];
+        if(name.size()>=4&&name.substr(name.size()-4)==".rc8"){
+            image.indices.resize(size_t(image.width)*image.height);
+            for(unsigned i=0;i<256;++i)
+                image.palette[i*3]=image.palette[i*3+1]=image.palette[i*3+2]=uint8_t(i);
+            for(size_t i=0;i<image.indices.size();++i)image.indices[i]=image.rgba[i*4];
         }
         image_copy_us+=elapsed_us(indices_began);
-    } else {
-        bool encrypted = bytes.size() >= 8 && bytes[4] == 'T' && bytes[5] == 'S';
-        if (encrypted && !has_password) discover_password();
-        image = majiro::read_image(bytes, has_password ? &password : nullptr);
-        if (!image.base_name.empty()) {
-            auto base = convert(std::vector<uint8_t>(image.base_name.begin(), image.base_name.end()), "windows-31j", "UTF-8");
-            majiro::combine_base(image, load_image(base,false,active));
+    }else{
+        bool encrypted=bytes.size()>=8&&bytes[4]=='T'&&bytes[5]=='S';
+        if(encrypted&&!has_password)discover_password();
+        image=majiro::read_image(bytes,has_password?&password:nullptr);
+        if(!image.base_name.empty()){
+            auto base_name=convert(std::vector<uint8_t>(image.base_name.begin(),image.base_name.end()),"windows-31j","UTF-8");
+            if(image_cache_shared){
+                auto base=load_shared_image(base_name,false,active);
+                ++image_dependency_shared_loads;image_dependency_shared_bytes+=image_bytes(*base);
+                majiro::combine_base(image,*base);
+            }else{
+                auto base=load_image(base_name,false,active);
+                majiro::combine_base(image,base);
+            }
         }
     }
-    auto bytes_used = image_bytes(image);
-    auto existing = image_cache.find(name);
-    if (existing != image_cache.end()) {
-        image_cache_bytes -= existing->second.bytes;
-        image_cache.erase(existing);
+    if(image_cache_shared){
+        auto cached=image_cache.put(name,std::move(image));
+        trim_image_cache(name);
+        return finish(std::move(cached));
     }
-    image_cache.emplace(name, CachedImage{image, bytes_used, ++image_cache_clock});
-    image_cache_bytes += bytes_used;
+    image_cache.put(name,image);
     trim_image_cache(name);
-    return finish(std::move(image));
+    return finish(std::make_shared<majiro::Image>(std::move(image)));
+}
+majiro::Image load_image(std::string name,bool with_alpha,std::set<std::string> active) {
+    auto image=load_shared_image(std::move(name),with_alpha,std::move(active));
+    if(image.use_count()==1){
+        ++image_unique_move_returns;
+        return std::move(*image);
+    }
+    ++image_cache_output_copies;image_cache_output_copy_bytes+=image_bytes(*image);
+    return *image;
 }
 
 template<int (*Function)(lua_State*),bool Owner=true>
@@ -1206,16 +1357,36 @@ int graphics(lua_State* state) {
         if(logic_executor)logic_executor->call([]{refresh_movie_frame();});else refresh_movie_frame();
     }
     auto request=argument(state,1);
-    auto result = majiro::pixels::command(request);
-    if(request.rfind("present",0)==0&&result.rfind("OK",0)==0){
+    const bool presenting=request.rfind("present",0)==0;
+    std::vector<std::function<void()>> present_draws;
+    if(present_receipt_batched&&presenting&&logic_executor&&!logic_executor->is_owner())
+        presentation_collection=&present_draws;
+    std::string result;
+    try{result=majiro::pixels::command(request);}
+    catch(...){
+        presentation_collection=nullptr;
+        for(auto& draw:present_draws)dispatch_presentation(std::move(draw));
+        throw;
+    }
+    presentation_collection=nullptr;
+    if(presenting&&result.rfind("OK",0)==0){
         const auto sequence=++submitted_sequence;
         auto complete=[sequence]{completed_sequence=sequence;if(event_wait)event_wait->signal();};
-        auto acknowledge=[complete]{
-            if(async_presenter&&logic_executor)frame_presenter.acknowledge(complete);
-            else complete();
-        };
-        if(logic_executor)logic_executor->post(acknowledge);else acknowledge();
-    }
+        if(!present_draws.empty()){
+            ++present_receipt_batches;
+            for(size_t i=0;i<present_draws.size();++i){
+                if(i+1==present_draws.size())
+                    schedule_presentation_with_receipt(std::move(present_draws[i]),complete);
+                else dispatch_presentation(std::move(present_draws[i]));
+            }
+        }else{
+            auto acknowledge=[complete]{
+                if(async_presenter&&logic_executor)frame_presenter.acknowledge(complete);
+                else complete();
+            };
+            if(logic_executor)logic_executor->post(acknowledge);else acknowledge();
+        }
+    }else for(auto& draw:present_draws)dispatch_presentation(std::move(draw));
     if(result.rfind("ERR",0)==0){
         auto operation=request.substr(0,request.find('\n'));
         if(operation.size()>180)operation.resize(180);
@@ -1278,15 +1449,24 @@ int storage(lua_State* state) {
     lua_pushlstring(state, text.data(), text.size()); return 1;
 }
 int dialog(lua_State* state) {
-    auto action = java_string(argument(state, 1)), token = java_string(argument(state, 2));
-    auto message = java_string(argument(state, 4)), caption = java_string(argument(state, 5));
-    auto output = static_cast<jstring>(env->CallStaticObjectMethod(bridge,
-        method("modalDialog", "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
-        action, token, int(luaL_checknumber(state, 3)), message, caption));
-    env->DeleteLocalRef(action); env->DeleteLocalRef(token);
-    env->DeleteLocalRef(message); env->DeleteLocalRef(caption); checked_java();
-    auto result = native_string(output); env->DeleteLocalRef(output);
-    lua_pushlstring(state, result.data(), result.size()); return 1;
+    const auto action_name=argument(state,1);
+    auto action=java_string(action_name),token=java_string(argument(state,2));
+    jstring message=nullptr,caption=nullptr,empty=nullptr;
+    if(!action_strings_optimized||action_name=="begin"){
+        message=java_string(argument(state,4));caption=java_string(argument(state,5));
+    }else{
+        empty=env->NewStringUTF("");message=empty;caption=empty;
+        host_action_strings_avoided+=2;
+    }
+    auto output=static_cast<jstring>(env->CallStaticObjectMethod(bridge,
+        method("modalDialog","(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+        action,token,int(luaL_checknumber(state,3)),message,caption));
+    env->DeleteLocalRef(action);env->DeleteLocalRef(token);
+    if(empty)env->DeleteLocalRef(empty);
+    else{env->DeleteLocalRef(message);env->DeleteLocalRef(caption);}
+    checked_java();
+    auto result=native_string(output);env->DeleteLocalRef(output);
+    lua_pushlstring(state,result.data(),result.size());return 1;
 }
 int debug_output(lua_State* state) {
     auto text=java_string(argument(state,1)),script=java_string(argument(state,2));
@@ -1451,8 +1631,9 @@ int font_filter(lua_State* state) {
     env->DeleteLocalRef(filter);checked_java();return 0;
 }
 int media_asset(lua_State* state) {
-    auto name = argument(state, 1);
-    auto found = audio_cache.find(key(name));
+    auto name=argument(state,1);
+    const auto normalized=key(name);
+    auto found=audio_cache.find(normalized);
     auto verify_content = [](const std::string& filename, uint64_t bytes) {
         auto path = java_string(filename);
         auto valid = env->CallStaticBooleanMethod(bridge,
@@ -1481,8 +1662,8 @@ int media_asset(lua_State* state) {
         auto duration = env->CallStaticLongMethod(bridge, method("duration", "(Ljava/lang/String;)J"), path);
         checked_java(); auto cached_path = native_string(path); env->DeleteLocalRef(path);
         auto size = std::filesystem::file_size(cached_path);
-        audio_cache[key(name)] = {cached_path, double(duration), uint64_t(size)};
-        found = audio_cache.find(key(name));
+        audio_cache[normalized]={cached_path,double(duration),uint64_t(size)};
+        found=audio_cache.find(normalized);
     }
     lua_newtable(state); text_field(state, "file", found->second.path);
     number_field(state, "duration_ms", found->second.duration); return 1;
@@ -1494,15 +1675,24 @@ int audio(lua_State* state) {
             id,int(numeric(state,2,"frequency")));
         env->DeleteLocalRef(id);checked_java();lua_pushboolean(state,result);return 1;
     }
-    auto action = java_string(argument(state, 1)), id = java_string(field(state, 2, "id"));
-    auto file = java_string(field(state, 2, "file")), loop_file = java_string(field(state, 2, "loop_file"));
-    bool result = env->CallStaticBooleanMethod(bridge,
-        method("audio", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZIIIIZ)Z"),
-        action, id, file, loop_file, boolean(state, 2, "loop"),
-        int(numeric(state, 2, "volume", 1000)), int(numeric(state, 2, "pan")), int(numeric(state, 2, "fade_ms")),
-        int(numeric(state, 2, "offset_ms")), boolean(state,2,"paused_at"));
-    env->DeleteLocalRef(action); env->DeleteLocalRef(id); env->DeleteLocalRef(file); env->DeleteLocalRef(loop_file);
-    checked_java(); lua_pushboolean(state, result); return 1;
+    const auto action_name=argument(state,1);
+    auto action=java_string(action_name),id=java_string(field(state,2,"id"));
+    jstring file=nullptr,loop_file=nullptr,empty=nullptr;
+    if(!action_strings_optimized||action_name=="play"||action_name=="replace"){
+        file=java_string(field(state,2,"file"));loop_file=java_string(field(state,2,"loop_file"));
+    }else{
+        empty=env->NewStringUTF("");file=empty;loop_file=empty;
+        host_action_strings_avoided+=2;
+    }
+    bool result=env->CallStaticBooleanMethod(bridge,
+        method("audio","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZIIIIZ)Z"),
+        action,id,file,loop_file,boolean(state,2,"loop"),
+        int(numeric(state,2,"volume",1000)),int(numeric(state,2,"pan")),int(numeric(state,2,"fade_ms")),
+        int(numeric(state,2,"offset_ms")),boolean(state,2,"paused_at"));
+    env->DeleteLocalRef(action);env->DeleteLocalRef(id);
+    if(empty)env->DeleteLocalRef(empty);
+    else{env->DeleteLocalRef(file);env->DeleteLocalRef(loop_file);}
+    checked_java();lua_pushboolean(state,result);return 1;
 }
 int movie_command(const std::string& operation,const std::string& path,int volume,bool loop,jlong from,jlong to){
     auto action=java_string(operation),file=java_string(path);
@@ -1717,14 +1907,17 @@ void host_functions() {
 #define HOST(NAME) lua_pushcfunction(lua, guarded<NAME>); lua_setfield(lua, -2, #NAME)
 #define PRODUCER(NAME) lua_pushcfunction(lua, (guarded<NAME,false>)); lua_setfield(lua, -2, #NAME)
     HOST(asset_text); HOST(game_text); HOST(resource_text); HOST(cp932);
-    HOST(decode_bytes);HOST(service);HOST(translation);HOST(text_mode);HOST(patch_configuration);
+    HOST(decode_bytes);HOST(service);HOST(translation);PRODUCER(text_mode);HOST(patch_configuration);
     HOST(patch_resource_names);HOST(text_resource_names);HOST(text_resource_pinned);HOST(seal_text_resources);
     HOST(pin_text_resource);
     HOST(encode_text);HOST(decode_text);HOST(set_text_identity);
     HOST(archive_control);
     HOST(archive_state);
     HOST(script_file_read);HOST(script_file_write);
-    HOST(member_names); HOST(identity); HOST(engine_requirements); HOST(image_metadata); HOST(image_asset); HOST(script);
+    HOST(member_names); HOST(identity); HOST(engine_requirements); HOST(image_metadata); HOST(script);
+    if(image_asset_on_producer)lua_pushcfunction(lua,(guarded<image_asset,false>));
+    else lua_pushcfunction(lua,(guarded<image_asset>));
+    lua_setfield(lua,-2,"image_asset");
     PRODUCER(graphics);PRODUCER(graphics_typed); HOST(storage);HOST(external_save); HOST(dialog);HOST(platform); HOST(debug_output);HOST(startup_phase); HOST(load_font);
     HOST(wallpaper); HOST(change_cursor);
     HOST(resize_window);
@@ -1863,6 +2056,11 @@ std::string render_stats(bool detailed=true) {
        <<",\"render_backend\":"<<json_string(gpu_backend?"gpu":"cpu")
        <<",\"gpu_uploads\":"<<presentation.resident.uploads
        <<",\"gpu_upload_bytes\":"<<presentation.resident.uploaded_bytes
+       <<",\"gpu_full_texture_uploads\":"<<gpu.pixels.full_texture_uploads
+       <<",\"gpu_partial_texture_uploads\":"<<gpu.pixels.partial_texture_uploads
+       <<",\"gpu_unchanged_texture_versions\":"<<gpu.pixels.unchanged_texture_versions
+       <<",\"gpu_partial_upload_regions\":"<<gpu.pixels.partial_upload_regions
+       <<",\"gpu_partial_upload_bytes\":"<<gpu.pixels.partial_upload_bytes
        <<",\"gpu_asset_uploads\":"<<gpu.pixels.uploads_by_origin[size_t(UploadOrigin::asset)]
        <<",\"gpu_asset_upload_bytes\":"<<gpu.pixels.bytes_by_origin[size_t(UploadOrigin::asset)]
        <<",\"gpu_dynamic_uploads\":"<<gpu.pixels.uploads_by_origin[size_t(UploadOrigin::dynamic)]
@@ -1886,12 +2084,32 @@ std::string render_stats(bool detailed=true) {
        <<",\"logic_worker\":"<<(logic_executor?"true":"false")
        <<",\"upload_bytes\":"<<(presentation.screen.uploaded_bytes+presentation.movie.uploaded_bytes)
        <<",\"jni_us\":"<<jni_time_us
+       <<",\"diagnostics_optimized\":"<<(diagnostics_optimized?"true":"false")
+       <<",\"diagnostic_queue_pending\":"<<(diagnostic_queue?diagnostic_queue->pending():0)
+       <<",\"diagnostic_queue_written\":"<<(diagnostic_queue?diagnostic_queue->written.load():0)
+       <<",\"diagnostic_queue_dropped\":"<<(diagnostic_queue?diagnostic_queue->dropped.load():0)
+       <<",\"diagnostic_queue_failures\":"<<(diagnostic_queue?diagnostic_queue->failures.load():0)
        <<",\"image_cache_entries\":"<<image_cache.size()
-       <<",\"image_cache_bytes\":"<<image_cache_bytes
+       <<",\"image_cache_bytes\":"<<image_cache.bytes()
        <<",\"image_cache_hits\":"<<image_cache_hits
        <<",\"image_cache_misses\":"<<image_cache_misses
        <<",\"image_cache_evictions\":"<<image_cache_evictions
        <<",\"image_cache_budget\":"<<image_cache_budget
+       <<",\"image_cache_lru\":"<<(image_cache.lru()?"true":"false")
+       <<",\"image_cache_shared\":"<<(image_cache_shared?"true":"false")
+       <<",\"image_cache_moved_insertions\":"<<image_cache.moved_insertions()
+       <<",\"image_cache_moved_insertion_bytes\":"<<image_cache.moved_insertion_bytes()
+       <<",\"image_cache_eviction_scan_entries\":"<<image_cache.eviction_scan_entries()
+       <<",\"image_dependency_shared_loads\":"<<image_dependency_shared_loads
+       <<",\"image_dependency_shared_bytes\":"<<image_dependency_shared_bytes
+       <<",\"image_cache_output_copies\":"<<image_cache_output_copies
+       <<",\"image_cache_output_copy_bytes\":"<<image_cache_output_copy_bytes
+       <<",\"image_unique_move_returns\":"<<image_unique_move_returns
+       <<",\"jni_method_hits\":"<<jni_method_hits
+       <<",\"jni_method_lookups\":"<<jni_method_lookups
+       <<",\"jni_class_hits\":"<<jni_class_hits
+       <<",\"host_action_strings_avoided\":"<<host_action_strings_avoided
+       <<",\"present_receipt_batches\":"<<present_receipt_batches
        <<",\"frame_copied_publications\":"<<frame_publication.copied_frames
        <<",\"frame_owned_publications\":"<<frame_publication.owned_frames
        <<",\"frame_publication_copy_bytes\":"<<frame_publication.copied_bytes
@@ -2069,7 +2287,7 @@ void install_pixels() {
             }else ++dropped_frames;
         }
         };
-        schedule_presentation(std::move(publish));
+        dispatch_presentation(std::move(publish));
         return true;
     };
     callbacks.present_frame=[publish_frame](int width,int height,const std::vector<uint8_t>& pixels,bool comparable){
@@ -2124,7 +2342,7 @@ void install_pixels() {
             }else if(presentation.presented!=presented_before)sample_gpu_frame(list);
             present_time_us+=elapsed_us(started);
         };
-        schedule_presentation(std::move(publish));
+        dispatch_presentation(std::move(publish));
         return true;
     };
     callbacks.png = [](const std::string& path, int w, int h, const std::vector<uint8_t>& pixels) {
@@ -2149,16 +2367,46 @@ void install_pixels() {
     };
     majiro::pixels::install(std::move(callbacks));
 }
-void debug(const std::string& text) {
-    __android_log_print(ANDROID_LOG_INFO, "MajiroPlayer", "%s", text.c_str());
-    if(env&&bridge){
-        auto message=java_string(text);
-        env->CallStaticVoidMethod(bridge,method("debugLog","(Ljava/lang/String;)V"),message);
-        env->DeleteLocalRef(message);checked_java();
+void schedule_presentation_with_receipt(std::function<void()> draw,std::function<void()> receipt) {
+    if(!logic_executor||logic_executor->is_owner()){
+        frame_presenter.drain();draw();receipt();return;
     }
-    auto value = java_string(text);
-    env->CallStaticVoidMethod(bridge, method("debug", "(Ljava/lang/String;)V"), value);
-    env->DeleteLocalRef(value); checked_java();
+    logic_executor->post([draw=std::move(draw),receipt=std::move(receipt)]()mutable{
+        if(async_presenter){
+            frame_presenter.submit(std::move(draw));frame_presenter.acknowledge(std::move(receipt));
+            frame_presenter.drain();
+        }else{draw();receipt();}
+    });
+}
+void dispatch_presentation(std::function<void()> draw) {
+    if(presentation_collection&&logic_executor&&!logic_executor->is_owner()){
+        presentation_collection->push_back(std::move(draw));return;
+    }
+    schedule_presentation(std::move(draw));
+}
+void write_debug_java(const std::string& text,bool last_run) {
+    if(!env||!bridge)return;
+    auto message=java_string(text);
+    env->CallStaticVoidMethod(bridge,method("debugLog","(Ljava/lang/String;)V"),message);
+    env->DeleteLocalRef(message);checked_java();
+    if(last_run){
+        auto value=java_string(text);
+        env->CallStaticVoidMethod(bridge,method("debug","(Ljava/lang/String;)V"),value);
+        env->DeleteLocalRef(value);checked_java();last_run_written=true;
+    }
+}
+void debug_sync(const std::string& text) {
+    __android_log_print(ANDROID_LOG_INFO,"MajiroPlayer","%s",text.c_str());
+    write_debug_java(text,true);
+}
+void debug(const std::string& text) {
+    const bool synchronous=text.starts_with("ERROR:")||text.starts_with("exit persistence failed:")||
+        text.starts_with("pixel_error=")||text.starts_with("render_failure=")||
+        text=="game finished; returning to library";
+    if(synchronous){debug_sync(text);return;}
+    __android_log_print(ANDROID_LOG_INFO,"MajiroPlayer","%s",text.c_str());
+    if(!diagnostics_optimized){write_debug_java(text,true);return;}
+    if(!diagnostic_queue||!diagnostic_queue->post(text))write_debug_java(text,false);
 }
 std::string json_string(const std::string& text) {
     std::string out = "\"";
@@ -2312,9 +2560,12 @@ void debug_poll(float& x, float& y, int& buttons, std::vector<int>& pressed) {
 
 extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** argv) {
     SDL_Window* window = nullptr;
+    bool run_failed=false;
+    last_run_written=false;
     try {
         perf_frequency=SDL_GetPerformanceFrequency();
         env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+        initialize_jni();
         auto activity = SDL_GetAndroidActivity();
         auto activity_class = env->GetObjectClass(static_cast<jobject>(activity));
         auto package_method=env->GetMethodID(activity_class,"getPackageName","()Ljava/lang/String;");
@@ -2327,8 +2578,16 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         auto loader_class = env->FindClass("java/lang/ClassLoader");
         auto load_class = env->GetMethodID(loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
         auto class_name = env->NewStringUTF("org.majiro.player.GameBridge");
-        bridge = static_cast<jclass>(env->NewGlobalRef(env->CallObjectMethod(loader, load_class, class_name)));
+        bridge = static_cast<jclass>(global_reference(env->CallObjectMethod(loader, load_class, class_name)));
         checked_java();
+        if(diagnostics_optimized){
+            diagnostic_queue=std::make_unique<DiagnosticQueue>();
+            diagnostic_queue->start(java_vm,[](const std::string& text){
+                auto message=java_string(text);
+                env->CallStaticVoidMethod(bridge,method("debugLog","(Ljava/lang/String;)V"),message);
+                env->DeleteLocalRef(message);checked_java();
+            });
+        }
         env->DeleteLocalRef(class_name); env->DeleteLocalRef(loader_class); env->DeleteLocalRef(loader);
         env->DeleteLocalRef(activity_class); env->DeleteLocalRef(static_cast<jobject>(activity));
         root_uri = argc > 1 ? argv[1] : "";
@@ -2634,11 +2893,12 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
                 debug("game finished; returning to library");
                 lua_pop(lua,5);quit=true;break;
             }
-            if (SDL_GetTicks() - last_debug > 1500) {
+            const auto diagnostic_interval=diagnostics_optimized?10000:1500;
+            if(SDL_GetTicks()-last_debug>diagnostic_interval){
                 std::ostringstream message;
-                message << "status=" << lua_tostring(lua, -5) << " steps=" << lua_tonumber(lua, -4)
-                        << " pages=" << lua_tonumber(lua, -3) << " script=" << lua_tostring(lua, -2);
-                debug(message.str()+" render="+render_stats(false)); last_debug = SDL_GetTicks();
+                message<<"status="<<lua_tostring(lua,-5)<<" steps="<<lua_tonumber(lua,-4)
+                       <<" pages="<<lua_tonumber(lua,-3)<<" script="<<lua_tostring(lua,-2);
+                debug(message.str()+" render="+render_stats(false));last_debug=SDL_GetTicks();
             }
             const int next_wake=int(lua_tonumber(lua,-1));
             ++host_ticks;
@@ -2678,6 +2938,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             }
         }
     } catch (const std::exception& error) {
+        run_failed=true;
         std::string message = error.what();
         __android_log_print(ANDROID_LOG_ERROR, "MajiroPlayer", "%s", message.c_str());
         try { if (env && bridge) debug("ERROR: " + message); } catch (...) {}
@@ -2697,6 +2958,10 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         lua_close(lua);
     }
     lua = nullptr;
+    if(!run_failed&&!last_run_written&&env&&bridge){
+        try{debug_sync("game exited; returning to library");}
+        catch(const std::exception& error){__android_log_print(ANDROID_LOG_ERROR,"MajiroPlayer","exit log failed: %s",error.what());}
+    }
     // Lua shutdown may fail before reaching movie cleanup. Join the decoder
     // independently while the bridge and EGL share group are still alive.
     try{if(env&&bridge)movie_command("stop","",1000,false,0,-1);}
@@ -2710,6 +2975,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
     catch (const std::exception& error) {
         __android_log_print(ANDROID_LOG_ERROR, "MajiroPlayer", "movie lease cleanup failed: %s", error.what());
     }
+    diagnostic_queue.reset();
     majiro::pixels::install({});
     for (const auto& source : sources) close(source.descriptor);
     sources.clear();source_order.clear(); members.clear();loose_names.clear(); clear_image_cache();png_transparency_cache.clear(); audio_cache.clear();
@@ -2753,6 +3019,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
     if (renderer) SDL_DestroyRenderer(renderer); renderer = nullptr;
     if (window) SDL_DestroyWindow(window);
     SDL_Quit();
+    if(env)release_jni();
     if(env&&bridge)env->DeleteGlobalRef(bridge);
     bridge=nullptr;env=nullptr;
     return 0;
