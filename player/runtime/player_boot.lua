@@ -170,6 +170,9 @@ local options={
   text_width_cache=configuration.environment.MAJIRO_TEXT_WIDTH_CACHE~='0',
   history_layout_cache=configuration.environment.MAJIRO_HISTORY_LAYOUT_CACHE~='0',
   registry_write_dedup=configuration.environment.MAJIRO_SAVE_WRITE_DEDUP~='0',
+  deferred_save_pixels=HOST.deferred_save_pixels and configuration.environment.MAJIRO_DEFERRED_SAVE_PIXELS~='0',
+  event_driven_console=HOST.event_driven_console and configuration.environment.MAJIRO_EVENT_DRIVEN_CONSOLE~='0',
+  display_animation_clock=HOST.display_animation_clock,
   save_recipe_single_replay=configuration.environment.MAJIRO_SAVE_RECIPE_SINGLE_REPLAY~='0',
   reuse_empty_args=configuration.environment.MAJIRO_REUSE_EMPTY_ARGS~='0',
   lazy_tile_tables=configuration.environment.MAJIRO_LAZY_TILE_TABLES~='0',
@@ -296,7 +299,7 @@ local function update_sprites_once()
     system.sprites.update();sprite_update_serial=tick_serial;sprite_update_clock=clock
   end
 end
-local function publish_present(frontbuffer,allow_initial)
+local function publish_present(frontbuffer,allow_initial,overlap)
   local state=system.state
   -- Every caller, including native save reconstruction, must preserve the
   -- last complete scene while a source picture transaction is still open.
@@ -312,7 +315,10 @@ local function publish_present(frontbuffer,allow_initial)
     return
   end
   update_sprites_once()
-  local reply=HOST.graphics(system.screen.present(frontbuffer,'screen',system.sprites.present_rows(frontbuffer)))
+  local request=system.screen.present(frontbuffer,'screen',system.sprites.present_rows(frontbuffer))
+  local reply
+  if overlap and HOST.overlap_present then reply=HOST.graphics(request,true)
+  else reply=HOST.graphics(request)end
   assert(type(reply)=='string'and reply:sub(1,2)=='OK','native scene composition failed')
   submitted_frames=submitted_frames+1
   record_present(system.state.present_requested)
@@ -359,7 +365,7 @@ function PLAYER_TICK(now,event)
   -- dirty flag and the previously presented scene until the source commits.
   if state.frontbuffer and source_boundary and(state.invalidate~=false or bootstrap_frame)and(state.dirty or invalidation_enabled or
       source_present_pending or bootstrap_frame)then
-    last_present_reply=publish_present(state.frontbuffer,bootstrap_frame)
+    last_present_reply=publish_present(state.frontbuffer,bootstrap_frame,not source_present_pending and not bootstrap_frame)
     state.dirty=false
   end
   last_invalidation_state=state.invalidate
@@ -371,9 +377,10 @@ function PLAYER_TICK(now,event)
   if vm.status=='waiting'and vm.section_script_count>section_cache_limit then
     vm:trim_scripts(section_cache_limit,os.clock()+0.002)
   end
+  local delay,animating=1,false
+  if system.next_wake then delay,animating=system.next_wake(vm)end
   return vm.status,vm.steps,state.reading_generation or 0,
-    vm:frame()and vm:frame().script.name or '',
-    system.next_wake and system.next_wake(vm) or 1
+    vm:frame()and vm:frame().script.name or '',delay,animating
 end
 function PLAYER_WINDOW_MENU_RESULT()return system.state.window_menu_result or''end
 function PLAYER_SHUTDOWN()

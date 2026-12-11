@@ -124,7 +124,9 @@ static std::string run(const std::string& request,const int64_t* typed=nullptr,s
     }
     if (op == "reset" || op == "reset_pages") {
         pages.clear(); mask_refs.clear(); reset_presentation();
-        if (op == "reset") screen_view.reset();
+        if (op == "reset") {
+            screen_view.reset();drop_saved_pages();
+        }
         compose_ns = 0;
         return "OK";
     }
@@ -208,6 +210,7 @@ void display_lists(bool enabled){gpu_flush();gpu_enabled=enabled;gpu_sources.cle
 void install(Host callbacks) {
     gpu_pages.clear();gpu_sources.clear();gpu_upload_origins.clear();gpu_source_bytes=0;gpu_glyph_atlas.reset();gpu_enabled=false;
     host = std::move(callbacks); pages.clear();checkpoint_pages.clear();checkpoint_active=false;
+    saved_pages.clear();staged_saved_pages.reset();
     reset_presentation();screen_view.reset();
     compose_ns=0;
 }

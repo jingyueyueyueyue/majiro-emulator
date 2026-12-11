@@ -20,6 +20,8 @@ from lua_bridge import table_value
 
 
 class PixelSession(Startup):
+    deferred_save_pixels = True
+
     def __init__(self,game,files,mode,folder,maximum=3000000,seconds=90):
         self.folder=Path(folder);self.folder.mkdir(parents=True,exist_ok=True)
         self.native=Pixels();self.last_render=-100000;self.last_signature=None

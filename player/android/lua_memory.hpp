@@ -7,8 +7,8 @@ extern "C" {
 
 namespace majiro::android_host {
 
-// The SDL owner repeatedly enters Lua from C, including large native-produced
-// script tables and transient VM frames. Give collection an explicit tick budget.
+// The logic worker repeatedly enters Lua from C, including large native-produced
+// script tables and transient VM frames. Assist collection on the same worker.
 class LuaMemory {
     int live_kib_ = 0;
     uint64_t last_collection_ = 0;

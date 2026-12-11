@@ -1,6 +1,8 @@
 """Large native/Android scenes, bounded export and real cold slot round trips."""
 from importlib import import_module
 from pathlib import Path
+from statistics import median
+from time import perf_counter_ns
 import hashlib
 import json
 import random
@@ -17,10 +19,10 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'convert'))
 from port_common import ROOT,archive_dir,timestamp,write_json
 
 
-def stream(native):
+def stream(native,operation='checkpoint_export'):
     result=[];page=pixel=0;maximum=total=0
     while True:
-        reply=native(f'checkpoint_export {page} {pixel}')
+        reply=native(f'{operation} {page} {pixel}')
         header,body=reply.split('\n',1)
         ok,page,pixel=header.split();assert ok=='OK'
         page,pixel=int(page),int(pixel)
@@ -34,7 +36,7 @@ def stream(native):
         if page==0:return result,maximum,total
 
 
-def fixture(kind,native,files,asset=None,runtime=None):
+def fixture(kind,native,files,asset=None,runtime=None,deferred=False):
     lua=import_module('lupa.'+kind).LuaRuntime(unpack_returned_tuples=True)
     clock={'ms':0}
     def module(name):
@@ -55,6 +57,7 @@ def fixture(kind,native,files,asset=None,runtime=None):
     store=module('runtime/majiro_store.lua')['new'](codec,host,'a'*64,lua.table(),policy)
     options=lua.table_from({'names':module('resources/scripts/syscall_names.lua'),
         'width':1280,'height':720,'source_identity':'a'*64,'pixel_checkpoint':True,
+        'deferred_save_pixels':deferred,
         'config_files':{},'config_lines':{},'environment':{},'resource_names':{}},recursive=True)
     options['modules']=module;options['graphics']=native;options['store']=store
     options['now']=lambda:clock['ms'];options['set_clock']=lambda value:clock.update(ms=value)
@@ -85,6 +88,37 @@ def stored_commands(store,record):
     return commands
 
 
+def check_page_lifetime(graphics):
+    def commands(*requests):
+        for request in requests:
+            assert graphics(request)=='OK',request
+
+    def captured():
+        return stream(graphics,'checkpoint_export_saved')[0]
+
+    commands('reset','create 1 65 65 0','alpha 1 2 1','set 2 0 0 120',
+             'drawmode 1 3','release 2','checkpoint_capture')
+    original=stream(graphics)[0]
+    assert captured()==original and graphics('checkpoint_compare_saved')=='OK 1'
+    commands('drawmode 1 0','set 2 0 0 22')
+    assert graphics('checkpoint_compare_saved')=='OK 0'
+    commands('release 1','create 1 9 9 1','checkpoint_begin','checkpoint_capture')
+    replacement=stream(graphics)[0]
+    assert replacement==captured() and replacement!=original
+    commands('checkpoint_rollback')
+    assert stream(graphics)[0]==replacement and captured()==original
+    commands('checkpoint_begin','checkpoint_capture','checkpoint_commit')
+    assert captured()==replacement and graphics('checkpoint_compare_saved')=='OK 1'
+    commands('checkpoint_begin','reset_pages','checkpoint_drop_saved')
+    assert captured()==[]
+    commands('checkpoint_rollback','checkpoint_begin','checkpoint_commit')
+    assert captured()==replacement and stream(graphics)[0]==replacement
+    commands('checkpoint_drop_saved')
+    assert captured()==[] and stream(graphics)[0]==replacement
+    commands('checkpoint_capture','reset')
+    assert captured()==[] and stream(graphics)[0]==[]
+
+
 def run():
     folder=archive_dir('pixel_checkpoint_stream')
     rng=random.Random(20261207);w,h=1280,720
@@ -111,20 +145,32 @@ def run():
             try:portable(bad)
             except ValueError:pass
             else:raise AssertionError(bad)
+        check_page_lifetime(native)
+        check_page_lifetime(lambda request:portable(request)[0])
         rows=[]
         for kind in ('lua51','luajit21'):
             native('reset');files={}
-            lua,system,vm,call,store=fixture(kind,native,files)
+            trace=[]
+            def tracked(request):
+                trace.append(request.split(' ',1)[0]);return native(request)
+            lua,system,vm,call,store=fixture(kind,tracked,files,deferred=True)
             pages=[]
             for _ in range(4):
                 page=call('$page_create',w,h);pages.append(page)
                 assert native(f'release {page}')=='OK'
                 assert native(f'load {page} 1 {image}')=='OK'
             vm['globals'][1][123]=456
-            call('$save_point');assert call('$do_save',1)==0
+            trace.clear()
+            call('$save_point')
+            assert trace==['checkpoint_capture'] and files=={}
+            # Simulate the menu reusing a handle after the story save point.
+            assert native(f'release {pages[0]}')=='OK'
+            assert native(f'create {pages[0]} 2 2 0')=='OK'
+            assert call('$do_save',1)==0
+            assert 'checkpoint_compare_saved' in trace and 'checkpoint_export_saved' in trace
             # Start a new runtime and provider, using only persisted chunks.
             native=Pixels(initialize_font=False)
-            fresh,loaded,vm2,load,loaded_store=fixture(kind,native,files)
+            fresh,loaded,vm2,load,loaded_store=fixture(kind,native,files,deferred=True)
             load('$do_load',1)
             assert vm2['globals'][1][123]==456
             actual,max_load,total_load=stream(native)
@@ -135,9 +181,9 @@ def run():
         resource_image=folder/'resource.png'
         Image.frombytes('RGBA',(64,64),rng.randbytes(64*64*4)).save(resource_image)
         asset={'name':'scene','file':str(resource_image),'width':64,'height':64,'source_depth':32}
-        def resource_roundtrip(kind,migrate=False,mutate=False,single_replay=True,after_capture=False):
+        def resource_roundtrip(kind,migrate=False,mutate=False,single_replay=True,after_capture=False,deferred=False):
             native=Pixels(initialize_font=False);files={}
-            lua,system,vm,call,store=fixture(kind,native,files,asset)
+            lua,system,vm,call,store=fixture(kind,native,files,asset,deferred=deferred)
             page=call('$page_create_file','scene')
             if mutate:assert native(f'set {page} 0 0 16711680')=='OK'
             call('$save_point')
@@ -148,10 +194,11 @@ def run():
             options=captured_options(lua,system['providers']['$do_save'])
             options['save_recipe_single_replay']=single_replay
             graphics=options['graphics'];digest=store['digest']
-            resets=fingerprints=0
+            resets=fingerprints=exports=0
             def counted_graphics(request):
-                nonlocal resets
+                nonlocal resets,exports
                 if request=='reset_pages':resets+=1
+                if request.startswith('checkpoint_export'):exports+=1
                 return graphics(request)
             def counted_digest(data):
                 nonlocal fingerprints
@@ -162,7 +209,8 @@ def run():
             assert stream(native)[0]==live,'verification did not restore the live graphics'
             assert resets==(1 if single_replay else 2)
             assert fingerprints==(0 if single_replay else 2)
-            verification={'replays':resets,'sha256_calls':fingerprints}
+            if deferred:assert bool(exports)==mutate
+            verification={'replays':resets,'sha256_calls':fingerprints,'exports':exports}
             if after_capture:
                 call('$grp_boxfill',page,0,0,64,64,255)
                 assert call('$do_save',2)==0
@@ -208,6 +256,7 @@ def run():
             assert actual==expected
             return {'runtime':kind,'legacy_migrated':migrate,'dynamic_pixel_fallback':mutate,
                     'journal_mutated_after_capture':after_capture,'verification':verification,
+                    'deferred_pixels':deferred,
                     'cold_pixel_match':True,'stored_files':len(files),
                     'stored_bytes':sum(len(value.encode())for value in files.values()),
                     'graphics_commands':len(commands)}
@@ -216,6 +265,36 @@ def run():
         resource_rows.append(resource_roundtrip('luajit21',mutate=True))
         resource_rows.append(resource_roundtrip('luajit21',after_capture=True))
         resource_rows.append(resource_roundtrip('luajit21',single_replay=False))
+        resource_rows.extend(resource_roundtrip(kind,after_capture=True,deferred=True)
+                             for kind in ('lua51','luajit21'))
+        resource_rows.append(resource_roundtrip('luajit21',mutate=True,deferred=True))
+        # Alternate the same native scene between the eager and deferred Lua
+        # paths. Each point changes one page, and only capture time is measured.
+        native('reset')
+        for i in range(1,5):assert native(f'load {i} 1 {image}')=='OK'
+        trace=[]
+        def counted(request):
+            op=request.split(' ',1)[0]
+            reply=native(request)
+            trace.append((op,len(reply)))
+            return reply
+        fixtures={mode:fixture('luajit21',counted,{},deferred=mode) for mode in (False,True)}
+        samples={False:[],True:[]};transport={}
+        for i in range(14):
+            mode=i%2==1
+            if mode:assert native(f'set 1 0 0 {i}')=='OK'
+            lua,_,_,call,_=fixtures[mode]
+            lua.eval('collectgarbage')('collect')
+            trace.clear()
+            began=perf_counter_ns()
+            call('$save_point')
+            elapsed=(perf_counter_ns()-began)/1e6
+            if i>=2:samples[mode].append(elapsed)
+            transport[mode]=sum(size for op,size in trace if op.startswith('checkpoint_export'))
+        assert transport[False]>16*1024*1024 and transport[True]==0
+        capture_comparison={name:{'median_ms':median(samples[mode]),'samples_ms':samples[mode],
+                                  'export_bytes_per_point':transport[mode]}
+                            for mode,name in ((False,'eager'),(True,'deferred'))}
         # Empty scenes terminate, and the old one-shot format still works.
         native('reset');assert stream(native)[0]==[]
         native('create 1 1 1 0');assert native('checkpoint_export').startswith('OK\n')
@@ -223,6 +302,7 @@ def run():
             'scope':'production desktop and generated Android pixels; codec/store cold slots in Lua 5.1 and LuaJIT',
             'legacy_failure_reproduced':True,'scene_bytes':total,'commands':len(commands),
             'maximum_transport_reply':max(maximum,max_portable),'cases':rows,
+            'snapshot_lifecycle':['desktop','portable'],'capture_comparison':capture_comparison,
             'resource_reconstruction':resource_rows,'evidence':str(folder)}
         write_json(folder/'report.json',report);write_json(ROOT/'reports/pixel_checkpoint_stream.json',report)
         print(json.dumps(report));return report

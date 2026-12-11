@@ -18,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -51,8 +52,47 @@ struct Page {
 };
 static std::map<int,Page> pages;
 static std::map<int,Page> checkpoint_pages;
+using SavedPages = std::map<int,std::shared_ptr<const Page>>;
+static SavedPages saved_pages;
+static std::optional<SavedPages> staged_saved_pages;
 static std::map<int,size_t> mask_refs;
 static bool checkpoint_active=false;
+static const SavedPages& active_saved_pages() {
+    return staged_saved_pages?*staged_saved_pages:saved_pages;
+}
+static void drop_saved_pages() {
+    if(checkpoint_active)staged_saved_pages.emplace();
+    else saved_pages.clear();
+}
+static bool same_page(const Page& a,const Page& b) {
+    return a.w==b.w&&a.h==b.h&&a.depth==b.depth&&a.drawmode==b.drawmode&&
+        a.antidata==b.antidata&&a.owns_alpha==b.owns_alpha&&
+        a.release_requested==b.release_requested&&a.alpha==b.alpha&&
+        a.palette==b.palette&&a.rgba==b.rgba;
+}
+template<class Map> static bool same_pages(const Map& expected) {
+    if(pages.size()!=expected.size())return false;
+    auto live=pages.begin();
+    for(const auto& [id,page]:expected){
+        if(live->first!=id||!same_page(live->second,majiro::checkpoint::page_value(page)))return false;
+        ++live;
+    }
+    return true;
+}
+static void capture_saved_pages() {
+    // Only the current save point and a pending transactional replacement can
+    // retain pages. Share unchanged bytes with the previous point, even when
+    // the scene spans many graphics batches. Live pages always remain writable.
+    const auto& previous=active_saved_pages();
+    SavedPages captured;
+    for(const auto& [id,page]:pages){
+        const auto old=previous.find(id);
+        if(old!=previous.end()&&same_page(*old->second,page))captured.emplace(id,old->second);
+        else captured.emplace(id,std::make_shared<const Page>(page));
+    }
+    if(checkpoint_active)staged_saved_pages.emplace(std::move(captured));
+    else saved_pages.swap(captured);
+}
 static std::vector<std::wstring> private_fonts;
 static std::vector<uint8_t> last_presented;
 static Page composition_scratch;
@@ -219,7 +259,9 @@ static void track_graphics_revision(const std::string& op,const std::string& req
     const int64_t* typed=nullptr,size_t typed_count=0) {
     // New operations invalidate conservatively; nested batches track their
     // individual commands. Read-only requests never change page storage.
-    if(op=="get"||op=="pixel"||op=="stats"||op=="perf"||op=="checkpoint_export"||op=="batch"||
+    if(op=="get"||op=="pixel"||op=="stats"||op=="perf"||op=="batch"||
+       op=="checkpoint_export"||op=="checkpoint_export_saved"||op=="checkpoint_capture"||
+       op=="checkpoint_compare_saved"||op=="checkpoint_drop_saved"||
        op=="png"||op=="cachebmp"||op=="session"||op=="fontfile"||op=="font_dialog"||
        op=="sha256"||op.rfind("save_",0)==0||op=="render"||op=="renderfast"||
        op=="renderref"||op=="present"||op=="presentview"||op=="presentzoom")return;
@@ -925,7 +967,9 @@ static std::string run(const std::string& request) {
     }
     if(op=="reset"||op=="reset_pages"){
         pages.clear();mask_refs.clear();reset_presentation();
-        if(op=="reset")screen_view.reset();
+        if(op=="reset"){
+            screen_view.reset();drop_saved_pages();
+        }
         compose_ns=0;
         return "OK";
     }
@@ -975,12 +1019,16 @@ static std::string run(const std::string& request) {
     if(op=="create"){int id,w,h,a;require(bool(in>>id>>w>>h>>a),"create arguments");
         int depth=32;in>>depth;require(depth==8||depth==32,"invalid pixel depth");
         auto p=allocate(w,h,a!=0);p.depth=depth;put(id,std::move(p));return "OK";}
-    if(op=="checkpoint_export"){
+    if(op=="checkpoint_capture"){capture_saved_pages();return "OK";}
+    if(op=="checkpoint_drop_saved"){drop_saved_pages();return "OK";}
+    if(op=="checkpoint_compare_saved")return same_pages(active_saved_pages())?"OK 1":"OK 0";
+    if(op=="checkpoint_export"||op=="checkpoint_export_saved"){
         in>>std::ws;
-        if(in.eof())return majiro::checkpoint::export_pages(pages);
+        if(op=="checkpoint_export"&&in.eof())return majiro::checkpoint::export_pages(pages);
         int id;size_t offset;
         require(bool(in>>id>>offset),"checkpoint cursor arguments");
         in>>std::ws;require(in.eof(),"checkpoint cursor trailing arguments");
+        if(op=="checkpoint_export_saved")return majiro::checkpoint::export_chunk(active_saved_pages(),id,offset);
         return majiro::checkpoint::export_chunk(pages,id,offset);
     }
     if(op=="page_state"||op=="page_meta"){
@@ -1011,21 +1059,12 @@ static std::string run(const std::string& request) {
     }
     if(op=="checkpoint_compare"){
         require(checkpoint_active,"graphics checkpoint transaction missing");
-        if(pages.size()!=checkpoint_pages.size())return "OK 0";
-        for(const auto& entry:checkpoint_pages){
-            const auto found=pages.find(entry.first);
-            if(found==pages.end())return "OK 0";
-            const auto& a=entry.second;const auto& b=found->second;
-            if(a.w!=b.w||a.h!=b.h||a.depth!=b.depth||a.drawmode!=b.drawmode||
-               a.antidata!=b.antidata||a.owns_alpha!=b.owns_alpha||
-               a.release_requested!=b.release_requested||a.alpha!=b.alpha||
-               a.palette!=b.palette||a.rgba!=b.rgba)return "OK 0";
-        }
-        return "OK 1";
+        return same_pages(checkpoint_pages)?"OK 1":"OK 0";
     }
     if(op=="checkpoint_rollback"){
         require(checkpoint_active,"graphics checkpoint transaction missing");
         pages=std::move(checkpoint_pages);checkpoint_pages.clear();mask_refs.clear();
+        staged_saved_pages.reset();
         checkpoint_active=false;return "OK";
     }
     if(op=="checkpoint_commit"){
@@ -1035,6 +1074,8 @@ static std::string run(const std::string& request) {
             require(entry.first!=p.antidata&&mask.depth==8&&p.w==mask.w&&p.h==mask.h,
                     "invalid checkpoint alpha association");
         }
+        if(staged_saved_pages)saved_pages.swap(*staged_saved_pages);
+        staged_saved_pages.reset();
         checkpoint_pages.clear();checkpoint_active=false;return "OK";
     }
     if(op=="frame"){

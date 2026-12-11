@@ -69,6 +69,7 @@ thread_local JNIEnv* env;
 thread_local std::vector<std::function<void()>>* presentation_collection=nullptr;
 std::unique_ptr<majiro::OwnerExecutor> logic_executor;
 std::unique_ptr<majiro::android_host::EventWait> event_wait;
+std::atomic<Uint32> host_event_type{0};
 uint64_t submitted_sequence=0;
 std::atomic<uint64_t> completed_sequence{0};
 bool gpu_backend=false;
@@ -107,6 +108,7 @@ uint64_t screen_cpu_updates=0,last_render_error_log=0;
 uint64_t vm_time_us=0,present_time_us=0,jni_time_us=0,perf_frequency=0;
 uint64_t tick_wall_us=0,logic_time_us=0,owner_wait_us=0;
 uint64_t host_ticks=0,event_wait_us=0,event_wait_calls=0;
+uint64_t display_frame_callbacks=0,display_frame_timeouts=0;
 uint64_t wake_zero=0,wake_1=0,wake_2_4=0,wake_5_16=0,wake_over_16=0;
 struct TickTiming { uint64_t timestamp_us, duration_us, steps; };
 struct FrameTiming { uint64_t timestamp_us; bool black; };
@@ -231,7 +233,7 @@ bool cursor_warp_pending=false;
 SDL_Cursor* script_cursor=nullptr;
 float cursor_warp_x=0,cursor_warp_y=0;
 void clear_image_cache();
-void schedule_presentation_with_receipt(std::function<void()> draw,std::function<void()> receipt);
+void schedule_presentation_with_receipt(std::function<void()> draw,std::function<void()> receipt,bool overlap);
 void dispatch_presentation(std::function<void()> draw);
 uint64_t elapsed_us(uint64_t began) {
     if (!perf_frequency) return 0;
@@ -1353,10 +1355,12 @@ int script(lua_State* state) {
     return 1;
 }
 int graphics(lua_State* state) {
-    if(movie_texture_mode){
+    auto request=argument(state,1);
+    const bool saved_pages_only=request.rfind("checkpoint_export_saved ",0)==0||
+        request=="checkpoint_drop_saved";
+    if(movie_texture_mode&&!saved_pages_only){
         if(logic_executor)logic_executor->call([]{refresh_movie_frame();});else refresh_movie_frame();
     }
-    auto request=argument(state,1);
     const bool presenting=request.rfind("present",0)==0;
     std::vector<std::function<void()>> present_draws;
     if(present_receipt_batched&&presenting&&logic_executor&&!logic_executor->is_owner())
@@ -1371,12 +1375,14 @@ int graphics(lua_State* state) {
     presentation_collection=nullptr;
     if(presenting&&result.rfind("OK",0)==0){
         const auto sequence=++submitted_sequence;
-        auto complete=[sequence]{completed_sequence=sequence;if(event_wait)event_wait->signal();};
+        const bool overlap=async_presenter&&lua_toboolean(state,2)&&
+            !movie_surface_active&&!movie_texture_mode;
+        auto complete=[sequence]{completed_sequence=sequence;};
         if(!present_draws.empty()){
             ++present_receipt_batches;
             for(size_t i=0;i<present_draws.size();++i){
                 if(i+1==present_draws.size())
-                    schedule_presentation_with_receipt(std::move(present_draws[i]),complete);
+                    schedule_presentation_with_receipt(std::move(present_draws[i]),complete,overlap);
                 else dispatch_presentation(std::move(present_draws[i]));
             }
         }else{
@@ -1919,6 +1925,10 @@ void host_functions() {
     else lua_pushcfunction(lua,(guarded<image_asset>));
     lua_setfield(lua,-2,"image_asset");
     PRODUCER(graphics);PRODUCER(graphics_typed); HOST(storage);HOST(external_save); HOST(dialog);HOST(platform); HOST(debug_output);HOST(startup_phase); HOST(load_font);
+    lua_pushboolean(lua,1);lua_setfield(lua,-2,"deferred_save_pixels");
+    lua_pushboolean(lua,1);lua_setfield(lua,-2,"event_driven_console");
+    lua_pushboolean(lua,1);lua_setfield(lua,-2,"display_animation_clock");
+    lua_pushboolean(lua,async_presenter&&present_receipt_batched);lua_setfield(lua,-2,"overlap_present");
     HOST(wallpaper); HOST(change_cursor);
     HOST(resize_window);
     HOST(font_filter);
@@ -2049,6 +2059,8 @@ std::string render_stats(bool detailed=true) {
        <<",\"vm_us\":"<<vm_time_us
        <<",\"tick_wall_us\":"<<tick_wall_us<<",\"logic_us\":"<<logic_time_us<<",\"owner_wait_us\":"<<owner_wait_us
        <<",\"host_ticks\":"<<host_ticks<<",\"event_wait_us\":"<<event_wait_us<<",\"event_wait_calls\":"<<event_wait_calls
+       <<",\"display_frame_callbacks\":"<<display_frame_callbacks
+       <<",\"display_frame_timeouts\":"<<display_frame_timeouts
        <<",\"wake_zero\":"<<wake_zero
        <<",\"wake_1\":"<<wake_1<<",\"wake_2_4\":"<<wake_2_4<<",\"wake_5_16\":"<<wake_5_16<<",\"wake_over_16\":"<<wake_over_16
        <<",\"present_us\":"<<present_time_us
@@ -2367,14 +2379,16 @@ void install_pixels() {
     };
     majiro::pixels::install(std::move(callbacks));
 }
-void schedule_presentation_with_receipt(std::function<void()> draw,std::function<void()> receipt) {
+void schedule_presentation_with_receipt(std::function<void()> draw,std::function<void()> receipt,bool overlap) {
     if(!logic_executor||logic_executor->is_owner()){
         frame_presenter.drain();draw();receipt();return;
     }
-    logic_executor->post([draw=std::move(draw),receipt=std::move(receipt)]()mutable{
+    logic_executor->post([draw=std::move(draw),receipt=std::move(receipt),overlap]()mutable{
         if(async_presenter){
-            frame_presenter.submit(std::move(draw));frame_presenter.acknowledge(std::move(receipt));
-            frame_presenter.drain();
+            if(overlap)frame_presenter.submit_latest(std::move(draw));
+            else frame_presenter.submit(std::move(draw));
+            frame_presenter.acknowledge(std::move(receipt));
+            if(!overlap)frame_presenter.drain();
         }else{draw();receipt();}
     });
 }
@@ -2558,6 +2572,16 @@ void debug_poll(float& x, float& y, int& buttons, std::vector<int>& pressed) {
 }
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_org_majiro_player_GameBridge_nativeWake(JNIEnv*,jclass,jboolean display_frame) {
+    const auto type=host_event_type.load();
+    if(!type)return;
+    SDL_Event event{};
+    event.type=type;
+    event.user.code=display_frame?1:0;
+    SDL_PushEvent(&event);
+}
+
 extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** argv) {
     SDL_Window* window = nullptr;
     bool run_failed=false;
@@ -2649,12 +2673,22 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             lua_pop(lua,1);
         };
         event_wait=std::make_unique<majiro::android_host::EventWait>();
+        const auto host_event=SDL_RegisterEvents(1);
+        need(host_event!=0,SDL_GetError());
+        host_event_type=host_event;
+        bool animating=false,awaiting_display=false;
+        Uint64 display_deadline=0;
         majiro::android_host::DirectPointer direct_pointer;
         while (!quit) {
             event_wait->before_poll();
             SDL_Event event; int buttons = 0,input_activity=0;
             std::vector<int> pressed;
+            bool host_wake=false,display_frame=false;
             while (SDL_PollEvent(&event)) {
+                if(event.type==host_event){
+                    if(event.user.code==1)display_frame=true;else host_wake=true;
+                    continue;
+                }
                 if((event.type==SDL_EVENT_MOUSE_MOTION&&(event.motion.which==SDL_TOUCH_MOUSEID||event.motion.which==SDL_PEN_MOUSEID))||
                    ((event.type==SDL_EVENT_MOUSE_BUTTON_DOWN||event.type==SDL_EVENT_MOUSE_BUTTON_UP)&&
                     (event.button.which==SDL_TOUCH_MOUSEID||event.button.which==SDL_PEN_MOUSEID)))continue;
@@ -2817,7 +2851,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             }
             if(cursor_warp_pending){x=cursor_warp_x;y=cursor_warp_y;cursor_warp_pending=false;}
             debug_poll(x, y, buttons, pressed);
-            if (paused) { SDL_Delay(20); continue; }
+            if (paused) { animating=false;awaiting_display=false;event_wait->wait(20);continue; }
             if(force_cpu_backend){
                 // Provider state belongs to the logic domain. Apply owner
                 // recovery requests only between ticks, after worker join.
@@ -2831,6 +2865,14 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             need(SDL_GetRenderLogicalPresentation(renderer,&input_width,&input_height,&input_mode),SDL_GetError());
             if(input_mode==SDL_LOGICAL_PRESENTATION_DISABLED)
                 need(SDL_GetRenderOutputSize(renderer,&input_width,&input_height),SDL_GetError());
+            // A display callback releases both the pending visual update and
+            // the sprite sample. Keep source timers independent of the UI looper.
+            const bool display_timeout=awaiting_display&&tick_clock_ms>=display_deadline;
+            const bool display_ready=display_frame||display_timeout;
+            if(display_frame)++display_frame_callbacks;
+            if(display_timeout&&!display_frame)++display_frame_timeouts;
+            if(display_ready)awaiting_display=false;
+            const bool sample_animation=!animating||display_ready;
             lua_getglobal(lua, "PLAYER_TICK");
             lua_pushnumber(lua, double(tick_clock_ms - began + clock_adjust));
             lua_rawgeti(lua,LUA_REGISTRYINDEX,input_event_ref);
@@ -2839,6 +2881,8 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             number_field(lua, "buttons", buttons); number_field(lua, "held_buttons", held|(direct_pointer.active()?1:0));
             number_field(lua,"input_activity",input_activity);
             number_field(lua,"window_command",window_command);
+            lua_pushboolean(lua,host_wake);lua_setfield(lua,-2,"host_wake");
+            lua_pushboolean(lua,sample_animation);lua_setfield(lua,-2,"sample_animation");
             const auto controller_sample=sample_psp_controller();
             lua_rawgeti(lua,LUA_REGISTRYINDEX,controller_event_ref);
             number_field(lua,"sequence",controller_sample.sequence);
@@ -2866,12 +2910,13 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             logic_executor->run([]{
                 env=static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
                 need(env!=nullptr,"logic thread JNI attachment failed");
-                if(lua_pcall(lua,2,5,0))throw std::runtime_error(lua_tostring(lua,-1));
-            },[]{
+                if(lua_pcall(lua,2,6,0))throw std::runtime_error(lua_tostring(lua,-1));
+                lua_memory.tick(lua,SDL_GetTicks());
+            },[display_ready]{
                 if(!async_presenter)return;
                 // Immutable frame N is owned here while the worker computes
                 // tick N+1. All SDL/EGL calls stay on this owner thread.
-                frame_presenter.drain();
+                if(display_ready)frame_presenter.drain();
                 const auto started=SDL_GetPerformanceCounter();
                 if(!psp_display_owned()&&!draw_shared_movie())need(presentation.draw(renderer,screen_frame(),movie_frame(),
                     !movie_surface_active||!movie_clear_background,movie_surface_active,movie_rect),presentation.last_error);
@@ -2880,32 +2925,34 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             const auto tick_us=elapsed_us(vm_began);
             if(capture_timings){
                 if(tick_timings.size()<tick_timing_limit)
-                    tick_timings.push_back({elapsed_us(timing_start),tick_us,uint64_t(lua_tonumber(lua,-4))});
+                    tick_timings.push_back({elapsed_us(timing_start),tick_us,uint64_t(lua_tonumber(lua,-5))});
                 else ++dropped_ticks;
             }
             tick_wall_us+=tick_us;owner_wait_us+=logic_executor->wait_us;
             const auto active=logic_executor->run_us-std::min(logic_executor->run_us,logic_executor->wait_us);
             logic_time_us+=active;
             vm_time_us+=active-std::min(active,majiro::pixels::compose_us()-compose_before);
-            const char* status=lua_tostring(lua,-5);
+            const char* status=lua_tostring(lua,-6);
             if(status&&std::strcmp(status,"finished")==0){
                 frame_presenter.drain();
                 debug("game finished; returning to library");
-                lua_pop(lua,5);quit=true;break;
+                lua_pop(lua,6);quit=true;break;
             }
             const auto diagnostic_interval=diagnostics_optimized?10000:1500;
             if(SDL_GetTicks()-last_debug>diagnostic_interval){
                 std::ostringstream message;
-                message<<"status="<<lua_tostring(lua,-5)<<" steps="<<lua_tonumber(lua,-4)
-                       <<" pages="<<lua_tonumber(lua,-3)<<" script="<<lua_tostring(lua,-2);
+                message<<"status="<<lua_tostring(lua,-6)<<" steps="<<lua_tonumber(lua,-5)
+                       <<" pages="<<lua_tonumber(lua,-4)<<" script="<<lua_tostring(lua,-3);
                 debug(message.str()+" render="+render_stats(false));last_debug=SDL_GetTicks();
             }
-            const int next_wake=int(lua_tonumber(lua,-1));
+            const int next_wake=int(lua_tonumber(lua,-2));
+            const bool needs_display_frame=lua_toboolean(lua,-1)&&!movie_surface_active&&
+                !movie_texture_mode&&!psp_display_owned();
+            animating=needs_display_frame;
             ++host_ticks;
             if(next_wake<=0)++wake_zero;else if(next_wake==1)++wake_1;else if(next_wake<=4)++wake_2_4;
             else if(next_wake<=16)++wake_5_16;else ++wake_over_16;
-            lua_pop(lua, 5);
-            lua_memory.tick(lua,SDL_GetTicks());
+            lua_pop(lua, 6);
             if(window_command){
                 lua_getglobal(lua,"PLAYER_WINDOW_MENU_RESULT");
                 if(lua_pcall(lua,0,1,0))throw std::runtime_error(lua_tostring(lua,-1));
@@ -2928,12 +2975,28 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             // frame publication must still be sampled at display cadence.
             const int wake_limit=(movie_surface_active||movie_texture_mode)?8:250;
             const auto wait_began=SDL_GetPerformanceCounter();
-            if(!frame_presenter.pending()){
+            if(!awaiting_display&&(frame_presenter.pending()||animating)){
+                env->CallStaticVoidMethod(bridge,method("requestAnimationFrame","()V"));checked_java();
+                awaiting_display=true;
+                // Slow displays still fit inside this fallback. Source work and
+                // input can wake earlier while a display callback is pending.
+                const auto display=SDL_GetDisplayForWindow(window);
+                const auto* mode=SDL_GetCurrentDisplayMode(display);
+                const int timeout=mode&&mode->refresh_rate>0?
+                    std::clamp(int(std::ceil(1800.0/mode->refresh_rate)),25,80):50;
+                display_deadline=SDL_GetTicks()+Uint64(timeout);
+            }
+            {
                 // Lua reports a delay from the clock sampled before the tick.
                 // Composition and swap can already have consumed that delay.
                 const auto elapsed_ms=SDL_GetTicks()-tick_clock_ms;
                 const auto delay_ms=Uint64(std::max(0,std::min(wake_limit,next_wake)));
-                event_wait->wait(elapsed_ms<delay_ms?int(delay_ms-elapsed_ms):0);
+                auto remaining=elapsed_ms<delay_ms?delay_ms-elapsed_ms:0;
+                if(awaiting_display){
+                    const auto current_tick=SDL_GetTicks();
+                    remaining=std::min(remaining,current_tick<display_deadline?display_deadline-current_tick:0);
+                }
+                event_wait->wait(int(remaining));
                 event_wait_us+=elapsed_us(wait_began);++event_wait_calls;
             }
         }
@@ -2945,6 +3008,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "majiro模拟器运行已停止", message.c_str(), window);
     }
     logic_executor.reset();
+    host_event_type=0;
     event_wait.reset();
     if(lua){
         lua_getglobal(lua,"PLAYER_SHUTDOWN");
@@ -3009,6 +3073,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
     submitted_sequence=completed_sequence=0;gpu_backend=false;force_cpu_backend=false;
     vm_time_us=present_time_us=jni_time_us=tick_wall_us=logic_time_us=owner_wait_us=0;
     host_ticks=event_wait_us=event_wait_calls=wake_zero=wake_1=wake_2_4=wake_5_16=wake_over_16=0;
+    display_frame_callbacks=display_frame_timeouts=0;
     movie_rgba={};movie_page=0;movie_sequence=-1;
     movie_texture_mode=false;movie_surface_active=false;movie_clear_background=false;
     screen_width=screen_height=0;root_uri.clear();

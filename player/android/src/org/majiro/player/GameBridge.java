@@ -254,14 +254,31 @@ public final class GameBridge {
         textIdentity=identity;
     }
     public static String translationMode(){return launchTextMode!=null?launchTextMode:TranslationSettings.load(context).mode;}
-    public static void requestOriginalMenu(){gameButtons.getAndUpdate(value->value|2);}
+    private static native void nativeWake(boolean displayFrame);
+    private static final java.util.concurrent.atomic.AtomicBoolean animationFramePending =
+        new java.util.concurrent.atomic.AtomicBoolean();
+    private static final android.os.Handler animationLooper =
+        new android.os.Handler(android.os.Looper.getMainLooper());
+    private static void wakeGame() {
+        try { nativeWake(false); }
+        catch (UnsatisfiedLinkError starting) { /* The SDL game library is still loading. */ }
+    }
+    public static void requestAnimationFrame() {
+        if (!animationFramePending.compareAndSet(false, true)) return;
+        if (!animationLooper.post(() -> android.view.Choreographer.getInstance().postFrameCallback(time -> {
+            animationFramePending.set(false);
+            nativeWake(true);
+        }))) animationFramePending.set(false);
+    }
+    public static void requestOriginalMenu(){gameButtons.getAndUpdate(value->value|2);wakeGame();}
     // Internal host request; native removes this bit before game input.
-    public static void requestPresentationRedraw(){gameButtons.getAndUpdate(value->value|(1<<10));}
+    public static void requestPresentationRedraw(){gameButtons.getAndUpdate(value->value|(1<<10));wakeGame();}
     public static int consumeGameButtons(){return gameButtons.getAndSet(0);}
-    public static void requestGameKey(int key){GameTouchKeys.request(key);}
+    public static void requestGameKey(int key){GameTouchKeys.request(key);wakeGame();}
     public static int consumeGameKeys(){return GameTouchKeys.consume();}
     public static void requestWindowMenu(int command){
         GameWindowCommands.request(command);
+        wakeGame();
     }
     public static int consumeWindowMenu(){return GameWindowCommands.consume();}
     /** Pack the independent host queues so native polls them with one JNI call. */
@@ -1754,7 +1771,10 @@ public final class GameBridge {
         owner.setOnCompletionListener(new MediaPlayer.OnCompletionListener(){
             @Override public void onCompletion(MediaPlayer completed){
                 synchronized(GameBridge.class){
-                    if(players.get(channel)==owner)audioCompletion.put(channel,true);
+                    if(players.get(channel)==owner){
+                        audioCompletion.put(channel,true);
+                        if(channel.equals("voice"))wakeGame();
+                    }
                 }
             }
         });

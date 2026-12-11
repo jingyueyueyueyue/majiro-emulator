@@ -175,10 +175,11 @@ function M.install(define,state,options,providers,graphics)
     until page==0
     return result
   end
-  local function export_graphics(visit)
+  local function export_graphics(visit,saved)
+    local operation=saved and'checkpoint_export_saved 'or'checkpoint_export '
     local page,pixel=0,0
     repeat
-      local data=assert(options.graphics('checkpoint_export '..page..' '..pixel),'pixel checkpoint provider missing')
+      local data=assert(options.graphics(operation..page..' '..pixel),'pixel checkpoint provider missing')
       local next_page,next_pixel,offset=data:match('^OK (%d+) (%d+)\n()')
       assert(next_page and #data<55032,'pixel checkpoint export failed: '..data:sub(1,256))
       next_page,next_pixel=tonumber(next_page),tonumber(next_pixel)
@@ -195,11 +196,15 @@ function M.install(define,state,options,providers,graphics)
     until page==0
     return true
   end
-  local function verify_recipe(commands,recipe,captured)
+  local function verify_recipe(commands,recipe,captured,saved)
     if options.graphics('checkpoint_begin')~='OK'then return false end
     state.checking_recipe=true
     local ok,equal=pcall(function()
       assert(options.graphics('reset_pages')=='OK')
+      if saved then
+        send_commands(recipe)
+        return options.graphics('checkpoint_compare_saved')=='OK 1'
+      end
       if captured and options.save_recipe_single_replay~=false then
         -- A fresh checkpoint already contains the canonical pixel stream.
         -- Compare its bytes with the candidate while the live pages are staged.
@@ -225,6 +230,11 @@ function M.install(define,state,options,providers,graphics)
     state.dirty=true
     return ok and equal
   end
+  local function record_recipe(reconstructed)
+    state.save_recipe_stats=state.save_recipe_stats or{reconstructed=0,fallback=0}
+    local field=reconstructed and'reconstructed'or'fallback'
+    state.save_recipe_stats[field]=state.save_recipe_stats[field]+1
+  end
   local function storage_recipe(commands,pages,candidate)
     if not state.pixel_checkpoint or state.restoring then return commands,false end
     local recipe,replaced
@@ -232,28 +242,40 @@ function M.install(define,state,options,providers,graphics)
     else recipe,replaced=resource_recipe(graphics_checkpoint.compact(commands,pages,true),pages)end
     if not candidate and #recipe==#commands and replaced==0 or #recipe>20000 then return commands,false end
     local reconstructed=verify_recipe(commands,recipe,candidate~=nil)
-    state.save_recipe_stats=state.save_recipe_stats or{reconstructed=0,fallback=0}
-    local field=reconstructed and'reconstructed'or'fallback'
-    state.save_recipe_stats[field]=state.save_recipe_stats[field]+1
+    record_recipe(reconstructed)
     return reconstructed and recipe or commands,reconstructed
   end
   local recipe_cache=setmetatable({},{__mode='k'})
   local recipe_candidates=setmetatable({},{__mode='k'})
+  local native_points=setmetatable({},{__mode='k'})
   local function storage_graphics(point)
     local cached=recipe_cache[point]
     if cached then return cached end
     local candidate=recipe_candidates[point]
     local commands=point.graphics
-    if candidate~=false then commands=storage_recipe(commands,point.state.pages,candidate)end
+    if native_points[point]then
+      -- Verify against the saved pixels directly. Serialize them only if
+      -- the journal cannot reconstruct the exact scene.
+      if candidate and verify_recipe(nil,candidate,false,true)then
+        commands=candidate;record_recipe(true)
+      else
+        commands={}
+        export_graphics(function(command)commands[#commands+1]=command end,true)
+        if candidate then record_recipe(false)end
+      end
+    elseif candidate~=false then commands=storage_recipe(commands,point.state.pages,candidate)end
     recipe_cache[point]=commands
     return commands
   end
-  local function snapshot(vm,compacted)
-    local exported
+  local function snapshot(vm,compacted,defer_pixels)
+    local exported,save_native
     if state.pixel_checkpoint and not state.restoring then
       state.graphics_journal=resource_recipe(graphics_checkpoint.compact(state.graphics_journal,state.pages,true),state.pages)
-      exported={}
-      export_graphics(function(command)exported[#exported+1]=command end)
+      save_native=defer_pixels and options.deferred_save_pixels
+      if not save_native then
+        exported={}
+        export_graphics(function(command)exported[#exported+1]=command end)
+      end
     elseif not state.pixel_checkpoint and not compacted then
       state.graphics_journal=graphics_checkpoint.compact(state.graphics_journal,state.pages)
     end
@@ -273,7 +295,7 @@ function M.install(define,state,options,providers,graphics)
         movie.position_ms=position
       end
     end
-    if exported then
+    if exported or save_native then
       packet.graphics=exported
       -- The live journal keeps accepting commands while this checkpoint can
       -- still be saved. Freeze the candidate used by verification and later saves.
@@ -285,6 +307,10 @@ function M.install(define,state,options,providers,graphics)
     else
       packet.graphics={}
       for i,request in ipairs(state.graphics_journal)do packet.graphics[i]=request end
+    end
+    if save_native then
+      assert(options.graphics('checkpoint_capture')=='OK','native save point capture failed')
+      native_points[packet]=true
     end
     return packet
   end
@@ -305,7 +331,7 @@ function M.install(define,state,options,providers,graphics)
       state.reading_context={thread=vm.thread_id,depth=#vm.frames}
     end
     if wants then vm:push(0)end
-    checkpoint=snapshot(vm)
+    checkpoint=snapshot(vm,nil,true)
     return nil,true
   end
   define('$save_point',capture)
@@ -686,6 +712,9 @@ function M.install(define,state,options,providers,graphics)
       end
       assert(options.graphics('checkpoint_begin')=='OK','load requires transactional graphics staging')
       begun=true;state.restoring=true
+      if previous_checkpoint and native_points[previous_checkpoint]then
+        assert(options.graphics('checkpoint_drop_saved')=='OK','native save point reset failed')
+      end
       assert(options.graphics('reset_pages')=='OK','load graphics staging reset failed')
       command_batches(commands,function(batch)
         assert(options.graphics(batch)=='OK','load graphics staging failed')
@@ -695,7 +724,7 @@ function M.install(define,state,options,providers,graphics)
         rebuild_native(vm,native_rebuild,transaction)
         state.pixel_checkpoint=true
         local restoring=state.restoring;state.restoring=false
-        checkpoint=snapshot(vm);state.restoring=restoring
+        checkpoint=snapshot(vm,nil,true);state.restoring=restoring
       end
       -- Commit only after every fallible state/VM/clock/media operation.
       assert(options.graphics('checkpoint_commit')=='OK','load graphics commit failed')
@@ -879,6 +908,9 @@ function M.install(define,state,options,providers,graphics)
     end,
     external_index_deleted=function()
       assert(store and store.external_index_deleted,'external save deletion store is unavailable')
+      if checkpoint and native_points[checkpoint]then
+        assert(options.graphics('checkpoint_drop_saved')=='OK','native save point reset failed')
+      end
       index=store:external_index_deleted();state.save_catalog=index.slots;checkpoint=nil
     end,
     plan_profile=function(vm,persistent)

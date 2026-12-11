@@ -106,6 +106,8 @@ static void gpu_software_write(const std::string& operation,const std::string& r
     }
     if(operation=="get"||operation=="pixel"||operation=="stats"||operation=="perf"||
        operation=="session"||operation=="checkpoint_export"||operation=="checkpoint_begin"||operation=="checkpoint_compare"||
+       operation=="checkpoint_capture"||operation=="checkpoint_export_saved"||
+       operation=="checkpoint_compare_saved"||operation=="checkpoint_drop_saved"||
        operation=="checkpoint_commit"||operation=="batch"||operation=="png"||operation=="cachebmp"||
        operation=="drawmode"||
        operation=="fontfile"||operation=="font_dialog"||operation=="sha256"||
@@ -504,11 +506,13 @@ bool gpu_cpu_pages(const std::string& request,std::vector<int>& reads,std::vecto
     const auto read=[&](std::initializer_list<size_t> at){for(size_t n:at)if(!gpu_cpu_page(tokens,n,reads))return false;return true;};
     const auto write=[&](std::initializer_list<size_t> at){for(size_t n:at)if(!gpu_cpu_page(tokens,n,writes))return false;return true;};
     if(op=="batch"||op=="reset"||op=="reset_pages"||op=="checkpoint_begin"||
-       op=="checkpoint_compare"||op=="checkpoint_rollback"||op=="checkpoint_commit")return false;
+       op=="checkpoint_compare"||op=="checkpoint_capture"||op=="checkpoint_compare_saved"||
+       op=="checkpoint_rollback"||op=="checkpoint_commit")return false;
     if(op=="checkpoint_export"){
         if(tokens.size()==1)return false;return read({0});
     }
     if(op=="stats"||op=="perf"||op=="session"||op=="fontfile"||
+       op=="checkpoint_export_saved"||op=="checkpoint_drop_saved"||
        op=="font_dialog"||op=="sha256"||op.rfind("save_",0)==0)return true;
     if(op=="drawmode")return write({0});
     if(op=="get"||op=="pixel"||op=="cachebmp"||op=="png")return read({0});

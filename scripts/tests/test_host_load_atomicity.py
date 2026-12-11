@@ -90,13 +90,17 @@ def run(candidate=None):
             control["clock"]=value;original_clock(value)
             if trip("clock_throw"):raise RuntimeError("injected clock failure after effect")
         opts["graphics"],opts["audio"],opts["movie"],opts["set_clock"]=graphics,audio,movie,set_clock
+        opts["deferred_save_pixels"]=True
+        state["pixel_checkpoint"]=True
         for command in("create 55 2 2 0 32","fill 55 0 0 2 2 255"):
             assert native(command)=="OK"
         state["pages"][55]=lua.table_from({"width":2,"height":2,"depth":32})
         state["graphics_journal"]=lua.table_from(["create 55 2 2 0 32","fill 55 0 0 2 2 255"])
         state["media"]["channels"]["music"]=lua.table_from({"id":"music","generation":2,
             "file":"saved.ogg","duration_ms":1000,"started":0,"loop":True,"volume":1000})
-        p["$save_point"](vm,lua.table());p["$do_extsave"](vm,lua.table())
+        p["$save_point"](vm,lua.table())
+        assert "checkpoint_capture" in trace and not any(op.startswith("checkpoint_export") for op in trace)
+        p["$do_extsave"](vm,lua.table())
         document=transport["document"]
         packet=codec["decode"](document)
         if fault=="missing_media":packet["packet"]["state"]["media"]=None
@@ -139,6 +143,10 @@ def run(candidate=None):
         assert pixels()==before_pixels,(fault,"pixels changed after rollback")
         assert control["audio"]=="live.ogg"and control["movie"],(fault,"media not restored",control)
         assert control["clock"]==100,(fault,"clock not restored")
+        # Inspect the native point directly since repeated external saves can
+        # use cached commands from before the rollback.
+        assert native("checkpoint_compare_saved")=="OK 0"
+        assert native("checkpoint_export_saved 0 0")!=native("checkpoint_export 0 0")
         p["$do_extsave"](vm,lua.table())
         assert transport["document"]==document,(fault,"prior checkpoint lost")
         control["fault"]=None

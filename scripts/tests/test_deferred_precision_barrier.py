@@ -179,6 +179,24 @@ def deferred_forward(reference, current):
     return {"current": current_counts, "fallback": fallback_counts}
 
 
+def saved_point_uses_deferred_pixels(api):
+    setup_pages(api, 24, 16)
+    api("fill 1 0 0 24 16 324508639")
+    api("copy 1 0 0 24 16 2 0 0")
+    assert counter(api, "bench_pending") > 0
+    assert api("checkpoint_capture") == "OK"
+    assert counter(api, "bench_pending") == 0
+    saved = api("checkpoint_export_saved 2 0")
+    assert saved == api("checkpoint_export 2 0")
+    api("fill 2 0 0 24 16 4444")
+    assert counter(api, "bench_pending") > 0
+    assert api("checkpoint_export_saved 2 0") == saved
+    assert counter(api, "bench_pending") > 0
+    assert api("checkpoint_compare_saved") == "OK 0"
+    assert api("checkpoint_export 2 0") != saved
+    return True
+
+
 def fuzz(reference, current, sequences=64, commands=40):
     rng = random.Random(0xC8C92026)
     total = 0
@@ -271,10 +289,12 @@ def run():
         configure(current, precise=True, scaled=True, forward=True)
         directed = directed_barrier(reference, current)
         forwarded = deferred_forward(reference, current)
+        saved_point = saved_point_uses_deferred_pixels(current)
         fuzz_result = fuzz(reference, current)
         report = {"status": "passed", "timestamp": timestamp(), "device_accessed": False,
                   "scope": "Identical generated CPU provider DLLs; runtime switches select global replay versus precise barriers and disable scaled/forward paths in the reference; full raw RGBA plus page metadata comparisons",
                   "directed_barrier": directed, "deferred_source_forward": forwarded,
+                  "saved_point_uses_deferred_pixels": saved_point,
                   "fuzz": fuzz_result, "generated_provider_sha256": sha256(sources[0]),
                   "source_sha256": sha256(ROOT / "player/core/deferred_pixels.inc"),
                   "evidence": str(folder.relative_to(ROOT))}

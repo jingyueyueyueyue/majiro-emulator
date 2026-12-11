@@ -37,9 +37,9 @@ public:
             if (yield_budget_.immediate(SDL_GetTicks())) return;
             milliseconds = 1;
         } else yield_budget_.reset();
-        // Raw Android lifecycle notifications and Java host commands are
-        // translated during polling, so keep their maximum latency bounded.
-        SDL_WaitSemaphoreTimeout(wake_, milliseconds < 16 ? milliseconds : 16);
+        // Raw Android lifecycle notifications are translated during polling.
+        // SDL input, Java host commands and display callbacks signal directly.
+        SDL_WaitSemaphoreTimeout(wake_, milliseconds < 50 ? milliseconds : 50);
     }
 };
 }

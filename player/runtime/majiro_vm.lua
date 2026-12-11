@@ -456,12 +456,13 @@ function VM:unwind()
   self:push(0);frame.cancel_cleanup=true;self:finish()
   if #self.frames>=depth then thread.unwind_depth=depth end
 end
-function VM:next_deadline()
+function VM:next_deadline(excluded_thread)
   self:save_thread()
   local next_time
   for _,id in ipairs(self:active_thread_ids())do
     local t=self.threads[id]
-    if not t.finished and t.waiting and(t.waiting.kind=='time'or t.waiting.kind=='movie'or t.waiting.kind=='audio')then
+    if id~=excluded_thread and not t.finished and t.waiting and
+        (t.waiting.kind=='time'or t.waiting.kind=='movie'or t.waiting.kind=='audio')then
       local deadline=t.waiting.until_ms
       if self.wall_deadline and t.waiting.kind=='time'then deadline=self.wall_deadline(deadline)end
       if deadline then next_time=math.min(next_time or math.huge,deadline)end

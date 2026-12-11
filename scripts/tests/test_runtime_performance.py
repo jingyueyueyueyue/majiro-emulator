@@ -16,7 +16,11 @@ from port_common import ROOT, archive_dir, read_json, sha256, timestamp, write_j
 
 def run():
     folder = archive_dir("runtime_performance")
-    scheduler_lua, _, _, system=registered_providers(overrides={"now":lambda:100})
+    clock = [100]
+    scheduler_lua, _, _, system=registered_providers(overrides={
+        "now": lambda: clock[0], "event_driven_console": True,
+    })
+    scheduler_lua.globals()["SET_CLOCK"] = lambda value: clock.__setitem__(0, value)
     scheduler_lua.globals()["SYSTEM"]=system
     scheduler_lua.globals()["VM"]=scheduler_lua.execute(
         (ROOT/"player/runtime/majiro_vm.lua").read_text(encoding="utf8"))
@@ -48,6 +52,34 @@ def run():
       assert(SYSTEM.next_wake(vm)==5,'virtual deadline did not convert to wall time')
       SYSTEM.providers['$time_accera'](vm,{0})
       assert(SYSTEM.next_wake(vm)==100,'stopped virtual clock spun')
+      SYSTEM.providers['$time_accera'](vm,{1})
+      local state=SYSTEM.state
+      local frame=vm:frame()
+      local row=frame.script.code[frame.index]
+      frame.script.name='console.mjo'
+      frame.script.source_sha256='1ce312f5bd1c69e18b919192b698682cfc703866f415b630fc5a05f56d2bdcee'
+      row[1]=0xa8d0
+      state.reading_wait=true;state.dirty=false
+      vm.waiting={kind='time',until_ms=105,fast_interrupt=true}
+      assert(SYSTEM.next_wake(vm)==50,'known manual console poll did not back off')
+      SET_CLOCK(110)
+      SYSTEM.poll(vm,{})
+      assert(vm.waiting and SYSTEM.next_wake(vm)==40,'spurious host tick released the console poll')
+      SYSTEM.poll(vm,{buttons=1})
+      assert(not vm.waiting,'input did not wake the console poll')
+      vm.waiting={kind='time',until_ms=115,fast_interrupt=true}
+      assert(SYSTEM.next_wake(vm)==50)
+      SYSTEM.poll(vm,{host_wake=true})
+      assert(not vm.waiting,'media/Java wake waited for the old 5 ms timer')
+      vm.waiting={kind='time',until_ms=115,fast_interrupt=true}
+      state.settings.auto_mode=true
+      assert(SYSTEM.next_wake(vm)==5,'AUTO lost its source deadline')
+      state.settings.auto_mode=false
+      state.animation_active=true
+      assert(SYSTEM.next_wake(vm)==5,'animation lost its source deadline')
+      state.animation_active=false
+      frame.script.source_sha256='other'
+      assert(SYSTEM.next_wake(vm)==5,'unreviewed script lost its source deadline')
     """)
     lua = create_lua()
     lua.globals()["CONFIGURATION"] = lua.execute(

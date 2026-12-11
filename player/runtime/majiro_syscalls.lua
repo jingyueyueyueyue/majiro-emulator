@@ -25,10 +25,36 @@ function M.new(options)
     if timer.scale<=0 then return nil end
     return timer.anchor+math.ceil((value-timer.anchor-timer.offset)/timer.scale)
   end
+  -- SUMIRE's console sleeps briefly between area/voice-status polls. Pin the
+  -- continuation to reviewed bytecode, since other $wait(5) calls can animate.
+  local console_poll_offsets={
+    ['1ce312f5bd1c69e18b919192b698682cfc703866f415b630fc5a05f56d2bdcee']=0xa8d0,
+    ['e290f67b14efedd339ed33cad6dcb6a6c9a62efe880b70ff8afd42ad5f6ed48d']=0xa8d0,
+    ['e50cdbfc8093127d63e3897c44d819a66e9bcac952f2faa533f3364fa7d66484']=0xa7e3,
+  }
+  local polled_event,idle_wait,idle_until
+  local function idle_console(vm,wait)
+    if not(options.event_driven_console and wait and wait.kind=='time'and wait.fast_interrupt and
+        state.reading_wait and not state.dirty and not state.animation_active and
+        not state.settings.auto_mode and not state.settings.fast_mode and
+        not state.settings.fast_read_mode and not state.settings.ultra_fast_mode and
+        not state.input.down[17] and
+        (state.present_requested or 0)<=(state.present_completed or 0))then return false end
+    local frame=vm:frame()
+    if not frame or frame.script.name~='console.mjo'then return false end
+    local offset=console_poll_offsets[frame.script.source_sha256]
+    if not offset then return false end
+    local row=frame.script.code[frame.index]
+    return row and row[1]==offset
+  end
   local function next_wake(vm)
     local wait=vm.waiting
     local delay
-    if wait then
+    local idle=idle_console(vm,wait)
+    if idle then
+      if idle_wait~=wait then idle_wait,idle_until=wait,wall_now()+50 end
+      delay=math.max(1,idle_until-wall_now())
+    elseif wait then
       if wait.until_ms then
         local deadline=wait.until_ms
         if wait.kind=='time'then deadline=wall_deadline(deadline)end
@@ -44,11 +70,11 @@ function M.new(options)
     else
       delay=(state.ui_waiting or state.reading_wait)and 100 or 1
     end
-    if state.animation_active then delay=math.min(delay,16)end
+    if state.animation_active and not options.display_animation_clock then delay=math.min(delay,16)end
     -- The main context can be waiting for input while a source background
     -- context animates or has a much earlier timer. Sleep for all contexts.
     if vm.next_deadline then
-      local deadline=vm:next_deadline()
+      local deadline=vm:next_deadline(idle and vm.thread_id or nil)
       if deadline then delay=math.min(delay,math.max(1,deadline-wall_now()))end
     end
     local active=vm.active_thread_ids and vm:active_thread_ids()
@@ -64,7 +90,7 @@ function M.new(options)
         end
       end
     end
-    return delay
+    return delay,state.animation_active and true or false
   end
   local raw_graphics=options.graphics
   local pixel_mutations={create=true,load=true,load8=true,alpha=true,antidata=true,copy=true,
@@ -1272,6 +1298,9 @@ function M.new(options)
   end)
   local window_menus=options.modules('runtime/majiro_window_menus.lua').new(state,dispatch_event)
   local function poll(vm,event)
+    polled_event=event and(event.host_wake or (event.input_activity or 0)>0 or
+      (event.buttons or 0)~=0 or next(event.pressed or {})~=nil or
+      event.x~=nil and (event.x~=state.input.physical_x or event.y~=state.input.physical_y))
     if event and event.window_command and event.window_command~=0 then
       state.window_menu_result=window_menus.request(vm,event.window_command)
     end
@@ -1281,7 +1310,7 @@ function M.new(options)
     window_menus.poll(vm)
     input.sample(event or {})
     if state.media.update_pending then state.media.update_pending(vm)end
-    sprites.update()
+    if not event or event.sample_animation~=false or not state.animation_active then sprites.update()end
     vm:each_thread(function()
       if state.media.poll_movie_wait and state.media.poll_movie_wait(vm)then return end
       -- A host instruction-budget slice can end inside a source function.
@@ -1315,7 +1344,9 @@ function M.new(options)
       end
       if wait.kind=='movie'and(not state.media.movie or
          options.movie('status',state.media.movie)==0)then vm.waiting=nil;return end
-      if wait.kind=='time' and options.now()>=wait.until_ms then
+      local console_idle=rawequal(wait,idle_wait) and idle_console(vm,wait)
+      if console_idle and not polled_event and wall_now()<idle_until then return end
+      if wait.kind=='time' and (options.now()>=wait.until_ms or console_idle and polled_event) then
         vm.waiting=nil
         if wait.wants_result then vm:push(wait.resume_value or 0)end
         return

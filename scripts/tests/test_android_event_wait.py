@@ -57,7 +57,7 @@ int main(){
   emit(SDL_EVENT_POLL_SENTINEL);auto began=steady_clock::now();
   wait.wait(10);assert(duration_cast<milliseconds>(steady_clock::now()-began).count()>=7);
   assert(last_timeout==10&&!last_result); // sentinel must not wake the next tick.
-  emit(2);wait.wait(250);assert(last_timeout==16&&last_result);
+  emit(2);wait.wait(250);assert(last_timeout==50&&last_result);
   for(int i=0;i<100;++i)emit(3);
   wait.before_poll();began=steady_clock::now();wait.wait(10);
   assert(!last_result&&duration_cast<milliseconds>(steady_clock::now()-began).count()>=7);
@@ -68,7 +68,7 @@ int main(){
   assert(last_result);
   // Present completion is an actual event, not a mandatory one-ms sleep.
   wait.signal();began=steady_clock::now();wait.wait(250);
-  assert(last_result&&last_timeout==16);
+  assert(last_result&&last_timeout==50);
   assert(duration_cast<milliseconds>(steady_clock::now()-began).count()<7);
  }
  assert(!watch);

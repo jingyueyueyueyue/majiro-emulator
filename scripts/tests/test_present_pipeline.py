@@ -50,6 +50,14 @@ int main(){
  presenter.acknowledge([&]{acknowledged=true;});
  try{worker.run([&]{check(worker.call([]{return 19;})==19);},[&]{presenter.drain();});}catch(...){rejected=true;}
  check(rejected&&!acknowledged);checks+=2;
+ presenter.clear();
+ std::vector<int> latest;
+ presenter.submit_latest([&]{latest.push_back(1);});
+ presenter.acknowledge([&]{latest.push_back(3);});
+ presenter.submit_latest([&]{latest.push_back(2);});
+ presenter.acknowledge([&]{latest.push_back(4);});
+ check(latest.empty()&&presenter.coalesced==1&&presenter.drawn==0);
+ presenter.drain();check(latest==std::vector<int>({2,3,4}));checks+=2;
  // Prove simultaneous execution without relying on a timing threshold.
  std::atomic<bool> began{false},owner_active{false};bool overlapped=false;
  worker.run([&]{began=true;while(!owner_active.load())std::this_thread::yield();},[&]{

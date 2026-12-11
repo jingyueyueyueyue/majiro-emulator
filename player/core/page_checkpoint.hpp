@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -34,14 +35,24 @@ template<class Page> void literal(std::string& output, const Page& page, size_t 
     const size_t bytes = (end - first) * 4;
     const auto* source = page.rgba.data() + first * 4;
     output += "B" + std::to_string(end - first) + ":";
-    output.reserve(output.size() + (bytes + 2) / 3 * 4);
-    for (size_t i = 0; i < bytes; i += 3) {
-        const uint32_t value = uint32_t(source[i]) << 16 |
-            (i + 1 < bytes ? uint32_t(source[i + 1]) << 8 : 0) |
-            (i + 2 < bytes ? uint32_t(source[i + 2]) : 0);
-        output += alphabet[value >> 18]; output += alphabet[(value >> 12) & 63];
-        output += i + 1 < bytes ? alphabet[(value >> 6) & 63] : '=';
-        output += i + 2 < bytes ? alphabet[value & 63] : '=';
+    const auto start = output.size();
+    output.resize(start + (bytes + 2) / 3 * 4);
+    char* target = output.data() + start;
+    size_t i = 0;
+    for (; i + 3 <= bytes; i += 3, target += 4) {
+        const uint32_t value = uint32_t(source[i]) << 16 | uint32_t(source[i + 1]) << 8 | source[i + 2];
+        target[0] = alphabet[value >> 18];
+        target[1] = alphabet[(value >> 12) & 63];
+        target[2] = alphabet[(value >> 6) & 63];
+        target[3] = alphabet[value & 63];
+    }
+    if (i < bytes) {
+        const bool two = i + 1 < bytes;
+        const uint32_t value = uint32_t(source[i]) << 16 | (two ? uint32_t(source[i + 1]) << 8 : 0);
+        target[0] = alphabet[value >> 18];
+        target[1] = alphabet[(value >> 12) & 63];
+        target[2] = two ? alphabet[(value >> 6) & 63] : '=';
+        target[3] = '=';
     }
 }
 inline unsigned unbase64(char value) {
@@ -52,10 +63,13 @@ inline unsigned unbase64(char value) {
     if (value == '/') return 63;
     throw std::runtime_error("invalid checkpoint base64");
 }
+template<class Page> const Page& page_value(const Page& page) { return page; }
+template<class Page> const Page& page_value(const std::shared_ptr<const Page>& page) { return *page; }
+
 // Data commands are bounded independently of the number/size of live pages.
 // Literal blocks preserve arbitrary pixels; runs keep cleared pages small.
 template<class Entry, class Append> size_t export_block(const Entry& entry, size_t at, Append append) {
-    const auto& page = entry.second;
+    const auto& page = page_value(entry.second);
     const size_t count = page.rgba.size() / 4;
     require(at <= count && at % 4096 == 0, "invalid checkpoint pixel cursor");
     if (at == 0) {
@@ -68,8 +82,8 @@ template<class Entry, class Append> size_t export_block(const Entry& entry, size
             " " + std::to_string(page.alpha) + " " + palette);
     }
     if (at == count) return at;
-    const size_t begin = at, end = std::min(count, at + 4096);
-    std::string data;
+    const size_t end = std::min(count, at + 4096);
+    std::string data = "page_pixels " + std::to_string(entry.first) + " " + std::to_string(at) + " ";
     while (at < end) {
         const auto value = pixel(page, at);
         size_t run = 1;
@@ -91,8 +105,7 @@ template<class Entry, class Append> size_t export_block(const Entry& entry, size
             } else literal(data, page, first, at);
         }
     }
-    append("page_pixels " + std::to_string(entry.first) + " " +
-           std::to_string(begin) + " " + data);
+    append(data);
     return at;
 }
 // The legacy one-shot API remains bounded. Production saves consume one block
@@ -108,7 +121,7 @@ template<class Map> std::string export_chunk(const Map& pages, int id, size_t of
             require(command.size() < 55000, "checkpoint pixel command too large");
             body += std::to_string(command.size()) + "\n" + command;
         });
-        if (offset == entry->second.rgba.size() / 4) { ++entry; offset = 0; }
+        if (offset == page_value(entry->second).rgba.size() / 4) { ++entry; offset = 0; }
     }
     require(body.size() < 55000, "checkpoint pixel chunk too large");
     return "OK " + std::to_string(entry == pages.end() ? 0 : entry->first) + " " +
@@ -123,7 +136,7 @@ template<class Map> std::string export_pages(const Map& pages) {
         result += std::to_string(command.size()) + "\n" + command;
     };
     for (const auto& entry : pages) {
-        const size_t count = entry.second.rgba.size() / 4;
+        const size_t count = page_value(entry.second).rgba.size() / 4;
         size_t at = 0;
         do { at = export_block(entry, at, append); } while (at < count);
     }

@@ -24,6 +24,7 @@ public final class GameBridge {
  static String mediaError;
  static final Object context=new Object();
  static void setMediaError(String value){mediaError=value;}
+ static void wakeGame(){}
  static final HashMap<String,MediaPlayer> players=new HashMap<>(),nextPlayers=new HashMap<>();
  static final HashMap<String,Boolean> audioCompletion=new HashMap<>();
  static final HashMap<String,String> audioSourcePaths=new HashMap<>();

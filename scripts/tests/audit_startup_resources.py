@@ -612,6 +612,7 @@ class Startup:
             "script_file_write":lambda name,text:self.writes.update({name:text}),
             "external_save":lambda *args:"CANCEL","set_clock":lambda value:setattr(self,"clock",value)}
         for name,value in callbacks.items():host[name]=value
+        host["deferred_save_pixels"]=getattr(self,"deferred_save_pixels",False)
         # This replay advances a synthetic game clock at explicit tick
         # boundaries. Python metadata I/O must not consume the native host's
         # wall-time slice and advance source timers before an instruction runs.
