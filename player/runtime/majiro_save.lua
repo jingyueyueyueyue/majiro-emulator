@@ -47,6 +47,7 @@ function M.validate_checkpoint(packet,commands)
 end
 function M.install(define,state,options,providers,graphics)
   local codec=options.modules('runtime/majiro_codec.lua')
+  local progress_tracker=options.modules('runtime/majiro_progress.lua').track(state)
   local graphics_checkpoint=options.modules('runtime/majiro_graphics_checkpoint.lua')
   state.compact_graphics_journal=function()
     state.graphics_journal=graphics_checkpoint.compact(state.graphics_journal,state.pages)
@@ -268,6 +269,7 @@ function M.install(define,state,options,providers,graphics)
     return commands
   end
   local function snapshot(vm,compacted,defer_pixels)
+    local journal_started=options.phase_begin and options.phase_begin()
     local exported,save_native
     if state.pixel_checkpoint and not state.restoring then
       state.graphics_journal=resource_recipe(graphics_checkpoint.compact(state.graphics_journal,state.pages,true),state.pages)
@@ -279,6 +281,7 @@ function M.install(define,state,options,providers,graphics)
     elseif not state.pixel_checkpoint and not compacted then
       state.graphics_journal=graphics_checkpoint.compact(state.graphics_journal,state.pages)
     end
+    if options.phase_end then options.phase_end('journal_us',journal_started)end
     local saved={}
     for field,value in pairs(state)do
       if not excluded[field]and type(value)~='function'then saved[field]=value end
@@ -331,7 +334,9 @@ function M.install(define,state,options,providers,graphics)
       state.reading_context={thread=vm.thread_id,depth=#vm.frames}
     end
     if wants then vm:push(0)end
+    local started=options.phase_begin and options.phase_begin()
     checkpoint=snapshot(vm,nil,true)
+    if options.phase_end then options.phase_end('checkpoint_us',started)end
     return nil,true
   end
   define('$save_point',capture)
@@ -388,12 +393,17 @@ function M.install(define,state,options,providers,graphics)
     end
     return commands
   end
-  local function profile(vm)
+  local function profile(vm,changes)
     local tokens={}
-    for at,binding in pairs(state.preference_bindings)do
-      local value=vm.globals[0][binding.hash]
-      if type(value)=='number'or type(value)=='string'then tokens[at]=value end
+    if not changes or changes.all or changes.persistent_globals or changes.preference_tokens then
+      for at,binding in pairs(state.preference_bindings)do
+        local value=vm.globals[0][binding.hash]
+        if type(value)=='number'or type(value)=='string'then tokens[at]=value end
+      end
+      if changes then changes.preference_tokens=true end
     end
+    if changes then return {registry=state.registry,settings=state.settings,
+      progress=state.progress,preference_tokens=tokens,persistent_globals=vm.globals[0]}end
     return {registry=codec.clone(state.registry),settings=codec.clone(state.settings),
       progress=codec.clone(state.progress),preference_tokens=tokens,
       persistent_globals=codec.clone(vm.globals[0])}
@@ -446,7 +456,7 @@ function M.install(define,state,options,providers,graphics)
       thumbnail_width=page and page.width,thumbnail_height=page and page.height}
     candidate.profile=system_profile
     publish(candidate);store:collect(old,index)
-    state.persist_dirty=false;state.last_saved_slot=slot
+    progress_tracker.reset();state.last_saved_slot=slot
     return 0
   end
   define('$do_save',save)
@@ -599,6 +609,7 @@ function M.install(define,state,options,providers,graphics)
       end
     end
     state.dirty=true;state.load_generation=(state.load_generation or 0)+1
+    state.persist_changed()
     -- The saved frames replace the caller; a value must not enter their stack.
     checkpoint=snapshot(vm,compacted)
     return nil,true
@@ -938,9 +949,19 @@ function M.install(define,state,options,providers,graphics)
     end,
     flush=function(vm)
       if not store or not state.persist_dirty then return end
+      local changes=progress_tracker.pending()
+      -- Unclassified callers (native import, host profile restore) deliberately
+      -- retain the conservative full snapshot path.
+      if next(changes)==nil then changes.all=true end
+      if store.commit_profile then
+        index.profile=store:commit_profile(profile(vm,changes),changes)
+        index.profile_objects=store.loaded_index.profile_objects
+        index.profile_progress_format=store.loaded_index.profile_progress_format
+        progress_tracker.reset();return
+      end
       local candidate={};for field,value in pairs(index)do candidate[field]=value end
       candidate.profile=profile(vm)
-      publish(candidate);state.persist_dirty=false
+      publish(candidate);progress_tracker.reset()
     end,
     stats=function()return {checkpoint=checkpoint~=nil,journal=#state.graphics_journal,
       upgrade_done=upgrade_done==true,upgrade_error=upgrade_error,

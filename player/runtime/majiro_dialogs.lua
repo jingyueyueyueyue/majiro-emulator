@@ -170,7 +170,8 @@ function M.install(define,state,options,saves)
             if not allowed[key]then failure(vm,'unexpected setup field')end
             number=tonumber(number)
             if math.abs(number)>1000000 then failure(vm,'setup value outside bounds')end
-            state.settings[key]=number;state.persist_dirty=true
+            state.settings[key]=number
+            if state.persist_changed then state.persist_changed('settings')else state.persist_dirty=true end
             if key:match('volume$')and state.media and state.media.volume_changed then
               state.media.volume_changed(vm,key)
             end

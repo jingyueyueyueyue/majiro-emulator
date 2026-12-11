@@ -124,7 +124,7 @@ function M.new(options)
       'voice_musicdown','voice_musicdown_vol','talk_male','talk_female','nanido','game_speed'}do
       packet.state.settings[field]=codec.clone(baseline.state.settings[field])
     end
-    packet.state.graphics_journal={};packet.state.reading_positions={}
+    packet.state.graphics_journal={};packet.state.reading_positions={};packet.state.reading_text_seen=false
     packet.state.reading_wait=false;packet.state.ui_waiting=false;packet.state.ui_areas={}
     packet.state.modal_stack={};packet.state.tiles={memory={}}
     packet.state.persist_dirty=true
@@ -176,15 +176,8 @@ function M.new(options)
         local file=decode(unhex(record.script_bytes_hex))
         local loaded=isolated:load(file);identity(manifest,loaded)
         assert(loaded.line_count==record.line_count,'native readmark script line count changed')
-        local marked={}
-        for _,line in ipairs(record.marked_line_ids)do marked[line]=true end
-        local current_line=0
-        for row_index=1,#loaded.code do local row=loaded.code[row_index]
-          if row[2]==0x83a then current_line=row[3];if current_line>=32768 then current_line=current_line-65536 end end
-          if marked[current_line]then
-            progress.lines[loaded.source_sha256..':'..current_line]=true
-            if row[2]==0x840 then progress.read[loaded.name..':'..row[1]]=true end
-          end
+        for _,line in ipairs(record.marked_line_ids)do
+          progress.lines[loaded.source_sha256..':'..line]=true
         end
         progress.scripts[loaded.name:lower()]=true
       end

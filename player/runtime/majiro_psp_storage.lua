@@ -71,7 +71,7 @@ function M.install(define,state,options,saves)
     end
     -- Force publication even when a caller's profile writes were previously
     -- flushed. This receipt belongs to this invocation and store identity.
-    state.persist_dirty=true
+    state.persist_changed()
     publishing=true
     local ok,why=pcall(saves.flush,vm)
     publishing=false

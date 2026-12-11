@@ -110,7 +110,10 @@ uint64_t tick_wall_us=0,logic_time_us=0,owner_wait_us=0;
 uint64_t host_ticks=0,event_wait_us=0,event_wait_calls=0;
 uint64_t display_frame_callbacks=0,display_frame_timeouts=0;
 uint64_t wake_zero=0,wake_1=0,wake_2_4=0,wake_5_16=0,wake_over_16=0;
-struct TickTiming { uint64_t timestamp_us, duration_us, steps; };
+constexpr std::array<const char*,8> tick_phase_names={"poll_us","vm_us","present_us","profile_us",
+    "maintenance_us","checkpoint_us","journal_us","glyph_us"};
+struct TickTiming { uint64_t timestamp_us, duration_us, steps; std::array<uint64_t,8> phases{}; };
+std::array<uint64_t,8> tick_phases{};
 struct FrameTiming { uint64_t timestamp_us; bool black; };
 struct GpuFrameTiming { uint64_t timestamp_us; std::optional<bool> black; };
 constexpr size_t frame_timing_limit=16384;
@@ -122,6 +125,7 @@ std::vector<TickTiming> tick_timings;
 std::vector<uint64_t> cpu_present_durations;
 std::vector<uint64_t> egl_swap_durations;
 uint64_t timing_start=0, dropped_frames=0, dropped_ticks=0;
+uint64_t timing_start_monotonic_us=0;
 uint64_t dropped_cpu_presents=0;
 uint64_t dropped_gpu_frames=0,dropped_egl_swaps=0;
 bool vsync_request_ok=false;
@@ -2165,6 +2169,11 @@ std::string render_stats(bool detailed=true) {
 
 std::string frame_timings(bool start) {
     capture_timings=start;
+    lua_getglobal(lua,"PLAYER_PHASE_TIMING");
+    if(lua_isfunction(lua,-1)){
+        lua_pushboolean(lua,start);
+        if(lua_pcall(lua,1,0,0))throw std::runtime_error(lua_tostring(lua,-1));
+    }else lua_pop(lua,1);
     if(start){
         changed_frames.clear();changed_frames.reserve(frame_timing_limit);
         changed_gpu_frames.clear();changed_gpu_frames.reserve(frame_timing_limit);
@@ -2183,7 +2192,9 @@ std::string frame_timings(bool start) {
             else ++dropped_egl_swaps;
         };
         timing_start=SDL_GetPerformanceCounter();
-        return "{\"active\":true}";
+        timespec monotonic{};clock_gettime(CLOCK_MONOTONIC,&monotonic);
+        timing_start_monotonic_us=uint64_t(monotonic.tv_sec)*1000000+uint64_t(monotonic.tv_nsec)/1000;
+        return "{\"active\":true,\"start_monotonic_us\":"+std::to_string(timing_start_monotonic_us)+"}";
     }
     presentation.cpu_present_timing=nullptr;
     presentation.resident.swap_timing=nullptr;
@@ -2194,6 +2205,7 @@ std::string frame_timings(bool start) {
     const auto* mode=render_window?SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(render_window)):nullptr;
     std::ostringstream out;
     out<<"{\"active\":false,\"elapsed_us\":"<<(timing_start?elapsed_us(timing_start):0)
+       <<",\"start_monotonic_us\":"<<timing_start_monotonic_us
        <<",\"dropped_frames\":"<<dropped_frames<<",\"dropped_ticks\":"<<dropped_ticks
        <<",\"dropped_cpu_presents\":"<<dropped_cpu_presents
        <<",\"dropped_gpu_frames\":"<<dropped_gpu_frames<<",\"dropped_egl_swaps\":"<<dropped_egl_swaps
@@ -2229,6 +2241,14 @@ std::string frame_timings(bool start) {
     for(size_t i=0;i<tick_timings.size();++i){
         const auto& tick=tick_timings[i];
         out<<(i?",":"")<<"["<<tick.timestamp_us<<","<<tick.duration_us<<","<<tick.steps<<"]";
+    }
+    out<<"],\"tick_phase_fields\":[";
+    for(size_t i=0;i<tick_phase_names.size();++i)out<<(i?",":"")<<json_string(tick_phase_names[i]);
+    out<<"],\"tick_phases_us\":[";
+    for(size_t i=0;i<tick_timings.size();++i){
+        out<<(i?",":"")<<"[";
+        for(size_t j=0;j<tick_phase_names.size();++j)out<<(j?",":"")<<tick_timings[i].phases[j];
+        out<<"]";
     }
     out<<"]}";
     return out.str();
@@ -2718,6 +2738,14 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
                 }
                 if (event.type == SDL_EVENT_QUIT) quit = true;
                 else if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+                    if(!paused)logic_executor->run([]{
+                        env=static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+                        need(env!=nullptr,"logic thread JNI attachment failed");
+                        lua_getglobal(lua,"PLAYER_SUSPEND");
+                        if(lua_isfunction(lua,-1)){
+                            if(lua_pcall(lua,0,0,0))throw std::runtime_error(lua_tostring(lua,-1));
+                        }else lua_pop(lua,1);
+                    });
                     if (!paused) paused_at = SDL_GetTicks();
                     paused = true; render_paused=true; held = 0;
                     direct_pointer.cancel();
@@ -2773,11 +2801,13 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
                             pointer_width,pointer_height))continue;
                     x = event.button.x; y = event.button.y;
                     int bit = event.button.button == SDL_BUTTON_RIGHT ? 2 :
-                        event.button.button == SDL_BUTTON_LEFT ? 1 : 0;
+                        event.button.button == SDL_BUTTON_LEFT ? 1 :
+                        event.button.button == SDL_BUTTON_MIDDLE ? 4 : 0;
                     buttons |= bit; held |= bit;
                 } else if (!paused && event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
                     int bit = event.button.button == SDL_BUTTON_RIGHT ? 2 :
-                        event.button.button == SDL_BUTTON_LEFT ? 1 : 0; held &= ~bit;
+                        event.button.button == SDL_BUTTON_LEFT ? 1 :
+                        event.button.button == SDL_BUTTON_MIDDLE ? 4 : 0; held &= ~bit;
                 } else if (!paused && event.type == SDL_EVENT_MOUSE_WHEEL) {
                     const float delta=event.wheel.direction==SDL_MOUSEWHEEL_FLIPPED
                         ?-event.wheel.y:event.wheel.y;
@@ -2911,6 +2941,15 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
                 env=static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
                 need(env!=nullptr,"logic thread JNI attachment failed");
                 if(lua_pcall(lua,2,6,0))throw std::runtime_error(lua_tostring(lua,-1));
+                if(capture_timings){
+                    tick_phases.fill(0);lua_getglobal(lua,"PLAYER_TICK_PHASES");
+                    if(lua_isfunction(lua,-1)){
+                        if(lua_pcall(lua,0,1,0))throw std::runtime_error(lua_tostring(lua,-1));
+                        if(lua_istable(lua,-1))for(size_t i=0;i<tick_phase_names.size();++i)
+                            tick_phases[i]=uint64_t(std::max(0.0,numeric(lua,-1,tick_phase_names[i])));
+                        lua_pop(lua,1);
+                    }else lua_pop(lua,1);
+                }
                 lua_memory.tick(lua,SDL_GetTicks());
             },[display_ready]{
                 if(!async_presenter)return;
@@ -2925,7 +2964,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             const auto tick_us=elapsed_us(vm_began);
             if(capture_timings){
                 if(tick_timings.size()<tick_timing_limit)
-                    tick_timings.push_back({elapsed_us(timing_start),tick_us,uint64_t(lua_tonumber(lua,-5))});
+                    tick_timings.push_back({elapsed_us(timing_start),tick_us,uint64_t(lua_tonumber(lua,-5)),tick_phases});
                 else ++dropped_ticks;
             }
             tick_wall_us+=tick_us;owner_wait_us+=logic_executor->wait_us;

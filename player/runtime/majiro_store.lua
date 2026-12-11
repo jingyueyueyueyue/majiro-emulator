@@ -4,7 +4,8 @@ function M.new(codec,host,identity,compatible_identities,policy)
   assert(type(identity)=='string'and #identity==64,'save source identity missing')
   local store={codec=codec,host=host,identity=identity}
   local verified_chunks={}
-  local index_encoding,profile_encodings=nil,{}
+  local index_encoding,profile_encodings,progress_shards=nil,{},nil
+  local progress_pages,progress_locations
   policy=policy or{}
   local index_name='index.mjs'
   local compatible={}
@@ -99,11 +100,27 @@ function M.new(codec,host,identity,compatible_identities,policy)
       assert(index.profile==nil,'ambiguous save profile')
       assert(progress_codec,'save progress decoder unavailable')
       index.profile={}
+      local sharded=index.profile_progress_format==2 or index.profile_progress_format==3
+      if sharded then progress_shards={};progress_pages={};progress_locations={};index.profile.progress={} end
       for field,object in pairs(index.profile_objects)do
         local data=self:get(object)
         local value=codec.decode(data)
-        if field=='progress'then value=progress_codec.unpack(value)end
-        index.profile[field]=value
+        if field=='progress'or(sharded and field:sub(1,9)=='progress/')then
+          if value.format=='MajiroProgressPage'then
+            progress_pages[field]=value
+            for name,leaf in pairs(value.shards)do
+              assert(not progress_locations[name],'duplicate progress page leaf')
+              progress_shards[name]=progress_codec.unpack(leaf);progress_locations[name]=field
+            end
+          else
+            if sharded then progress_pages[field]=value end
+            if sharded then progress_shards[field]=progress_codec.unpack(value)end
+          end
+          value=progress_codec.unpack(value)
+          if sharded then
+            progress_codec.merge(index.profile.progress,value)
+          else index.profile.progress=value end
+        else index.profile[field]=value end
         encodings[field]=data
       end
     end
@@ -115,7 +132,8 @@ function M.new(codec,host,identity,compatible_identities,policy)
   function store:index_name()return index_name end
   function store:external_index_deleted()
     self.loaded_index={schema=1,identity=identity,slots={}}
-    self.index_object=nil;index_encoding,profile_encodings=nil,{}
+    self.index_object=nil;index_encoding,profile_encodings,progress_shards=nil,{},nil
+    progress_pages,progress_locations=nil,nil
     return codec.clone(self.loaded_index)
   end
   function store:plan_commit(index)
@@ -134,20 +152,26 @@ function M.new(codec,host,identity,compatible_identities,policy)
   function store:commit(index)
     assert(index.identity==identity,'save source identity mismatch')
     local dedup=policy.index_dedup~=false
-    local physical,encodings=index,{}
+    local physical,encodings,shards,pages,locations=index,{},nil,nil,nil
     if physical.profile and progress_codec then
       physical={};for field,value in pairs(index)do physical[field]=value end
       local published=self.loaded_index and self.loaded_index.profile_objects or{}
       local objects={}
-      for field,value in pairs(index.profile)do
-        if field=='progress'then value=progress_codec.pack(value)end
+      local values={}
+      for field,value in pairs(index.profile)do if field~='progress'then values[field]=value end end
+      if index.profile.progress then
+        shards=progress_codec.split(index.profile.progress)
+        pages,locations=progress_codec.pages(shards)
+        for field,value in pairs(pages)do values[field]=value end
+      end
+      for field,value in pairs(values)do
         local data=codec.encode(value)
         encodings[field]=data
         -- The published index already protects these immutable chunks.
         -- Rehash and write only fields with new bytes.
         objects[field]=dedup and profile_encodings[field]==data and published[field]or self:put(data)
       end
-      physical.profile=nil;physical.profile_objects=objects
+      physical.profile=nil;physical.profile_objects=objects;physical.profile_progress_format=shards and 3 or nil
     end
     local encoded=codec.encode(physical)
     if dedup and encoded==index_encoding then return end
@@ -155,7 +179,9 @@ function M.new(codec,host,identity,compatible_identities,policy)
     write(index_name,codec.encode(object))
     self.loaded_index=codec.clone(index)
     self.loaded_index.profile_objects=codec.clone(physical.profile_objects)
-    index_encoding,profile_encodings=encoded,encodings
+    self.loaded_index.profile_progress_format=physical.profile_progress_format
+    index_encoding,profile_encodings,progress_shards=encoded,encodings,shards and codec.clone(shards)
+    progress_pages,progress_locations=pages,locations
     local old=self.index_object;self.index_object=object
     if self.maintenance then self.maintenance:committed(self.loaded_index,object);return end
     if old and not policy.partition_foreign then
@@ -170,6 +196,102 @@ function M.new(codec,host,identity,compatible_identities,policy)
       end
       for _,key in ipairs(old.parts)do if not used[key]then host('save_delete '..key..'.mjb')end end
     end
+  end
+  -- The gameplay path supplies exact dirty fields/marks. Preserve published
+  -- immutable descriptors and inspect only the affected bounded readmark shards.
+  -- Explicit slot saves and unknown/imported mutations use commit() above.
+  function store:commit_profile(profile,changes)
+    if not self.loaded_index then self:load_index()end
+    if changes.all or not progress_shards or self.loaded_index.profile_progress_format~=3 or policy.index_dedup==false then
+      local candidate={};for k,v in pairs(self.loaded_index)do candidate[k]=v end
+      candidate.profile=profile;self:commit(candidate)
+      return self.loaded_index.profile
+    end
+    local previous=self.loaded_index
+    local objects={};for k,v in pairs(previous.profile_objects or{})do objects[k]=v end
+    local encodings={};for k,v in pairs(profile_encodings)do encodings[k]=v end
+    local next_profile={};for k,v in pairs(previous.profile or{})do next_profile[k]=v end
+    local changed_shards={}
+    local changed_pages={}
+    local locations={};for name,page in pairs(progress_locations)do locations[name]=page end
+    local updated=false
+    local function put(field,value)
+      local data=codec.encode(value)
+      if data==profile_encodings[field]then return false end
+      objects[field]=self:put(data);encodings[field]=data;updated=true
+      return true
+    end
+    for field in pairs(changes)do
+      if field~='progress'and field~='all'then
+        if put(field,profile[field])then next_profile[field]=codec.clone(profile[field])end
+      end
+    end
+    for field,keys in pairs(changes.progress or{})do
+      for key in pairs(keys)do
+        local name=progress_codec.shard(field,key)
+        local shard=changed_shards[name]
+        if not shard then shard=codec.clone(progress_shards[name]or{});changed_shards[name]=shard end
+        shard[field]=shard[field]or{}
+        shard[field][key]=codec.clone(profile.progress[field][key])
+      end
+    end
+    local function page_for(name)
+      local page_name=locations[name]
+      if not page_name then
+        local number=0
+        repeat
+          page_name='progress/page/'..number
+          local page=changed_pages[page_name]or progress_pages[page_name]
+          local count=0;for _ in pairs(page and page.shards or{})do count=count+1 end
+          if count<16 then break end
+          number=number+1
+        until false
+        locations[name]=page_name
+      end
+      local page=changed_pages[page_name]
+      if not page then
+        page={format='MajiroProgressPage',schema=1,shards={}}
+        for name,leaf in pairs(progress_pages[page_name]and progress_pages[page_name].shards or{})do page.shards[name]=leaf end
+        changed_pages[page_name]=page
+      end
+      return page
+    end
+    for name,shard in pairs(changed_shards)do
+      local empty=name~='progress'
+      for _,marks in pairs(shard)do if next(marks)then empty=false;break end end
+      if name=='progress'then
+        local packed=progress_codec.pack(shard);changed_pages.progress=packed;put(name,packed)
+      elseif empty then page_for(name).shards[name]=nil;locations[name]=nil
+      else page_for(name).shards[name]=progress_codec.pack(shard)end
+    end
+    for name,page in pairs(changed_pages)do
+      if name~='progress'then
+        if next(page.shards)then put(name,page)
+        else
+          if objects[name]then updated=true end
+          objects[name]=nil;encodings[name]=nil
+        end
+      end
+    end
+    if not updated then return previous.profile end
+    local physical={};for k,v in pairs(previous)do physical[k]=v end
+    physical.profile=nil;physical.profile_objects=objects;physical.profile_progress_format=3
+    local encoded=codec.encode(physical)
+    local object=self:put(encoded)
+    write(index_name,codec.encode(object))
+    -- Only now mutate the in-memory published view. An interrupted atomic
+    -- index replacement leaves both the dirty set and previous profile intact.
+    for name,shard in pairs(changed_shards)do progress_shards[name]=(name=='progress'or locations[name])and shard or nil end
+    for name,page in pairs(changed_pages)do progress_pages[name]=objects[name]and page or nil end
+    progress_locations=locations
+    for field,keys in pairs(changes.progress or{})do
+      next_profile.progress[field]=next_profile.progress[field]or{}
+      for key in pairs(keys)do next_profile.progress[field][key]=codec.clone(profile.progress[field][key])end
+    end
+    physical.profile=next_profile;self.loaded_index=physical;self.index_object=object
+    index_encoding,profile_encodings=encoded,encodings
+    if self.maintenance then self.maintenance:committed(physical,object)end
+    return next_profile
   end
   function store:collect(old,index)
     if self.maintenance then return end -- commit already queues the complete reference delta

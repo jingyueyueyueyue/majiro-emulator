@@ -9,6 +9,11 @@ function M.install(define,state,options)
       if not unavailable[name]then register(name,provider)end
     end
   end
+  local function changed()
+    if state.persist_changed then
+      state.persist_changed('settings');state.persist_changed('registry')
+    else state.persist_dirty=true end
+  end
   local s=state.settings
   state.registry=options.registry or {}
   s.nanido=tonumber((options.saved_settings or{}).nanido)or tonumber(state.registry.nanido)or 0
@@ -27,11 +32,11 @@ function M.install(define,state,options)
   define('$joy_is_enable',function(vm,args)assert(#args==0);return tonumber(state.registry.joyuse)or 0 end)
   define('$joy_set_enable',function(vm,args)
     assert(#args==1 and type(args[1])=='number'and args[1]%1==0)
-    state.registry.joyuse=args[1];s.joyuse=args[1];state.persist_dirty=true;return args[1]
+    state.registry.joyuse=args[1];s.joyuse=args[1];changed();return args[1]
   end)
   define('$set_watchlist',function(vm,args)
     assert(#args==1 and type(args[1])=='string','watch list string required')
-    state.registry.watchlist=args[1]:match('^[^%z]*');state.persist_dirty=true;return 0
+    state.registry.watchlist=args[1]:match('^[^%z]*');changed();return 0
   end)
   define('$set_syukusyou',function(vm,args)
     assert(#args<=1 and(args[1]==nil or(type(args[1])=='number'and args[1]%1==0)))
@@ -42,7 +47,7 @@ function M.install(define,state,options)
         if not options.platform then vm:fail('display scale host provider unavailable')end
         local result=options.platform('display_scale',{value})
         assert(result==0,'display scale host operation failed')
-        state.registry.regsyukusyou=value;state.persist_dirty=true
+        state.registry.regsyukusyou=value;changed()
       end
     end
     return previous
@@ -104,7 +109,7 @@ function M.install(define,state,options)
   define('$reg_write',function(vm,args)
     assert(#args==2)
     local key=args[1]:lower();local value=args[2]
-    if options.registry_write_dedup==false or state.registry[key]~=value then state.persist_dirty=true end
+    if options.registry_write_dedup==false or state.registry[key]~=value then changed() end
     state.registry[key]=value;return 0
   end)
   define('$reg_read$',function(vm,args)
@@ -123,7 +128,7 @@ function M.install(define,state,options)
       if not options.screen_fit then vm:fail('screen fit host provider unavailable')end
       options.screen_fit(value)
     end
-    if options.registry_write_dedup==false or state.registry[key]~=value then state.persist_dirty=true end
+    if options.registry_write_dedup==false or state.registry[key]~=value then changed() end
     state.registry[key]=value
     return 0
   end)
@@ -133,12 +138,12 @@ function M.install(define,state,options)
       assert(#args==0);return state.registry[name..'_failsafe']or fallback
     end)
     define('$set_'..name..'_failsafe',function(vm,args)
-      assert(#args==1);state.registry[name..'_failsafe']=args[1];state.persist_dirty=true;return 0
+      assert(#args==1);state.registry[name..'_failsafe']=args[1];changed();return 0
     end)
   end
   define('$set_fast_mode_flg',function(vm,args)
     assert(#args==1);s.fast_mode_flag=args[1];s.fast_mode_config=args[1]
-    state.registry.fast_mode=args[1];state.persist_dirty=true;return args[1]
+    state.registry.fast_mode=args[1];changed();return args[1]
   end)
   define('$get_fast_stat',function(vm,args)
     assert(#args==0)
@@ -161,7 +166,7 @@ function M.install(define,state,options)
     s[name]=tonumber(persisted[name])or tonumber(defaults[source]) or (name=='effectspeed' and 1000 or 0)
     define('$set_'..name,function(vm,args)
       assert(#args==1)
-      if s[name]~=args[1]then state.persist_dirty=true end
+      if s[name]~=args[1]then changed() end
       s[name]=args[1]
       if name:match('volume$')and state.media and state.media.volume_changed then
         state.media.volume_changed(vm,name)
@@ -279,7 +284,7 @@ function M.install(define,state,options)
   end
   define('$set_font_name',function(vm,args)
     assert(#args==1 or #args==2)
-    if s.font_name~=args[1]or s.font_proportional~=(args[2]or 0)then state.persist_dirty=true end
+    if s.font_name~=args[1]or s.font_proportional~=(args[2]or 0)then changed() end
     s.font_name=args[1];s.font_proportional=args[2] or 0;return 0
   end)
   define('$get_font_name$',function(vm,args)assert(#args==0);return s.font_name or state.font_cache.face end)
@@ -288,7 +293,7 @@ function M.install(define,state,options)
     if not options.font_dialog then vm:fail('font chooser host provider missing')end
     local face=options.font_dialog(args[1],args[2])
     assert(type(face)=='string'and face~='','font chooser returned no family')
-    s.font_name=face;s.font_proportional=args[2];state.persist_dirty=true
+    s.font_name=face;s.font_proportional=args[2];changed()
     return face
   end)
   define('$screen_mode',function(vm,args)

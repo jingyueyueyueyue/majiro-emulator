@@ -54,13 +54,19 @@ function M.install(state,options,emit,providers)
     if options.online_translation then pcall(options.online_translation.instruction,vm,kind,value)end
     if kind=='text' then
       if state.text_buffer==''then state.text_translation_ready=nil end
-      local key=vm:frame().script.name..':'..(vm.current_offset or -1)
+      local frame=vm:frame()
+      -- Original line opcodes own the read bitmap. Do not duplicate every
+      -- text opcode as a second persistent script-name/offset string.
+      local native=(frame.script.line_count or 0)>0 and frame.native_line_read~=nil
+      local key=not native and(frame.script.name..':'..(vm.current_offset or -1))or nil
       state.reading_positions=state.reading_positions or{}
-      if not state.reading_positions[key]then
-        local read=state.progress.read[key]or false
-        if next(state.reading_positions)==nil then state.current_text_read=read
+      if not key or not state.reading_positions[key]then
+        local read
+        if native then read=frame.native_line_read else read=state.progress.read[key]or false end
+        if not state.reading_text_seen and next(state.reading_positions)==nil then state.current_text_read=read
         else state.current_text_read=state.current_text_read and read end
-        state.reading_positions[key]=true
+        state.reading_text_seen=true
+        if key then state.reading_positions[key]=true end
       end
       state.text_buffer=state.text_buffer..value
       return
@@ -144,9 +150,11 @@ function M.install(state,options,emit,providers)
       if not face or face==''or face=='ＭＳ ゴシック'or face=='MS Gothic'then
         face=options.font_face or face
       end
+      local glyph_started=options.phase_begin and options.phase_begin()
       local reply=options.graphics(string.format('glyphs %d %d %d %d %d %d %d\n%s\n%s\n%s',
         area[1],startx,starty,font[2],font[3],console.color,console.shadow or 0,
         face,table.concat(steps,' '),options.display_text and options.display_text(part)or part))
+      if options.phase_end then options.phase_end('glyph_us',glyph_started)end
       assert(reply:sub(1,2)=='OK','console raster failed: '..reply)
       local width=console.x-startx
       state.text_buffer=state.text_buffer:sub(consumed+1)
@@ -180,6 +188,7 @@ function M.install(state,options,emit,providers)
       -- runs. Its animation may query skip before any next-page text
       -- exists. The first real text opcode recomputes the flag above.
       state.reading_positions={}
+      state.reading_text_seen=false
       console.x,console.y=console.configuration and console.configuration[2]or 0,
         console.configuration and console.configuration[3]or 0
       notify('clear')
@@ -188,7 +197,10 @@ function M.install(state,options,emit,providers)
       if command=='P'and profile.uppercase_pause_event==false then return end
       console.zero_time=false;console.text_speed=-1
       for key in pairs(state.reading_positions or{})do
-        if not state.progress.read[key]then state.progress.read[key]=true;state.persist_dirty=true end
+        if not state.progress.read[key]then
+          if state.progress_changed then state.progress_changed('read',key,true)
+          else state.progress.read[key]=true;state.persist_dirty=true end
+        end
       end
       state.reading_wait=true
       state.reading_generation=(state.reading_generation or 0)+1

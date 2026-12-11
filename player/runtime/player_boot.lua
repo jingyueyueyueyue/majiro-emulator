@@ -62,9 +62,20 @@ local clock=0
 -- The host clock is monotonic wall time, independent of Majiro's cached and
 -- scaled game timer. Older hosts retain the CPU-time budget as a fallback.
 local budget_clock=HOST.monotonic_seconds or os.clock
+local tick_phases
+local phase_name,phase_started
+local function phase(name)
+  if not tick_phases then return end
+  local now=budget_clock()
+  if phase_name then tick_phases[phase_name]=(tick_phases[phase_name]or 0)+(now-phase_started)*1000000 end
+  phase_name,phase_started=name,now
+end
+function PLAYER_PHASE_TIMING(active)tick_phases=active and{}or nil;phase_name=nil end
+function PLAYER_TICK_PHASES()return tick_phases end
 local tick_budget_seconds=0.010
 local tick_hard_budget_seconds=0.032
 local last_flush=0
+local profile_flush_interval=30000
 local section_cache_limit=12
 local last_font_quality
 local submitted_frames=0
@@ -174,6 +185,7 @@ local options={
   event_driven_console=HOST.event_driven_console and configuration.environment.MAJIRO_EVENT_DRIVEN_CONSOLE~='0',
   display_animation_clock=HOST.display_animation_clock,
   save_recipe_single_replay=configuration.environment.MAJIRO_SAVE_RECIPE_SINGLE_REPLAY~='0',
+  readmark_script=function(name)return resources.apply(HOST.script(name))end,
   reuse_empty_args=configuration.environment.MAJIRO_REUSE_EMPTY_ARGS~='0',
   lazy_tile_tables=configuration.environment.MAJIRO_LAZY_TILE_TABLES~='0',
   registry=persisted.registry,progress=persisted.progress,saved_settings=persisted.settings,
@@ -183,6 +195,10 @@ local options={
 }
 options.cursor=function(visible)
   assert(HOST.platform('cursor_visible',{visible and 1 or 0})~=false,'cursor visibility rejected')
+end
+options.phase_begin=function()return tick_phases and budget_clock()or nil end
+options.phase_end=function(name,began)
+  if began and tick_phases then tick_phases[name]=(tick_phases[name]or 0)+(budget_clock()-began)*1000000 end
 end
 if text_patch then
   options.cp932=text_patch.bytes
@@ -332,6 +348,8 @@ vm:begin('start.mjo')
 startup_phase('ready')
 function PLAYER_SIZE()return configuration.width,configuration.height end
 function PLAYER_TICK(now,event)
+  if tick_phases then tick_phases={}end
+  phase('poll_us')
   tick_serial=tick_serial+1
   complete_presents()
   clock=now
@@ -345,11 +363,13 @@ function PLAYER_TICK(now,event)
     if quality~=last_font_quality then HOST.service('font_quality',tostring(quality));last_font_quality=quality end
   end
   if not system.dialogs.active()then
+    phase('vm_us')
     local tick_started=budget_clock()
     vm:run(30000,tick_started+tick_budget_seconds,budget_clock,
       tick_started+tick_hard_budget_seconds)
   end
   local state=system.state
+  phase('present_us')
   if online then pcall(online.poll,vm,state)end
   -- Source initialization can reach an input menu while redraw is suspended.
   -- A fresh host has no previous frame to preserve in that case. Publish the
@@ -369,20 +389,32 @@ function PLAYER_TICK(now,event)
     state.dirty=false
   end
   last_invalidation_state=state.invalidate
-  if state.persist_dirty and now-last_flush>=2000 then
+  phase('profile_us')
+  -- Persist actual changes at a settled input/reading boundary, at most once
+  -- per 30 seconds. There is no save timer that wakes the VM during typing.
+  -- Explicit saves/system_end/shutdown still publish immediately.
+  local settled=not vm.host_budget_exhausted and not state.dirty and not state.animation_active and
+    (state.reading_wait or state.ui_waiting)and vm.status=='waiting'
+  if state.persist_dirty and settled and now-last_flush>=profile_flush_interval then
     system.saves.flush(vm);last_flush=now
   end
-  save_maintenance:step()
-  system.saves.maintenance_step()
+  phase('maintenance_us')
+  if settled then
+    if system.progress_maintenance then system.progress_maintenance(vm)end
+    save_maintenance:step()
+    system.saves.maintenance_step()
+  end
   if vm.status=='waiting'and vm.section_script_count>section_cache_limit then
     vm:trim_scripts(section_cache_limit,os.clock()+0.002)
   end
   local delay,animating=1,false
   if system.next_wake then delay,animating=system.next_wake(vm)end
+  phase(nil)
   return vm.status,vm.steps,state.reading_generation or 0,
     vm:frame()and vm:frame().script.name or '',delay,animating
 end
 function PLAYER_WINDOW_MENU_RESULT()return system.state.window_menu_result or''end
+function PLAYER_SUSPEND()system.saves.flush(vm)end
 function PLAYER_SHUTDOWN()
   if system.state.host_shutdown_done then return end
   system.state.host_shutdown_done=true
@@ -392,7 +424,6 @@ function PLAYER_SHUTDOWN()
     if not ok then failures[#failures+1]=tostring(why)end
   end
   if not system.state.shutdown_requested then
-    system.state.persist_dirty=true
     finish(function()system.saves.flush(vm)end)
   end
   for _,spec in pairs(system.state.media.channels)do
@@ -407,7 +438,6 @@ function PLAYER_SHUTDOWN()
   if #failures>0 then error(table.concat(failures,'; '),0)end
 end
 function PLAYER_DEBUG()
-  vm.capture_syscall=true
   return codec.encode{status=vm.status,steps=vm.steps,problem=vm.problem,
     last_syscall=vm.last_syscall,trace=vm:trace_view(),opcode_counts=vm.opcode_counts,
     syscall_counts=vm.syscall_counts,mjo_calls=vm.call_count,syscalls=vm.syscall_count,

@@ -170,11 +170,108 @@ def lua_checks(flavor):
 
     store_report = store_checks(lua)
     profile_report = profile_checks(lua)
+    incremental = incremental_profile_checks(lua)
     assert profile_report["unchanged_hashes"] == 0
     assert profile_report["readmark_commit_hashes"] == 2
     assert profile_report["readmark_commit_writes"] == 3
     return {"checks": checks + store_report.pop("checks") + 3, "store": store_report,
-            "profile": profile_report}
+            "profile": profile_report, "incremental_profile": incremental}
+
+
+def incremental_profile_checks(lua):
+    codec = module(lua, 'runtime/majiro_codec.lua')
+    progress = module(lua, 'runtime/majiro_progress.lua')
+    stores = module(lua, 'runtime/majiro_store.lua')
+    files, calls = {}, {}
+    fail = False
+    def host(request):
+        operation = request.split(' ', 1)[0].split('\n', 1)[0]
+        calls[operation] = calls.get(operation, 0) + 1
+        if request.startswith('sha256\n'):
+            return 'OK ' + hashlib.sha256(request[7:].encode()).hexdigest()
+        head, _, data = request.partition('\n')
+        op, name = head.split(' ', 1)
+        if op == 'save_exists': return 'OK ' + str(int(name in files))
+        if op == 'save_read': return 'OK data\n' + files[name] if name in files else 'OK absent'
+        if op == 'save_write':
+            if fail and name.endswith('.mjs'): return 'ERR injected atomic publication failure'
+            files[name] = data
+            return 'OK'
+        if op == 'save_delete': files.pop(name, None); return 'OK'
+        raise AssertionError(op)
+    policy = lua.table_from({'progress_codec': progress, 'partition_foreign': True})
+    make_store = lambda: stores['new'](codec, host, 'a' * 64, None, policy)
+    result = []
+    for count in (1136, 13181, 100000):
+        files.clear()
+        store = make_store()
+        profile = lua.eval('''function(count)
+          local lines={};for i=1,count do lines['native-source:'..i]=true end
+          return {progress={read={},lines=lines,pictures={},scripts={}},settings={volume=700},
+            registry={sample=1},persistent_globals={[1]=string.rep('unchanged',25000)},preference_tokens={}}
+        end''')(count)
+        # Begin with an actual old, inline-profile index, then cold-load it.
+        old = stores['new'](codec, host, 'a' * 64)
+        old['commit'](old, lua.table_from({'schema': 1, 'identity': 'a' * 64,
+                                        'slots': lua.table(), 'profile': profile}))
+        store = make_store()
+        live = store['load_index'](store)['profile']
+        store['commit_profile'](store, live, lua.table_from({'all': True}))
+        state = lua.table_from({'progress': live['progress']})
+        tracker = progress['track'](state)
+        tracker['reset']()
+        lua.globals().PACKED_MARKS = 0
+        lua.globals().P = progress
+        lua.execute('''ORIGINAL_PACK=P.pack;P.pack=function(value)
+          for _,field in ipairs{'read','lines'}do
+            for _ in pairs(value[field]or{})do PACKED_MARKS=PACKED_MARKS+1 end
+          end
+          return ORIGINAL_PACK(value)
+        end''')
+        timings, work = [], []
+        for i in range(1, 9):
+            state['progress_changed']('lines', 'native-source:' + str(count + i), True)
+            calls.clear();lua.globals().PACKED_MARKS = 0
+            started = time.perf_counter()
+            store['commit_profile'](store, live, tracker['pending']())
+            timings.append((time.perf_counter() - started) * 1000)
+            work.append(lua.globals().PACKED_MARKS)
+            assert work[-1] <= 2048, 'unrelated readmarks were traversed'
+            assert calls.get('save_write', 0) == 3, calls
+            assert calls.get('sha256', 0) == 2, calls
+            tracker['reset']()
+        calls.clear()
+        assert not state['progress_changed']('lines', 'native-source:' + str(count + 8), True)
+        store['commit_profile'](store, live, tracker['pending']())
+        assert not calls, 'clean progress touched storage or hashing'
+        # Failed index publication must leave even the in-memory profile old.
+        key = 'another-source:900000'
+        state['progress_changed']('lines', key, True)
+        previous = files['index.mjs']
+        fail = True
+        ok = lua.eval('function(s,p,c)return(pcall(s.commit_profile,s,p,c))end')(
+            store, live, tracker['pending']())
+        assert not ok and files['index.mjs'] == previous
+        assert store['load_index'](store)['profile']['progress']['lines'][key] is None
+        fail = False
+        store['commit_profile'](store, live, tracker['pending']());tracker['reset']()
+        assert make_store()['load_index'](make_store())['profile']['progress']['lines'][key] is True
+        # Retiring marks also removes an empty shard descriptor.
+        state['progress_changed']('lines', 'legacy.mjo:90123', True)
+        store['commit_profile'](store, live, tracker['pending']());tracker['reset']()
+        state['progress_changed']('lines', 'legacy.mjo:90123', None)
+        store['commit_profile'](store, live, tracker['pending']());tracker['reset']()
+        cold = make_store();loaded = cold['load_index'](cold)
+        assert loaded['profile']['progress']['lines']['legacy.mjo:90123'] is None
+        assert loaded['profile_objects']['progress/lines/legacy.mjo:44'] is None
+        assert loaded['profile']['persistent_globals'][1] == 'unchanged' * 25000
+        progress['pack'] = lua.globals().ORIGINAL_PACK
+        result.append({'existing_marks': count, 'median_update_ms': statistics.median(timings),
+                       'max_marks_examined': max(work), 'writes_per_update': 3,
+                       'hashes_per_update': 2, 'clean_host_calls': 0,
+                       'old_inline_migrated': True, 'failed_index_preserved': True,
+                       'empty_legacy_shard_removed': True})
+    return result
 
 
 def store_checks(lua):
@@ -372,6 +469,55 @@ def boot_checks(flavor, wait=None, cache=True):
     repeated = lua.execute("return BOOT_OPTIONS.modules('runtime/majiro_vm.lua')==BOOT_OPTIONS.modules('runtime/majiro_vm.lua')")
     assert repeated is cache
     return {"wait_ms": result[0], "module_result_reused": result[1]}
+
+
+def persistence_schedule_checks(flavor):
+    lua = importlib.import_module('lupa.' + flavor).LuaRuntime(unpack_returned_tuples=True)
+    stubs = dict(BOOT_STUBS)
+    stubs['runtime/majiro_syscalls.lua'] = stubs['runtime/majiro_syscalls.lua'].replace(
+        'return {state=', 'BOOT_SYSTEM={state=').replace(
+        'flush=function()end', 'flush=function()if BOOT_SYSTEM.state.persist_dirty then FLUSHES=FLUSHES+1;BOOT_SYSTEM.state.persist_dirty=false end end').replace(
+        'maintenance_step=function()end}}end}',
+        'maintenance_step=function()MIGRATIONS=MIGRATIONS+1 end}};return BOOT_SYSTEM end}')
+    stubs['runtime/majiro_store_gc.lua'] = '''return {new=function()return {
+      step=function()GC_STEPS=GC_STEPS+1 end,close=function()end}end}'''
+    def asset(name):
+        if name in stubs: return stubs[name]
+        if name.startswith('scripts/'): return (ROOT / 'player/tables' / Path(name).name).read_text('utf8')
+        return player_path(name).read_text('utf8')
+    lua.globals().ASSET = asset
+    lua.globals().REAL_VM = module(lua, 'runtime/majiro_vm.lua')
+    lua.execute('''FLUSHES=0;GC_STEPS=0;MIGRATIONS=0
+      HOST={asset_text=ASSET,set_text_identity=function()end,
+        script=function(name)return{name=name,main=0,functions={},code={{0,0x82c,0}}}end}''')
+    lua.execute((ROOT / 'player/runtime/player_boot.lua').read_text('utf8'))
+    lua.execute('''
+      BOOT_VM.run=function(self)end;BOOT_VM.host_budget_exhausted=false
+      BOOT_VM.status='waiting';BOOT_SYSTEM.state.persist_dirty=true
+      for now=0,120000,1000 do PLAYER_TICK(now,{buttons=0,held_buttons=0})end
+      assert(FLUSHES==0 and GC_STEPS==0,'typing caused persistence or maintenance')
+      BOOT_SYSTEM.state.reading_wait=true
+      PLAYER_TICK(120001,{buttons=0,held_buttons=0})
+      assert(FLUSHES==1 and GC_STEPS==1 and MIGRATIONS==1)
+      BOOT_SYSTEM.state.persist_dirty=true
+      for now=120002,149999,1000 do PLAYER_TICK(now,{buttons=0,held_buttons=0})end
+      assert(FLUSHES==1,'reintroduced a two-second save')
+      PLAYER_TICK(150002,{buttons=0,held_buttons=0});assert(FLUSHES==2)
+      BOOT_SYSTEM.state.persist_dirty=true;PLAYER_SUSPEND();assert(FLUSHES==3)
+      PLAYER_SUSPEND();assert(FLUSHES==3,'clean suspend republished profile')
+      BOOT_SYSTEM.state.media={channels={}};HOST.movie=function()end
+      PLAYER_SHUTDOWN();assert(FLUSHES==3,'clean shutdown republished profile')
+    ''')
+    lua.execute('''
+      assert(PLAYER_TICK_PHASES()==nil,'phase allocations enabled outside capture')
+      PLAYER_PHASE_TIMING(true);PLAYER_TICK(150003,{buttons=0,held_buttons=0})
+      local phases=PLAYER_TICK_PHASES()
+      assert(type(phases)=='table'and phases.poll_us and phases.vm_us and phases.profile_us)
+      for _,value in pairs(phases)do assert(value>=0)end
+      PLAYER_PHASE_TIMING(false);assert(PLAYER_TICK_PHASES()==nil)
+    ''')
+    return {'typing_flushes': 0, 'minimum_idle_flush_interval_ms': 30000,
+            'dirty_suspend_flushes': 1, 'clean_suspend_and_shutdown_flushes': 0}
 
 
 def bench_lua(flavor):
@@ -652,6 +798,8 @@ def main():
                           "configured": boot_checks("luajit21", 250),
                           "legacy": boot_checks("lua51", "legacy"),
                           "module_fallback": boot_checks("lua51", cache=False)}
+        report['persistence_schedule'] = {kind: persistence_schedule_checks(kind)
+                                          for kind in ('lua51', 'luajit21')}
         report["benchmark"] = bench_lua("luajit21")
         report["native"] = native_checks(folder)
         report["status"] = "passed"

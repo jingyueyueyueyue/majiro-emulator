@@ -1,5 +1,9 @@
 # Majiro 模拟器
 
+2026-12-12 已读与后台写盘：正文按原版脚本行指令维护已读位图，有原生行号的脚本不再同时记录每条文本指令的字符串偏移。兼容旧档，只有被当前源哈希和原生位图证明覆盖的重复标记才在空闲边界分批移除。系统档按脏字段和有界位图叶增量提交，最多 16 叶合成一个对象，未变字段及索引复用；没有变化时不调用存储接口。移除每 2 秒全量刷新，改为脏数据在稳定阅读／界面等待边界、距上次定时提交至少 30 秒时发布；显式保存、后台和正常退出及时提交。旧内联／位图／分片格式均可读，索引发布失败保留旧档和待重试变更。`test_lua_vm_save_scheduling_20261210.py`、`test_player_readmark_owners.py`、`test_save_maintenance.py` 已纳入现有集中验收及 Shiori 主构建；桌面耗时不能代替 Android 采样。
+
+2026-12-12 按钮输入：对照原版补齐 `$mk_read`、`$mk_stat`、`$mk_wait` 的 PageUp／PageDown／键 147 掩码，`$mk_unwait` 等待输入释放并清理边沿，区域默认回调及 SDL 宿主补齐中键。两份运行时分别修复，不覆盖旧基线其他功能。`test_area_keyboard_defaults.py` 执行原版 x86 与双 Lua 对照，`test_emulator_sdl_input.py` 校验生产事件循环，均由现有集中验收和 Shiori 正式构建执行。
+
 2026-12-11 菜单输入：`areaevent_check` 处理方向键时消费该次按下边沿，选中目标在离开／进入两个回调之间保持，直到新的指针移动或点击接管。修复方向键松开后仍循环切换按钮、预览闪烁并连续播放菜单提示音的问题。回归合并至 `scripts/tests/test_menu_focus_semantics.py`，并由 `test_compact_area_callbacks.py` 在 Lua 5.1／LuaJIT 上校验，接入现有集中验收和 Shiori 正式打包门禁。
 
 2026-12-10 转场性能：`modify` 对同页、同坐标、1:1 原尺寸、无旋转的 32 位无蒙版恒等请求跳过整页快照，GPU 分派不再为这种无像素变化的请求物化显示列表；零旋转仿射合成将纵向逆映射与源行边界提升到行外，保留原除法、`floor` 和混合顺序。`scripts/tests/test_modify_inplace.py` 以禁用快速路径的同一生成物为基线，覆盖恒等、独立双页、蒙版、透明度和 GPU 物化对拍，并按 SUMIRE `transit.mjo@0x1b6/0x3b2` 的真实跨页缩放形状记录前后中位数与 P95，已纳入集中验收和 Shiori 构建。结果为桌面微基准，不冒充 Android 实机帧率。

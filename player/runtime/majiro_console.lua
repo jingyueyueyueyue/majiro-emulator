@@ -154,7 +154,9 @@ function M.install(define,state,options,emit)
       local request=string.format('glyphs %d %d %d %d %d %d %d\n%s\n%s\n%s',
         area[1],x,y,font[2],font[3],c.color,c.shadow or 0,options.font_face or font[1],
         table.concat(steps,' '),text)
+      local glyph_started=options.phase_begin and options.phase_begin()
       local reply=options.graphics(request)
+      if options.phase_end then options.phase_end('glyph_us',glyph_started)end
       assert(reply:sub(1,2)=='OK','history glyph rendering failed')
       regions[#regions+1]={area[1],x,y,c.x-x,font[2],1}
       part='';steps={}

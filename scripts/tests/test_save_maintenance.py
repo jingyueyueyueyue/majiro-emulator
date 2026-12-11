@@ -167,6 +167,29 @@ def run_runtime(runtime,source):
     for _ in range(8):gc["step"](gc)
     assert gc["phase"]=="waiting" and len(f.files)==1
     checks.append({"case":"unindexed data is retained"})
+    # Native readmark bitmap leaves share small immutable pages. GC must keep
+    # every page of every partition while replacing only the dirty page.
+    f=Fixture(runtime,source)
+    policy=f.lua.table_from({'partition_foreign':True,'progress_codec':f.module('majiro_progress.lua')})
+    make=lambda:f.stores['new'](f.codec,f.host,'a'*64,f.lua.table(),policy)
+    a=make();idx=a['load_index'](a)
+    profile=f.lua.eval('''function()
+      local lines={};for i=1,10000 do lines['source:'..i]=true end
+      return {progress={read={},lines=lines,pictures={}},settings={volume=500}}
+    end''')()
+    idx['profile']=profile;f.commit(a,idx)
+    gc=f.attach(a);f.steps(gc)
+    before=len(f.files)
+    for i in range(10001,10041):
+        key='source:'+str(i);profile['progress']['lines'][key]=True
+        delta=f.lua.table_from({'progress':{'lines':{key:True}}},recursive=True)
+        a['commit_profile'](a,profile,delta);gc['step'](gc)
+    f.steps(gc)
+    cold=make();loaded=cold['load_index'](cold)
+    assert loaded['profile']['progress']['lines']['source:10040']
+    assert len(f.files)==before and gc['phase']=='ready'
+    checks.append({'case':'bundled native readmark updates cold-load and GC without file growth',
+                   'updates':40,'stable_files':len(f.files)})
     return {"runtime":runtime,"checks":checks,"status":"passed"}
 
 

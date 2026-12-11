@@ -157,7 +157,7 @@ function M.new(store,host,notify)
     end
   end
   function gc:step()
-    if self.phase=='blocked'then return end
+    if self.phase=='blocked'or(self.phase=='ready'and #self.queue==0)then return end
     local ok,why=pcall(function()
       if self.phase=='waiting'then
         if not store.index_object then return end

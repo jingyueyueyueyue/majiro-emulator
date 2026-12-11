@@ -1131,10 +1131,7 @@ function M.new(options)
       if wait.kind=='present' and state.present_completed>=wait.generation then
         vm.waiting=nil;return
       end
-      if wait.kind=='input' and state.input.buttons~=0 then
-        vm.waiting=nil
-        if wait.wants_result then vm:push(input.read()) else input.read() end
-      end
+      input.resume_wait(vm,wait)
     end)
     return not vm.waiting
   end

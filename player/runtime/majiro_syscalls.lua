@@ -993,7 +993,7 @@ function M.new(options)
   define('$system_end',function(vm,args)
     -- Dispatcher 0x44063A persists engine state, tears down, then exits.
     assert(#args==0)
-    state.persist_dirty=true;saves.flush(vm)
+    saves.flush(vm)
     for _,spec in pairs(state.media.channels)do options.audio('stop',spec)end
     state.media.channels={};state.shutdown_requested=true;vm.status='finished'
     return 0
@@ -1160,8 +1160,9 @@ function M.new(options)
     -- Always consult the current persisted table: loading a checkpoint can
     -- replace progress and merge readmarks while the script remains loaded.
     local was_read=state.progress.lines[key]or false
+    frame.native_line_read=was_read
     state.current_line_read=was_read
-    if not was_read then state.progress.lines[key]=true;state.persist_dirty=true end
+    if not was_read then state.progress_changed('lines',key,true)end
   end
   define(0xf6416e87,function(vm,args)assert(#args==0);return state.current_line_read and 1 or 0 end)
   state.progress.scripts=state.progress.scripts or{}
@@ -1169,9 +1170,53 @@ function M.new(options)
     local base=name:gsub('\\','/'):match('[^/]+$')or''
     return base:gsub('%.[^%.]*$',''):lower()..'.mjo'
   end
-  for position in pairs(state.progress.read)do
-    local name=position:match('^(.-):%-?%d+$')
-    if name then state.progress.scripts[script_key(name)]=true end
+  local legacy_text_marks={}
+  for position,flag in pairs(state.progress.read)do
+    local name,offset=position:match('^(.-):(%d+)$')
+    if name then
+      name=script_key(name);state.progress.scripts[name]=true
+      if flag==true then
+        legacy_text_marks[name]=legacy_text_marks[name]or{}
+        legacy_text_marks[name][position]=tonumber(offset)
+      end
+    end
+  end
+  local function migrate_text_marks(name,script,pause)
+    local legacy=legacy_text_marks[script_key(name)]
+    if not legacy or not script or(script.line_count or 0)<=0 or not script.source_sha256 then return end
+    local offsets,maximum={},0
+    for position,offset in pairs(legacy)do offsets[offset]=position;maximum=math.max(maximum,offset)end
+    local line
+    for i=1,#script.code do
+      local row=script.code[i]
+      if row[1]>maximum then break end
+      if row[2]==0x83a then line=row[3]>=32768 and row[3]-65536 or row[3]end
+      local position=offsets[row[1]]
+      if position and row[2]==0x840 and line~=nil and
+          state.progress.lines[script.source_sha256..':'..line]then
+        state.progress_changed('read',position,nil)
+      end
+      if pause and i%128==0 then pause()end
+    end
+    legacy_text_marks[script_key(name)]=nil
+  end
+  local progress_worker,progress_migrated,progress_error
+  local function progress_maintenance(vm)
+    if progress_migrated or progress_error or not options.readmark_script then return end
+    progress_worker=progress_worker or coroutine.create(function()
+      local names={};for name in pairs(legacy_text_marks)do names[#names+1]=name end
+      for _,name in ipairs(names)do
+        if legacy_text_marks[name]then
+          local ok,script=pcall(options.readmark_script,name)
+          if ok then migrate_text_marks(name,script,coroutine.yield)end
+          legacy_text_marks[name]=nil
+          coroutine.yield()
+        end
+      end
+      progress_migrated=true
+    end)
+    local ok,why=coroutine.resume(progress_worker)
+    if not ok then progress_error=tostring(why)end
   end
   define('$is_read',function(vm,args)
     -- 0x441AF0 checks the read-record list, created at script load by
@@ -1194,7 +1239,7 @@ function M.new(options)
     if not state.progress.pictures[key] then
       local count=0;for _ in pairs(state.progress.pictures)do count=count+1 end
       if count>=10000 then return -1 end
-      state.progress.pictures[key]=true;state.persist_dirty=true
+      state.progress_changed('pictures',key,true)
     end
     return 0
   end)
@@ -1364,10 +1409,7 @@ function M.new(options)
       if wait.kind=='present' and state.present_completed>=wait.generation then
         vm.waiting=nil;return
       end
-      if wait.kind=='input' and state.input.buttons~=0 then
-        vm.waiting=nil
-        if wait.wants_result then vm:push(input.read()) else input.read() end
-      end
+      input.resume_wait(vm,wait)
     end)
     return not vm.waiting
   end
@@ -1440,13 +1482,16 @@ function M.new(options)
     end,
     strings=strings,
     line_changed=line_changed,
-    persistent_changed=function()state.persist_dirty=true end,
-    script_loaded=function(name)
+    persistent_changed=function()state.persist_changed('persistent_globals')end,
+    script_loaded=function(name,script)
       local key=script_key(name)
+      -- Retire only old offsets covered by this exact source's native bitmap.
+      if not options.readmark_script then migrate_text_marks(name,script)end
       if not state.progress.scripts[key]then
-        state.progress.scripts[key]=true;state.persist_dirty=true
+        state.progress_changed('scripts',key,true)
       end
     end,
+    progress_maintenance=progress_maintenance,
     text=text,screen=screen,
     input=input,
     poll=poll,

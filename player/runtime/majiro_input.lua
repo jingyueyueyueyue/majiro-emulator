@@ -196,7 +196,8 @@ function M.install(define,state,options,screen)
     elseif not keyboard_dispatch and not leaving and t.area_defaults then
       local slot
       if input.buttons%2==1 or input.pressed[13] or input.pressed[32] then slot=1
-      elseif math.floor(input.buttons/2)%2==1 then slot=2 end
+      elseif math.floor(input.buttons/2)%2==1 then slot=2
+      elseif math.floor(input.buttons/4)%2==1 then slot=3 end
       -- A PAUSE may already be waiting in its default click handler when
       -- skip is enabled. Re-enter the source's advance callback promptly;
       -- leave physical buttons and mode-reset rules untouched.
@@ -267,14 +268,57 @@ function M.install(define,state,options,screen)
     input.debounce_mask=args[1] or 1;input.debounce_remaining=3
     return 0
   end)
-  define('$mk_read',function(vm,args)assert(#args==0);return read()end)
-  define('$mk_stat',function(vm,args)assert(#args==0);return input.held_buttons or 0 end)
+  local read_keys={{33,8},{34,16},{147,32}}
+  local function read_mask()
+    local value=read()
+    -- Original 0x441BF0 also consumes PageUp/PageDown/key147 and packs
+    -- them above the mouse bits. Source AUTO loops use these without
+    -- areaevent_check; omitting PageDown makes their cancel path unreachable.
+    for _,entry in ipairs(read_keys)do
+      if input.pressed[entry[1]]then value=value+entry[2];input.pressed[entry[1]]=nil end
+    end
+    return value
+  end
+  local function held_mask()
+    local value=input.held_buttons or 0
+    -- Original 0x463440 includes the two held page keys, but not key147.
+    if input.down[33]then value=value+8 end
+    if input.down[34]then value=value+16 end
+    return value
+  end
+  local function held_for_release()
+    -- Original 0x441C80 waits for three mouse buttons and key147 to lift.
+    return(input.held_buttons or 0)%8~=0 or input.down[147]
+  end
+  define('$mk_read',function(vm,args)
+    assert(#args==0);return read_mask()
+  end)
+  define('$mk_stat',function(vm,args)assert(#args==0);return held_mask()end)
   define('$mk_wait',function(vm,args,wants)
     assert(#args==0)
-    if input.buttons~=0 then return read() end
+    local value=read_mask()
+    if value~=0 then return value end
     vm.waiting={kind='input',wants_result=wants};return nil,true
   end)
-  define('$mk_unwait',function(vm,args)assert(#args==0);return read()end)
+  define('$mk_unwait',function(vm,args,wants)
+    assert(#args==0)
+    if held_for_release()then
+      vm.waiting={kind='input_release',wants_result=wants};return nil,true
+    end
+    read();return 0
+  end)
+  local function resume_wait(vm,wait)
+    local value
+    if wait.kind=='input'then
+      value=read_mask()
+      if value==0 then return end
+    elseif wait.kind=='input_release'then
+      if held_for_release()then return end
+      read();value=0
+    else return end
+    vm.waiting=nil
+    if wait.wants_result then vm:push(value)end
+  end
   define('$kb_read',function(vm,args)
     assert(#args==1);local value=input.pressed[args[1]]
     input.pressed[args[1]]=nil;return value and 1 or 0
@@ -347,6 +391,6 @@ function M.install(define,state,options,screen)
     input.held_buttons=event.held_buttons or input.held_buttons or 0
     if state.capture_sample then state.capture_sample(event)end
   end
-  return {sample=sample,read=read}
+  return {sample=sample,read=read,resume_wait=resume_wait}
 end
 return M

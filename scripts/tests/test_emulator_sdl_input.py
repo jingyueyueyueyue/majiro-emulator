@@ -69,6 +69,7 @@ def run(host_only=False):
 // CONSTANTS
 struct SDL_Event{
  int type=0;
+ struct{int code=0;}user;
  struct{int windowID=1;}render,window;
  struct{float x=0,y=0;int which=0;}motion;
  struct{float x=0,y=0;int button=0,which=0;}button;
@@ -103,6 +104,17 @@ std::vector<int> reset_requests;
 void reset_presentation(int type){reset_requests.push_back(type);presentation.event(type);++shared_scene_epoch;}
 void debug(std::string){}
 int renderer=0,window=0,held=0,buttons=0,input_activity=0;
+const int host_event=9999;bool display_frame=false,host_wake=false;
+struct JNIEnv{};JNIEnv fixture_env;JNIEnv* env=nullptr;void* lua=nullptr;
+int suspend_calls=0;
+void* SDL_GetAndroidJNIEnv(){return &fixture_env;}
+void lua_getglobal(void*,const char* name){assert(std::string(name)=="PLAYER_SUSPEND");++suspend_calls;}
+bool lua_isfunction(void*,int){return true;}
+int lua_pcall(void*,int,int,int){return 0;}
+const char* lua_tostring(void*,int){return "fixture suspend failure";}
+void lua_pop(void*,int){}
+struct LogicExecutor{template<typename F>void run(F task){task();}}fixture_executor;
+LogicExecutor* logic_executor=&fixture_executor;
 int screen_width=1280,screen_height=720,logical_w=1280,logical_h=720;
 majiro::android_host::DirectPointer direct_pointer;
 bool quit=false,paused=false,render_paused=false,psp_input_focused=true;uint64_t paused_at=0,began=0;
@@ -212,7 +224,11 @@ int main(){
  pressed.clear();wheel.wheel.y=0;queue={wheel};process();assert(pressed.empty());
  auto middle=event(SDL_EVENT_MOUSE_BUTTON_DOWN);middle.button.button=-123;
  buttons=held=0;queue={middle};process();assert(buttons==0&&held==0);
- int checks=13;
+ middle.button.button=SDL_BUTTON_MIDDLE;
+ queue={middle};process();assert(buttons==4&&held==4);
+ buttons=0;middle.type=SDL_EVENT_MOUSE_BUTTON_UP;
+ queue={middle};process();assert(buttons==0&&held==0);
+ int checks=15;
  const int mapped[][2]={{SDLK_RETURN,13},{SDLK_ESCAPE,27},
   {SDLK_LEFT,37},{SDLK_UP,38},{SDLK_RIGHT,39},{SDLK_DOWN,40},{SDLK_PAGEUP,33},{SDLK_PAGEDOWN,34},
   {SDLK_SPACE,32},{SDLK_BACKSPACE,8},{SDLK_TAB,9},{SDLK_LCTRL,17},{SDLK_RCTRL,17},

@@ -51,10 +51,15 @@ function M.new(store,host,json,resources,validate)
     if type(index.profile_objects)~='table'then return nil end
     assert(store.progress_codec,'legacy profile decoder unavailable')
     local result={}
+    local sharded=index.profile_progress_format==2 or index.profile_progress_format==3
+    if sharded then result.progress={} end
     for field,descriptor in pairs(index.profile_objects)do
       local value=codec.decode(object(root,descriptor))
-      if field=='progress'then value=store.progress_codec.unpack(value)end
-      result[field]=value
+      if field=='progress'or(sharded and field:sub(1,9)=='progress/')then
+        value=store.progress_codec.unpack(value)
+        if sharded then store.progress_codec.merge(result.progress,value)
+        else result.progress=value end
+      else result[field]=value end
     end
     return result
   end

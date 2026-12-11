@@ -1,6 +1,73 @@
 -- Sparse per-script bitmaps. Runtime callers keep the established tables;
 -- only the persistent representation changes. Unusual legacy values survive.
 local M={}
+-- A readmark shard covers 2048 source positions (256 bitmap bytes). Its
+-- identity is independent of insertion order and of other scripts' progress.
+function M.shard(field,key)
+  if field=='lines'then
+    local prefix,suffix
+    if type(key)=='string'then prefix,suffix=key:match('^(.*):(%d+)$')end
+    local position=tonumber(suffix)
+    if position and position<=2147483647 and tostring(position)==suffix then
+      return 'progress/'..field..'/'..prefix..':'..math.floor(position/2048)
+    end
+  end
+  return 'progress'
+end
+function M.split(progress)
+  local shards={progress={read={},lines={}}}
+  for field,values in pairs(progress)do
+    if (field=='read'or field=='lines')and type(values)=='table'then
+      for key,value in pairs(values)do
+        local name=M.shard(field,key)
+        local shard=shards[name]or{};shards[name]=shard
+        shard[field]=shard[field]or{};shard[field][key]=value
+      end
+    else shards.progress[field]=values end
+  end
+  return shards
+end
+function M.merge(progress,shard)
+  for field,values in pairs(shard)do
+    if field=='read'or field=='lines'then
+      progress[field]=progress[field]or{}
+      for key,value in pairs(values)do progress[field][key]=value end
+    else progress[field]=values end
+  end
+end
+-- Bundle up to sixteen native bitmap leaves per immutable object. Updating
+-- a leaf repacks only that leaf; sibling leaves retain their encoded bitmaps.
+function M.pages(shards)
+  local pages={progress=M.pack(shards.progress)}
+  local names={};for name in pairs(shards)do if name~='progress'then names[#names+1]=name end end
+  table.sort(names)
+  local locations={}
+  for i,name in ipairs(names)do
+    local page='progress/page/'..math.floor((i-1)/16)
+    pages[page]=pages[page]or{format='MajiroProgressPage',schema=1,shards={}}
+    pages[page].shards[name]=M.pack(shards[name]);locations[name]=page
+  end
+  return pages,locations
+end
+-- Keep transient dirty sets in closures: checkpoints must not serialize them.
+function M.track(state)
+  local changes={}
+  function state.persist_changed(field)
+    state.persist_dirty=true
+    if field then changes[field]=true else changes.all=true end
+  end
+  function state.progress_changed(field,key,value)
+    local marks=state.progress[field]
+    if marks[key]==value then return false end
+    marks[key]=value;state.persist_dirty=true
+    changes.progress=changes.progress or{}
+    changes.progress[field]=changes.progress[field]or{}
+    changes.progress[field][key]=true
+    return true
+  end
+  return {pending=function()return changes end,
+    reset=function()changes={};state.persist_dirty=false end}
+end
 function M.pack(progress)
   local result={format='MajiroProgressBits',schema=1,other={},bits={},extra={}}
   for field,value in pairs(progress)do
@@ -29,6 +96,17 @@ function M.pack(progress)
   return result
 end
 function M.unpack(value)
+  if value.format=='MajiroProgressPage'then
+    assert(value.schema==1 and type(value.shards)=='table','invalid progress page')
+    local out={};local count=0
+    for name,shard in pairs(value.shards)do
+      count=count+1
+      assert(count<=16 and type(name)=='string'and name:sub(1,15)=='progress/lines/'and
+        shard.format=='MajiroProgressBits','invalid progress page leaf')
+      M.merge(out,M.unpack(shard))
+    end
+    return out
+  end
   if value.format~='MajiroProgressBits'then return value end
   assert(value.schema==1 and type(value.other)=='table'and type(value.bits)=='table','invalid progress bitmap')
   local result={};for field,data in pairs(value.other)do result[field]=data end

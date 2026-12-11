@@ -179,7 +179,7 @@ def main():
       assert(s.screen.zoom_extent==nil and s.active_ui_script==nil and next(s.tiles.memory)==nil)
     end""")(state)
     assert state["progress"]["lines"][script.sha256+":"+str(marked_text[0])]
-    assert state["progress"]["read"][member.name+":"+str(marked_text[1])]
+    assert state["progress"]["read"][member.name+":"+str(marked_text[1])] is None
     system["providers"]["$do_save"](vm,lua.table_from([1]))
     vm["step"](vm);vm["step"](vm)
     assert vm["status"]=="finished"

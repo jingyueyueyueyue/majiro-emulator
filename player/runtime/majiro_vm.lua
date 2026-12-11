@@ -570,7 +570,7 @@ function VM:load(name)
   self.script_names[script.name:lower()]=script.name
   self.load_order[#self.load_order+1]=script.name
   if source.evictable then self.section_script_count=self.section_script_count+1 end
-  if self.script_loaded then self.script_loaded(script.name)end
+  if self.script_loaded then self.script_loaded(script.name,script)end
   return script
 end
 function VM:function_entry(script,pc)
@@ -1256,6 +1256,7 @@ function VM:step()
     local element=decoded.element
     local flags=self:flags(row[3])
     local bank,key,t,array=slot(self,flags,row[4],row[5],element)
+    local previous=bank[key]
     local value,source_type=self:pop_typed()
     local source_value=value
     local operation=decoded.store_operation
@@ -1288,7 +1289,7 @@ function VM:step()
     end
     bank[key]=value
     if array then array.revision=(array.revision or 0)+1 end
-    if flags.scope==0 and self.persistent_changed then self.persistent_changed()end
+    if flags.scope==0 and previous~=value and self.persistent_changed then self.persistent_changed()end
     local discard=decoded.discard
     if not discard then self:push(expression,source_type) end
   elseif name=='notl' then self:push(bool(not truth(self:pop())))

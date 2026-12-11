@@ -300,7 +300,9 @@ function M.install(define,state,options)
   define('$get_variable_nowarn$',function(vm,args)return string_variable(vm,args,false)end)
   define('$set_variable',function(vm,args)
     assert(#args==2);local bank,key=variable(vm,args[1]);bank[key]=args[2]
-    if args[1]:sub(1,1)=='#'then state.persist_dirty=true end
+    if args[1]:sub(1,1)=='#'then
+      if state.persist_changed then state.persist_changed('persistent_globals')else state.persist_dirty=true end
+    end
     return 0
   end)
   define('$itoa$',function(vm,args)assert(#args==1);return string.format('%.0f',args[1])end)
