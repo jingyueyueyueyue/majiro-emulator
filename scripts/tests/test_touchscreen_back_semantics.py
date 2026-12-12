@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 
+from test_audio_preparation_cleanup import method
+
 ROOT = Path(__file__).resolve().parents[2]
 
 HARNESS = r"""package org.majiro.player;
@@ -66,6 +68,9 @@ public class TouchscreenBackTest {
   check(GameBridge.backs==3&&game.finishes==0,"predictive back uses original input");
   game.sendGameKey(27);check(GameTouchKeys.consume()==2,"drawer Escape retains original key code");
   game.sendGameKey(13);check(GameTouchKeys.consume()==1,"drawer confirmation uses Enter");
+  GameBridge.inspectWake=true;game.sendGameKey(34);
+  check(GameBridge.keyOnWake==128&&GameTouchKeys.consume()==0,"key is available before the host wakes");
+  GameBridge.inspectWake=false;
   game.openWindowMenu(3);check(GameWindowCommands.consume()==3,"drawer save uses original window command");
   Looper.ui=false;game.requestGameBack();
   check(game.queue.size()==1&&GameBridge.backs==3,"off-thread back marshalled to UI");
@@ -115,6 +120,7 @@ def read_stubs(path: Path) -> dict[str, str]:
 
 
 def run(root: Path, evidence: Path) -> dict:
+    bridge = (root / "player/android/src/org/majiro/player/GameBridge.java").read_text(encoding="utf8")
     stubs = read_stubs(root / "scripts/tests/test_android_exit_lifecycle.py")
     stubs.pop("org/majiro/player/ExitLifecycleTest.java")
     stubs["org/majiro/player/GameBridge.java"] = """package org.majiro.player;public class GameBridge{
@@ -126,9 +132,12 @@ def run(root: Path, evidence: Path) -> dict:
  public static void cancelPendingMedia(){cancelledMedia++;}
  public static void requestOriginalMenu(){backs++;}
  public static void requestPresentationRedraw(){}
- public static void requestGameKey(int key){GameTouchKeys.request(key);}
+ static boolean inspectWake;
+ static int keyOnWake;
+ static void wakeGame(){if(inspectWake)keyOnWake=GameTouchKeys.consume();}
+ REQUEST_GAME_KEY
  public static void requestWindowMenu(int command){GameWindowCommands.request(command);}
-}"""
+}""".replace("REQUEST_GAME_KEY", method(bridge, "public static void requestGameKey("))
     stubs["org/majiro/player/GameSettingsOverlay.java"] = """package org.majiro.player;
 public class GameSettingsOverlay{
  public static boolean dismissNext;
@@ -166,13 +175,11 @@ public class GameSettingsOverlay{
             raise RuntimeError(f"{name} failed; see {evidence}")
         results[name] = completed.stdout.decode("utf8", errors="replace").strip()
     overlay = (root / "player/android/src/org/majiro/player/GameSettingsOverlay.java").read_text(encoding="utf8")
-    bridge = (root / "player/android/src/org/majiro/player/GameBridge.java").read_text(encoding="utf8")
     host = (root / "player/android/game_host.cpp").read_text(encoding="utf8")
     assert 'row(panel,"返回上一层（右键）",()->{dismiss();activity.openOriginalMenu();});' in overlay
     assert 'activity.sendGameKey(27);' in overlay
     assert 'activity.sendGameKey(13);' in overlay and 'activity.requestExit();' in overlay
     assert 'activity.sendGameKey(33);' in overlay and 'activity.sendGameKey(34);' in overlay
-    assert "public static void requestGameKey(int key){GameTouchKeys.request(key);}" in bridge
     assert "GameTouchKeys.reset();" in bridge
     assert 'const int virtual_keys[]={13,27,37,38,39,40,33,34};' in host
     assert 'case SDLK_PAGEUP:code=33;break;case SDLK_PAGEDOWN:code=34;break;' in host

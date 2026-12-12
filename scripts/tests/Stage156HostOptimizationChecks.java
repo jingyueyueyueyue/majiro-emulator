@@ -77,33 +77,38 @@ public final class Stage156HostOptimizationChecks {
         check(one!=two&&Arrays.equals(one,two),"EngineInput memo result contract");
     }
 
+    private static GlyphCache.Key key(Object face, String text) {
+        return new GlyphCache.Key(face, false, 20, 4, new int[]{10}, text, false);
+    }
+
     private static void glyphs(){
-        Object face=new Object(),other=new Object();
-        GlyphCache cache=new GlyphCache(4,4096);
-        int[] mask={2,1,10,20};
-        cache.putGlyph(face,20,4,'A',mask);
-        check(cache.getGlyph(face,20,4,'A')==mask,"glyph cache hit");
-        check(cache.getGlyph(other,20,4,'A')==null&&cache.getGlyph(face,21,4,'A')==null
-            &&cache.getGlyph(face,20,1,'A')==null&&cache.getGlyph(face,20,4,'B')==null,"glyph key isolation");
-        int[] line=GlyphCache.composeLine(2,1,1,new int[]{0,1},new int[]{0,0},
-            new int[][]{{1,1,128},{1,1,64}});
-        check(Arrays.equals(line,new int[]{2,1,128,64}),"whole-line mask composition");
-        int[] overlap=GlyphCache.composeLine(1,1,1,new int[]{0,0},new int[]{0,0},
-            new int[][]{{1,1,64},{1,1,128}});
-        check(overlap[2]==160,"source-over composition");
-        int[] sampled=GlyphCache.composeLine(1,1,2,new int[]{0},new int[]{0},
-            new int[][]{{2,2,0,64,128,255}});
-        check(sampled[2]==112,"single final downsampling pass");
-        cache.put(face,"legacy",new int[]{1,1,7});
-        check(cache.get(face,"legacy")!=null,"legacy line API retained");
-        for(int i=0;i<20;++i)cache.putGlyph(face,20,4,1000+i,new int[]{1,1,i});
-        check(cache.size()<=4&&cache.bytes()<=4096,"shared line/glyph LRU bounds");
-        GlyphCache legacy=new GlyphCache(2,36);
-        int[] pixels={1,2,3};Object one=new Object();
-        legacy.put(one,"a",pixels);legacy.put(one,"b",pixels);
-        check(legacy.bytes()==28&&legacy.size()==2,"legacy byte accounting");
-        legacy.get(one,"a");legacy.put(one,"c",pixels);
-        check(legacy.get(one,"b")==null&&legacy.get(one,"a")==pixels,"legacy LRU behavior");
+        Object face=new Object();
+        GlyphCache cache=new GlyphCache(2,36);
+        int[] steps={10};
+        GlyphCache.Key first=new GlyphCache.Key(face,false,20,4,steps,"a",false);
+        byte[] mask=GlyphScratch.mask(2,1);
+        GlyphScratch.downsample(new byte[]{10,(byte)255,99},3,2,1,1,mask);
+        check(Arrays.equals(GlyphScratch.expand(mask),new int[]{2,1,10,255}),"unsigned mask plus row padding");
+        cache.put(first,mask);
+        steps[0]=11;
+        check(cache.get(key(face,"a"))==mask,"cached advances belong to the cache");
+        check(cache.get(key(new Object(),"a"))==null,"typeface isolation");
+        check(cache.get(new GlyphCache.Key(face,true,20,4,new int[]{10},"a",false))==null,"locale isolation");
+        check(cache.get(new GlyphCache.Key(face,false,21,4,new int[]{10},"a",false))==null,"height isolation");
+        check(cache.get(new GlyphCache.Key(face,false,20,1,new int[]{10},"a",false))==null,"quality isolation");
+        check(cache.get(new GlyphCache.Key(face,false,20,4,steps,"a",false))==null,"advance isolation");
+        cache.put(key(face,"b"),mask);
+        check(cache.bytes()==32&&cache.size()==2,"mask and layout memory accounting");
+        cache.get(first);cache.put(key(face,"c"),mask);
+        check(cache.get(key(face,"b"))==null&&cache.get(first)==mask,"LRU eviction");
+        cache.put(first,GlyphScratch.mask(10,1));
+        check(cache.size()==1&&cache.bytes()==24,"replacement budget");
+        cache.put(key(face,"d"),new byte[100]);
+        check(cache.size()==1&&cache.bytes()==24,"oversized line evicted a useful mask");
+        byte[] sampled=GlyphScratch.mask(1,1);
+        GlyphScratch.downsample(new byte[]{0,64,0,0,(byte)128,(byte)255,0,0},4,1,1,2,sampled);
+        check(GlyphScratch.expand(sampled)[2]==112,"single final downsampling pass");
+        cache.clear();check(cache.bytes()==0&&cache.size()==0,"cache reset");
     }
 
     private static void saveChunks(File root)throws Exception{

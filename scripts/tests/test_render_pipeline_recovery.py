@@ -132,8 +132,27 @@ int main(){try{
  const std::vector<uint8_t> stale(48,7),video{201,14,39,255,72,200,53,255};
  const FrameView obsolete{4,3,&stale},movie{2,1,&video};
  const SDL_FRect rect{1,1,2,1},moved{0,2,2,1};
+ {
+  TextureCache screen;
+  const auto previous=scene(0);
+  auto next=previous;
+  screen.consumed();
+  require(!screen.changed_frame(4,3,previous,next)&&!screen.dirty(),"identical CPU client marked dirty");
+  next.back()^=1;
+  require(screen.changed_frame(4,3,previous,next)&&screen.dirty(),"last alpha byte ignored");
+  require(!screen.changed_frame(4,3,next,next)&&screen.dirty(),"duplicate lost pending refresh");
+  std::string error;
+  require(screen.upload(&renderer,4,3,next,"screen",error),"first fallback upload failed");
+  require(screen.get()->pixels==next,"fallback upload missed alpha change");
+  screen.changed();next.front()^=19;
+  require(screen.changed_frame(4,3,previous,next),"full invalidation skipped updated pixels");
+  require(screen.upload(&renderer,4,3,next,"screen",error)&&screen.get()->pixels==next,"full refresh incomplete");
+  screen.clear();
+ }
  auto list=make_list(0);const auto original=scene(0);
  require(p.submit_list(&renderer,list),"initial retained GPU list draws");
+ require(list.draws.size()==1&&list.draws.front().texture.rgba==p.retained_list().draws.front().texture.rgba,
+         "borrowed list lost its original texture");
  require(renderer.visible==original,"GPU scene equals independent reference pixels");
  const auto scene_hash=hash(renderer.visible);
  // Host movie(play) invalidates layout, while the screen CPU buffer may still
@@ -198,6 +217,31 @@ int main(){try{
  mailbox.submit([]{throw std::runtime_error("draw failure");});mailbox.acknowledge([&]{acknowledged=true;});
  try{mailbox.drain();require(false,"failed draw unexpectedly succeeded");}catch(const std::runtime_error&){}
  require(!acknowledged&&!mailbox.pending(),"failed draw does not acknowledge its receipt");
+ // A pending frame supersedes the retained image when the window returns.
+ // Multiple receipts must observe the new image before another swap.
+ for(auto event:{SDL_EVENT_RENDER_DEVICE_RESET,SDL_EVENT_RENDER_TARGETS_RESET,SDL_EVENT_DID_ENTER_FOREGROUND}){
+  mailbox.clear();
+  Presentation resume;SDL_Renderer window;
+  require(resume.submit_list(&window,make_list(4)),"establish pre-suspend scene");
+  const auto before=fake::presents;
+  int receipts=0;
+  mailbox.submit_latest([&]{require(false,"replaced frame reached restored window");});
+  const auto receipt=[&]{
+   require(window.visible==scene(6)&&fake::presents==before+1,"receipt before new output");
+   ++receipts;
+  };
+  mailbox.acknowledge(receipt);
+  mailbox.submit_latest([&]{require(resume.submit_list(&window,make_list(6)),"pending scene restore");});
+  mailbox.acknowledge(receipt);
+  require(resume.event(event)&&resume.needs_redraw()&&receipts==0,"invalidated output acknowledged early");
+  if(resume.needs_redraw())mailbox.drain();
+  require(resume.draw(&window,obsolete,{},true,false,rect),"post-recovery layout");
+  require(receipts==2&&fake::presents==before+1&&!resume.needs_redraw(),"restoration replayed stale scene");
+  resume.redraw();
+  require(resume.needs_redraw()&&resume.draw(&window,obsolete,{},true,false,rect),"window exposure redraw");
+  require(fake::presents==before+2&&window.visible==scene(6),"exposure altered scene");
+  resume.clear();
+ }
  p.clear();require(fake::allocations==fake::destroyed,"all production caches release textures");
  std::cout<<"{\"status\":\"passed\",\"checks\":"<<checks
   <<",\"gpu_failures_injected\":7,\"cpu_movie_failures_injected\":7,\"reset_transitions\":6"
@@ -231,16 +275,33 @@ def host_contracts() -> list[str]:
     guard = function(text, "int guarded(lua_State* state)")
     check(guard.index("frame_presenter.drain()") < guard.index("lua_pcall("),
           "queued frames drain before protected owner callbacks mutate host state")
+    suspend = text[text.index("else if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND)"):
+                   text.index("else if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND)")]
+    check(suspend.index("render_paused=true") < suspend.index("PLAYER_SUSPEND") and
+          guard.count("if(!render_paused)frame_presenter.drain()") == 2,
+          "suspend storage callbacks preserve the mailbox while the surface is unavailable")
+    check("if(display_ready||presentation.needs_redraw())frame_presenter.drain()" in text,
+          "window recovery consumes the staged frame before replaying the previous client")
+    check("if(!was_paused)frame_publication.trim_idle()" in text,
+          "only idle CPU frame slots are trimmed on entering background")
     schedule = function(text, "void schedule_presentation(")
     check("logic_executor->is_owner()" in schedule and "frame_presenter.drain();draw();return;" in schedule,
           "explicit PSP owner presentation draws synchronously")
     check("logic_executor->post(std::move(publish))" in schedule and "frame_presenter.submit" in schedule,
           "worker publication uses the bounded owner queue and ordered mailbox")
     install = function(text, "void install_pixels()")
+    cpu = install[install.index("auto publish_frame="):install.index("callbacks.present_frame=")]
+    check(cpu.index("presentation.screen.changed_frame") < cpu.index("screen_buffer.emplace") <
+          cpu.index("if(!changed&&!client_resized)") < cpu.index("presentation.software()"),
+          "pixel equality is evaluated against the old lease before adopting an identical shared client")
+    check("presentation.needs_redraw()" in cpu[:cpu.index("presentation.software()")],
+          "identical CPU pixels respect pending window redraws")
     gpu = install[install.index("callbacks.display_list="):install.index("callbacks.png =")]
-    check("presentation.retain_list(list)" in gpu and "presentation.fallback_list()" in gpu,
+    check("presentation.retain_list(std::move(snapshot))" in gpu and
+          "presentation.submit_list(renderer,std::move(snapshot)" in gpu and "presentation.fallback_list()" in gpu,
           "accepted immutable GPU lists survive submit failures")
-    check("majiro::render::materialize(list)" in gpu and "refresh_movie_frame(true)" in gpu,
+    check("const auto& scene=presentation.retained_list()" in gpu and
+          "majiro::render::materialize(scene)" in gpu and "refresh_movie_frame(true)" in gpu,
           "shared video failure restores the accepted scene and requests CPU movie pixels")
     check("pixels::command(" not in gpu and "force_cpu_backend=true" in gpu,
           "parallel GPU recovery does not mutate live portable pages")

@@ -50,7 +50,7 @@ def run():
            "scripts/opcodes.lua":"return {}","scripts/syscall_names.lua":"return {}",
            "runtime/majiro_text_resources.lua":player_path("runtime/majiro_text_resources.lua").read_text(encoding="utf8"),
            "runtime/majiro_codec.lua":"return {}",
-           "runtime/majiro_store.lua":"return {new=function()return {load_index=function()return {}end}end}"}
+           "runtime/majiro_store.lua":"return {new=function()return {load_profile=function()return {}end}end}"}
     host["asset_text"]=lambda path:paths.get(path)or player_path(path).read_text(encoding="utf8")
     host["game_text"]=lambda path:None
     text_events=[]

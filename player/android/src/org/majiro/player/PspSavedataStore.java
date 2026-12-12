@@ -5,12 +5,13 @@ import java.io.FileDescriptor;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import android.system.Os;
@@ -21,9 +22,18 @@ final class PspSavedataStore {
     private final File games,current;
     private final Map<String,String> titles;
     private final HashMap<String,Entry> entries=new HashMap<>();
+    // A catalog can span many games. Retain at most 1 MiB of verified index bytes.
+    private static final int MAX_CACHED_INDEXES=16;
+    private static final int MAX_CACHED_INDEX_BYTES=64*1024;
+    private final Map<String,byte[]> indexBytes=new LinkedHashMap<String,byte[]>(16,0.75f,true){
+        @Override protected boolean removeEldestEntry(Map.Entry<String,byte[]> eldest){
+            return size()>MAX_CACHED_INDEXES;
+        }
+    };
     private long generation;
-    private static final String INDEX="index(?:_[0-9a-f]{64})?\\.mjs";
-    private static final String OBJECT="(?:[0-9a-f]{64}\\.mjb|thumb_[A-Za-z0-9_-]{1,100}\\.png)";
+    private static final Pattern GAME_ROOT=Pattern.compile("[0-9a-f]{24}");
+    private static final Pattern INDEX=Pattern.compile("index(?:_[0-9a-f]{64})?\\.mjs");
+    private static final Pattern OBJECT=Pattern.compile("(?:[0-9a-f]{64}\\.mjb|thumb_[A-Za-z0-9_-]{1,100}\\.png)");
     private static final class Entry {
         final File root,index;final String digest;
         Entry(File root,File index,String digest){this.root=root;this.index=index;this.digest=digest;}
@@ -32,9 +42,8 @@ final class PspSavedataStore {
         this.games=games.getCanonicalFile();this.current=current.getCanonicalFile();this.titles=new HashMap<>(titles);
         if(!this.games.isDirectory())throw new IOException("target save namespace is unavailable");
     }
-    private static String hash(byte[] data)throws Exception{
-        StringBuilder text=new StringBuilder();for(byte value:MessageDigest.getInstance("SHA-256").digest(data))
-            text.append(String.format(java.util.Locale.ROOT,"%02x",value&255));return text.toString();
+    private void rememberIndex(String digest,byte[] data){
+        if(data.length<=MAX_CACHED_INDEX_BYTES)indexBytes.put(digest,data);
     }
     private static byte[] read(File file)throws Exception{
         if(!file.isFile()||file.length()>32L*1024*1024)throw new IOException("save file missing or oversized");
@@ -45,7 +54,7 @@ final class PspSavedataStore {
         if(!path.getParentFile().equals(root))throw new IOException("save file escaped its root");return path;
     }
     private static File[] indexes(File root)throws Exception{
-        File[] list=root.listFiles(file->file.isFile()&&file.getName().matches(INDEX));
+        File[] list=root.listFiles(file->file.isFile()&&INDEX.matcher(file.getName()).matches());
         if(list==null)throw new IOException("cannot enumerate target save directory");
         Arrays.sort(list,(a,b)->a.getName().compareTo(b.getName()));
         if(list.length>256)throw new IOException("too many target save partitions");return list;
@@ -55,9 +64,9 @@ final class PspSavedataStore {
         try{Os.fsync(fd);}finally{Os.close(fd);}
     }
     synchronized String catalog()throws Exception{
-        entries.clear();generation++;
+        entries.clear();indexBytes.clear();generation++;
         JSONArray result=new JSONArray();
-        File[] roots=games.listFiles(file->file.isDirectory()&&file.getName().matches("[0-9a-f]{24}"));
+        File[] roots=games.listFiles(file->file.isDirectory()&&GAME_ROOT.matcher(file.getName()).matches());
         if(roots==null)throw new IOException("cannot enumerate target namespace");
         Arrays.sort(roots,(a,b)->a.getName().compareTo(b.getName()));
         if(roots.length>512)throw new IOException("too many target game roots");
@@ -68,7 +77,11 @@ final class PspSavedataStore {
                 File root=variant==0?base:child(base,"original");
                 if(!root.isDirectory())continue;
                 for(File file:indexes(root)){
-                    File index=child(root,file.getName());String digest=hash(read(index));
+                    File index=child(root,file.getName());
+                    byte[] data=read(index);
+                    String digest=SaveChunkIO.sha256(data);
+                    // The caller consumes rows in catalog order. Seed the first batch.
+                    if(indexBytes.size()<MAX_CACHED_INDEXES)rememberIndex(digest,data);
                     String token=generation+"-"+entries.size();entries.put(token,new Entry(root,index,digest));
                     result.put(new JSONObject().put("id",token).put("game",base.getName())
                         .put("title",titles.containsKey(base.getName())?titles.get(base.getName()):base.getName())
@@ -81,32 +94,50 @@ final class PspSavedataStore {
         return new JSONObject().put("schema",1).put("scope","target-namespace-all-partitions")
             .put("generation",generation).put("entries",result).toString();
     }
-    private Entry entry(String token)throws Exception{
-        Entry entry=entries.get(token);if(entry==null)throw new IOException("stale savedata list token");
-        if(!entry.index.isFile()||!hash(read(entry.index)).equals(entry.digest))
-            throw new IOException("savedata changed after list snapshot");return entry;
+    private Entry entry(String token)throws IOException{
+        Entry entry=entries.get(token);
+        if(entry==null)throw new IOException("stale savedata list token");
+        return entry;
+    }
+    private byte[] checkedIndex(Entry entry)throws Exception{
+        if(!entry.index.isFile())throw new IOException("savedata changed after list snapshot");
+        // Always read the live file. A replacement can preserve its size and timestamp.
+        byte[] data=read(entry.index);
+        byte[] snapshot=indexBytes.get(entry.digest);
+        boolean matches=snapshot!=null ? Arrays.equals(snapshot,data) : SaveChunkIO.sha256(data).equals(entry.digest);
+        if(!matches)throw new IOException("savedata changed after list snapshot");
+        if(snapshot==null)rememberIndex(entry.digest,data);
+        return data;
     }
     synchronized String read(String token,String name)throws Exception{
         Entry entry=entry(token);
-        if(!name.matches(INDEX)&&!name.matches(OBJECT))throw new IOException("invalid target save filename");
-        return new String(read(child(entry.root,name)),StandardCharsets.UTF_8);
+        byte[] index=checkedIndex(entry);
+        if(!INDEX.matcher(name).matches()&&!OBJECT.matcher(name).matches())
+            throw new IOException("invalid target save filename");
+        File file=child(entry.root,name);
+        return new String(file.equals(entry.index) ? index : read(file),StandardCharsets.UTF_8);
     }
     synchronized String delete(String encoded)throws Exception{
         JSONObject request=new JSONObject(encoded);Entry selected=entry(request.getString("id"));
+        checkedIndex(selected);
         if(!selected.digest.equals(request.getString("fingerprint")))throw new IOException("savedata fingerprint mismatch");
         HashMap<String,String> expected=new HashMap<>();JSONArray snapshots=request.getJSONArray("indexes");
         for(int n=0;n<snapshots.length();n++){
             JSONObject row=snapshots.getJSONObject(n);String name=row.getString("name");
-            if(!name.matches(INDEX)||expected.put(name,row.getString("fingerprint"))!=null)
+            if(!INDEX.matcher(name).matches()||expected.put(name,row.getString("fingerprint"))!=null)
                 throw new IOException("invalid savedata partition snapshot");
         }
         File[] existing=indexes(selected.root);
         if(existing.length!=expected.size())throw new IOException("save partitions changed after snapshot");
-        for(File index:existing)if(!hash(read(child(selected.root,index.getName()))).equals(expected.get(index.getName())))
-            throw new IOException("save partition changed after snapshot");
+        for(File index:existing){
+            String name=index.getName();
+            if(!SaveChunkIO.sha256(read(child(selected.root,name))).equals(expected.get(name)))
+                throw new IOException("save partition changed after snapshot");
+        }
         ArrayList<File> garbage=new ArrayList<>();JSONArray collect=request.getJSONArray("collect");
         for(int n=0;n<collect.length();n++){
-            String name=collect.getString(n);if(!name.matches(OBJECT))throw new IOException("invalid unused save object");
+            String name=collect.getString(n);
+            if(!OBJECT.matcher(name).matches())throw new IOException("invalid unused save object");
             garbage.add(child(selected.root,name));
         }
         File tomb=child(selected.root,"psp-delete-"+UUID.randomUUID()+".retired");
@@ -126,7 +157,7 @@ final class PspSavedataStore {
             sync(selected.root);
         }catch(Exception failure){error=failure.toString();}
         // Every entry token is consumed, including errors; caller must refresh.
-        entries.clear();
+        entries.clear();indexBytes.clear();
         return new JSONObject().put("removed",removed).put("error",error).put("bytes",bytes)
             .put("current_root",selected.root.equals(current)).put("index",selected.index.getName()).toString();
     }

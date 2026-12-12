@@ -99,6 +99,61 @@ static bool present_rgba_owned(int width,int height,std::vector<uint8_t>& rgba,
         return host.present_owned_frame(width,height,rgba,comparable);
     return present_rgba(width,height,rgba,path,comparable);
 }
+
+static void blend_text_row(uint8_t* pixels, uint8_t* mask, const uint8_t* coverage,
+                           int count, const std::array<uint8_t,3>& rgb) {
+    for (int i = 0; i < count; ++i) {
+        const unsigned alpha = coverage[i];
+        if (!alpha) continue;
+        auto* pixel = pixels + i * 4;
+        const unsigned inverse = 255 - alpha;
+        if (mask) {
+            auto* reverse = mask + i * 4;
+            const unsigned retained = (255 - reverse[0]) * inverse;
+            const unsigned out = alpha + (retained + 127) / 255;
+            // Keep both original rounding steps. Nonzero coverage guarantees out > 0.
+            for (int c = 0; c < 3; ++c) {
+                pixel[c] = uint8_t((rgb[c] * alpha + (pixel[c] * retained + 127) / 255 + out / 2) / out);
+                reverse[c] = uint8_t(255 - out);
+            }
+        } else {
+            for (int c = 0; c < 3; ++c)
+                pixel[c] = uint8_t((pixel[c] * inverse + rgb[c] * alpha + 127) / 255);
+        }
+        pixel[3] = 255;
+    }
+}
+
+static void composite_text(Page& page, const GlyphRaster& raster, int64_t x, int64_t y,
+                           int offset_x, int offset_y, uint32_t color,
+                           const std::vector<majiro::TextShadow>& effects) {
+    const int64_t width = raster.width, height = raster.height;
+    // Test intersection before adding alignment to an arbitrary signed 64-bit origin.
+    if (x <= -width - offset_x || x >= int64_t(page.w) - offset_x ||
+        y <= -height - offset_y || y >= int64_t(page.h) - offset_y) return;
+    x += offset_x;
+    y += offset_y;
+    auto* mask = page.antidata ? get(page.antidata).rgba.data() : nullptr;
+    const auto paint = [&](const majiro::TextShadow& layer) {
+        // Destination coordinates relative to the original cell. A shadow
+        // can move off-page ink into view, but cannot paint outside the cell.
+        const auto left = std::max({int64_t(0), -x, int64_t(layer.x)});
+        const auto top = std::max({int64_t(0), -y, int64_t(layer.y)});
+        const auto right = std::min({width, page.w - x, width + layer.x});
+        const auto bottom = std::min({height, page.h - y, height + layer.y});
+        if (left >= right || top >= bottom) return;
+        const std::array<uint8_t,3> rgb{uint8_t(layer.color), uint8_t(layer.color >> 8), uint8_t(layer.color >> 16)};
+        for (auto row = top; row < bottom; ++row) {
+            const size_t source = size_t(row - layer.y) * raster.width + size_t(left - layer.x);
+            const size_t target = (size_t(y + row) * page.w + size_t(x + left)) * 4;
+            blend_text_row(page.rgba.data() + target, mask ? mask + target : nullptr,
+                           raster.alpha.data() + source, int(right - left), rgb);
+        }
+    };
+    for (const auto& effect : effects) paint(effect);
+    paint({0, 0, color});
+}
+
 namespace { static void gpu_software_write(const std::string& operation,const std::string& request,
     const int64_t* typed,size_t count); }
 static std::string run(const std::string& request,const int64_t* typed=nullptr,size_t typed_count=0) {
@@ -140,22 +195,23 @@ static std::string run(const std::string& request,const int64_t* typed=nullptr,s
         return host.platform(request);
     /*BASIC_OPERATIONS*/
     if (op == "glyphs" || op == "text") {
+        const bool boxed = op == "text";
         int id, height, half, boxw = 0, boxh = 0, align = -1;
         int64_t x,y;
-        uint32_t color, shadow = 0;
-        if (op == "glyphs")
+        uint32_t color, shadow = 0xffffffffu;
+        if (!boxed)
             require(bool(in >> id >> x >> y >> height >> half >> color >> shadow), "glyph arguments");
         else
             require(bool(in >> id >> x >> y >> height >> half >> color >> boxw >> boxh >> align),
                     "text arguments");
         auto& page = get(id);
         require(page.depth == 32 && height > 0 && height <= 256
-                && half >= (op == "glyphs" ? 1 : 0) && half <= 256,
+                && half >= (boxed ? 0 : 1) && half <= 256,
                 "text page/font bounds");
         std::string face, advances, message;
         std::getline(in, face); std::getline(in, face);
         std::vector<int> dx;
-        if (op == "glyphs") {
+        if (!boxed) {
             std::getline(in, advances);
             std::istringstream values(advances); int step;
             while (values >> step) {
@@ -163,41 +219,16 @@ static std::string run(const std::string& request,const int64_t* typed=nullptr,s
             }
         } else dx = {half, boxw, boxh, align};
         std::getline(in, message, '\0');
-        auto raster = host.glyphs(face, height, dx, message, op == "text");
+        auto raster = host.glyphs(face, height, dx, message, boxed);
         require(raster.width > 0 && raster.height > 0
-                && raster.alpha.size() == size_t(raster.width) * raster.height, "invalid glyph raster");
-        if (op == "text" && boxw > 0) {
-            if (align == 0) x += (boxw - raster.width) / 2;
-            else if (align == -2) x += boxw - raster.width;
+                && raster.alpha.size() == uint64_t(raster.width) * raster.height, "invalid glyph raster");
+        int offset_x = 0;
+        if (boxw > 0) {
+            if (align == 0) offset_x = (boxw - raster.width) / 2;
+            else if (align == -2) offset_x = boxw - raster.width;
         }
-        if (op == "text" && boxh > 0) y += (boxh - raster.height) / 2;
-        auto paint = [&](int xx, int yy, unsigned alpha, uint32_t rgb) {
-            int64_t px = x + xx, py = y + yy;
-            if (!alpha || px < 0 || py < 0 || px >= page.w || py >= page.h||
-                (op=="glyphs"&&(px<x||py<y||px>=x+raster.width||py>=y+raster.height)))return;
-            size_t at = (size_t(py) * page.w + px) * 4;
-            if (page.antidata) {
-                auto& mask = get(page.antidata);
-                unsigned previous = 255 - mask.rgba[at];
-                unsigned out = alpha + (previous * (255 - alpha) + 127) / 255;
-                for (unsigned c = 0; c < 3; ++c) {
-                    page.rgba[at + c] = uint8_t((unsigned((rgb >> (c * 8)) & 255) * alpha
-                        + (page.rgba[at + c] * previous * (255 - alpha) + 127) / 255 + out / 2)
-                        / std::max(1u, out));
-                    mask.rgba[at + c] = uint8_t(255 - out);
-                }
-            } else for (unsigned c = 0; c < 3; ++c)
-                page.rgba[at + c] = uint8_t((page.rgba[at + c] * (255 - alpha)
-                    + ((rgb >> (c * 8)) & 255) * alpha + 127) / 255);
-            page.rgba[at + 3] = 255;
-        };
-        if(op=="glyphs")for(const auto& effect:majiro::text_shadow(height,shadow))
-            for(int yy=0;yy<raster.height;++yy)for(int xx=0;xx<raster.width;++xx)
-                paint(xx+effect.x,yy+effect.y,
-                    raster.alpha[size_t(yy)*raster.width+xx],effect.color);
-        for (int yy = 0; yy < raster.height; ++yy)
-            for (int xx = 0; xx < raster.width; ++xx)
-                paint(xx, yy, raster.alpha[size_t(yy) * raster.width + xx], color);
+        const int offset_y = boxh > 0 ? (boxh - raster.height) / 2 : 0;
+        composite_text(page, raster, x, y, offset_x, offset_y, color, majiro::text_shadow(height, shadow));
         return "OK " + std::to_string(raster.width) + " " + std::to_string(raster.height);
     }
     if (op == "png") {
@@ -209,6 +240,7 @@ static std::string run(const std::string& request,const int64_t* typed=nullptr,s
 void display_lists(bool enabled){gpu_flush();gpu_enabled=enabled;gpu_sources.clear();gpu_source_bytes=0;gpu_glyph_atlas.reset();}
 void install(Host callbacks) {
     gpu_pages.clear();gpu_sources.clear();gpu_upload_origins.clear();gpu_source_bytes=0;gpu_glyph_atlas.reset();gpu_enabled=false;
+    shared_view_sink=std::move(callbacks.present_shared_view);
     host = std::move(callbacks); pages.clear();checkpoint_pages.clear();checkpoint_active=false;
     saved_pages.clear();staged_saved_pages.reset();
     reset_presentation();screen_view.reset();

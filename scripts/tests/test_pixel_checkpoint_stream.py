@@ -205,6 +205,9 @@ def run():
                 fingerprints+=1
                 return digest(data)
             options['graphics']=counted_graphics;store['digest']=counted_digest
+            def unnecessary_thumbnail_hash(*args):
+                raise AssertionError('hashed a thumbnail key for a slot without a thumbnail')
+            store['object_key']=unnecessary_thumbnail_hash
             assert call('$do_save',1)==0
             assert stream(native)[0]==live,'verification did not restore the live graphics'
             assert resets==(1 if single_replay else 2)
@@ -249,6 +252,9 @@ def run():
                 packet=store['codec']['decode'](store['get'](store,record['snapshot']))
                 assert packet['progress_format']==1 and packet['state']['missing_picture_queries']is None
                 assert system['saves']['stats']()['upgraded_slots']==1
+                if deferred:
+                    assert fingerprints==0, 'native migration hashed exported pixels'
+                    assert stream(native, 'checkpoint_export_saved')[0]==expected
             native=Pixels(initialize_font=False)
             fresh,loaded,vm2,load,loaded_store=fixture(kind,native,files,asset)
             load('$do_load',1)
@@ -262,6 +268,7 @@ def run():
                     'graphics_commands':len(commands)}
         resource_rows=[resource_roundtrip(kind)for kind in('lua51','luajit21')]
         resource_rows.append(resource_roundtrip('lua51',migrate=True))
+        resource_rows.append(resource_roundtrip('luajit21',migrate=True,deferred=True))
         resource_rows.append(resource_roundtrip('luajit21',mutate=True))
         resource_rows.append(resource_roundtrip('luajit21',after_capture=True))
         resource_rows.append(resource_roundtrip('luajit21',single_replay=False))

@@ -260,6 +260,15 @@ majiro::render::Texture gpu_texture(int page,int slot=-1,int scale=0){
     if(bytes->size()<=limit){gpu_source_bytes+=bytes->size();gpu_sources.emplace(key,texture);}
     return texture;
 }
+// A render base and the initial destination of a deferred write both
+// start from raw page bytes. Only subsequent source draws need a mask.
+majiro::render::Draw gpu_base_draw(int page){
+    majiro::render::Draw draw;
+    draw.texture=gpu_texture(page);
+    draw.mode=get(page).drawmode;
+    draw.kind=majiro::render::Draw::copy;
+    return draw;
+}
 majiro::render::Draw gpu_source(int page,int slot=-1,int scale=0){
     majiro::render::Draw draw;draw.texture=gpu_texture(page,slot,scale);
     const auto& source=get(page);draw.source_alpha=source.alpha;draw.mode=source.drawmode;
@@ -284,9 +293,7 @@ DeferredPage& gpu_pending(int page,bool append_exact=false){
     if(!gpu_pages.count(page)){
         const auto& source=get(page);DeferredPage pending;
         pending.list={source.w,source.h,0,++gpu_revision,{}};
-        auto draw=gpu_source(page);draw.kind=majiro::render::Draw::copy;
-        draw.source_alpha=false;draw.mask={};
-        gpu_rectangle(pending,std::move(draw),0,0,source.w,source.h,0,0);
+        gpu_rectangle(pending,gpu_base_draw(page),0,0,source.w,source.h,0,0);
         gpu_pages.emplace(page,std::move(pending));
     }
     return gpu_pages.at(page);
@@ -635,10 +642,7 @@ std::optional<std::string> gpu_command(const std::string& request){
             if(found!=gpu_pages.end())list=found->second.list;
             else{
                 const auto& page=get(base);list={page.w,page.h,0,++gpu_revision,{}};
-                auto draw=gpu_source(base);draw.kind=majiro::render::Draw::copy;
-                // A render base starts from raw background bytes, without an
-                // attached mask conversion. Opaque export happens at the end.
-                draw.source_alpha=false;draw.mask={};
+                auto draw=gpu_base_draw(base);
                 majiro::render::unit_rectangle(draw,list.width,list.height,0,0,page.w,page.h,0,0);list.draws.push_back(std::move(draw));
             }
             while(valid&&std::getline(input,row)){

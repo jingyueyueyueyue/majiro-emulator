@@ -167,6 +167,7 @@ public final class MovieTextures {
         VideoSharedTexture shared;
         volatile boolean sharedMode;
         boolean sharedContextOwned;
+        boolean cachedProgram;
         int positionAttribute,textureAttribute,transformUniform,samplerUniform;
         volatile int width, height;
         volatile MovieFrame pixels;
@@ -319,8 +320,9 @@ public final class MovieTextures {
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,GLES20.GL_TEXTURE_MAG_FILTER,GLES20.GL_LINEAR);
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,GLES20.GL_TEXTURE_WRAP_S,GLES20.GL_CLAMP_TO_EDGE);
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,GLES20.GL_TEXTURE_WRAP_T,GLES20.GL_CLAMP_TO_EDGE);
-            MovieShaderCache.Program shaderProgram=sharedContextOwned?
-                MovieShaderCache.acquire(display,glContext):MovieShaderCache.compile();
+            final long epoch=sharedContextOwned?shared.shareEpoch():0;
+            MovieShaderCache.Program shaderProgram=MovieShaderCache.acquire(display,glContext,epoch);
+            cachedProgram=epoch!=0;
             program=shaderProgram.id;
             positionAttribute=shaderProgram.position;
             textureAttribute=shaderProgram.texture;
@@ -515,7 +517,7 @@ public final class MovieTextures {
                         catch(RuntimeException failure){cleanupFailure("movie framebuffer release failed",failure);}
                         try{if(cpuTexture!=0)GLES20.glDeleteTextures(1,new int[]{cpuTexture},0);}
                         catch(RuntimeException failure){cleanupFailure("movie CPU texture release failed",failure);}
-                        try{if(program!=0&&!sharedContextOwned)GLES20.glDeleteProgram(program);}
+                        try{if(program!=0&&!cachedProgram)GLES20.glDeleteProgram(program);}
                         catch(RuntimeException failure){cleanupFailure("movie GL program release failed",failure);}
                         try{if(textureId!=0)GLES20.glDeleteTextures(1,new int[]{textureId},0);}
                         catch(RuntimeException failure){cleanupFailure("movie GL texture release failed",failure);}

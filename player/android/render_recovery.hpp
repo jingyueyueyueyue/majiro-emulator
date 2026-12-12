@@ -73,6 +73,13 @@ public:
                        const std::vector<uint8_t>& next) {
         validate_rgba(width, height, next);
         if (previous.size() != next.size()) { changed(); return true; }
+        // Native GLES computes its own dirty regions against the resident
+        // texture. Until SDL has an updatable texture only equality matters.
+        if (!texture_ || width != width_ || height != height_ || (dirty_ && !region_count_)) {
+            if (previous == next) return false;
+            changed();
+            return true;
+        }
         const size_t pitch = size_t(width) * 4;
         auto same_row = [&](int y) {
             const size_t offset = size_t(y) * pitch;
@@ -83,8 +90,7 @@ public:
         while (top < bottom && same_row(top)) ++top;
         if (top == bottom) return false;
         while (bottom > top + 1 && same_row(bottom - 1)) --bottom;
-        if (!texture_ || width != width_ || height != height_) changed();
-        else if (!dirty_ || region_count_) {
+        {
             if (!dirty_) region_count_ = 0;
             // A broad effect should keep the inexpensive old band upload.
             // Inspect three rows before paying for sparse-region discovery.
@@ -204,17 +210,50 @@ class Presentation {
     std::optional<majiro::render::DisplayList> list_;
     std::vector<uint8_t> list_pixels_;
     bool list_cpu_fallback_ = false, list_on_screen_ = false;
+    bool list_needs_render_ = false;
     uint64_t software_revision_ = 0;
     bool native_failed_ = false;
+    bool draw_retained(SDL_Renderer* renderer){
+        ++attempts;
+        if(native_failed_||!resident.draw(renderer,*list_,last_error,!list_needs_render_)){
+            ++failures;list_cpu_fallback_=true;return false;
+        }
+        list_needs_render_=false;has_frame_=true;list_on_screen_=true;++presented;return true;
+    }
 public:
     ResidentDisplay resident;
     bool native_available()const{return !native_failed_;}
-    void software(){list_.reset();list_pixels_.clear();list_cpu_fallback_=false;list_on_screen_=false;++software_revision_;}
-    void retain_list(const majiro::render::DisplayList& list){
-        list_=list;list_pixels_.clear();list_cpu_fallback_=false;list_on_screen_=false;has_frame_=false;++software_revision_;
+    bool needs_redraw()const{return !has_frame_;}
+    void software(){
+        list_.reset();
+        // materialize() produces a new vector on the next fallback. Release
+        // the obsolete RGBA allocation when this scene is superseded.
+        std::vector<uint8_t>().swap(list_pixels_);
+        list_cpu_fallback_=false;list_on_screen_=false;list_needs_render_=false;
+        ++software_revision_;
     }
+    const majiro::render::DisplayList& retained_list()const{return list_.value();}
+    void retain_list(majiro::render::DisplayList list){
+        // The owner task already owns an immutable snapshot, including any
+        // scaled sampling tables. Move it into the recovery slot intact.
+        list_=std::move(list);
+        std::vector<uint8_t>().swap(list_pixels_);
+        list_cpu_fallback_=false;list_on_screen_=false;has_frame_=false;
+        ++software_revision_;
+        list_needs_render_=true;
+    }
+#if defined(__ANDROID__) || defined(MAJIRO_GLES3_TEST)
+    // A clear-background movie can replace the scene many times without
+    // sampling it. A subsequent overlay may need it before any new list.
+    bool prepare_shared_scene(SDL_Renderer* renderer,std::string& error){
+        if(!list_needs_render_)return true;
+        if(!resident.prepare_list(renderer,*list_,error))return false;
+        list_needs_render_=false;
+        return true;
+    }
+#endif
     void fallback_list(){list_cpu_fallback_=true;list_on_screen_=false;has_frame_=false;}
-    bool submit_list(SDL_Renderer* renderer,const majiro::render::DisplayList& list,bool reuse=false){
+    bool submit_list(SDL_Renderer* renderer,majiro::render::DisplayList list,bool reuse=false){
 #if defined(__ANDROID__) || defined(MAJIRO_GLES3_TEST)
         if(reuse&&!native_failed_&&has_frame_&&list_on_screen_&&list_&&
            majiro::render::same_display_inputs(*list_,list))return true;
@@ -223,10 +262,8 @@ public:
 #endif
         // Retain CPU-owned sources before touching EGL. Recovery can rebuild
         // the exact scene even if the context has already been lost.
-        if(!list_||&list!=&*list_)retain_list(list);
-        ++attempts;
-        if(native_failed_||!resident.draw(renderer,*list_,last_error)){++failures;list_cpu_fallback_=true;return false;}
-        has_frame_=true;list_on_screen_=true;++presented;return true;
+        retain_list(std::move(list));
+        return draw_retained(renderer);
     }
     TextureCache screen, movie;
     void (*cpu_present_timing)(uint64_t elapsed_us) = nullptr;
@@ -245,6 +282,7 @@ public:
         } else return false;
         screen.invalidate(); movie.invalidate();resident.invalidate();has_frame_=false;
         native_failed_=false;
+        list_needs_render_=list_.has_value();
         list_cpu_fallback_=true;
         return true;
     }
@@ -257,7 +295,7 @@ public:
               bool show_movie, const SDL_FRect& movie_rect) {
         if(list_&&show_scene&&!show_movie&&!list_cpu_fallback_){
             if(has_frame_&&list_on_screen_)return true;
-            if(submit_list(renderer,*list_))return true;
+            if(draw_retained(renderer))return true;
         }
         if(list_&&show_scene){
             if(list_pixels_.empty()){
@@ -266,24 +304,28 @@ public:
             }
             scene={list_->width,list_->height,&list_pixels_};
         }
-#if defined(__ANDROID__) || defined(MAJIRO_GLES3_TEST)
-        const bool native_layout=has_frame_&&!list_on_screen_&&show_scene_==show_scene&&show_movie_==show_movie
+        const bool same_layout=has_frame_&&!list_on_screen_&&show_scene_==show_scene&&show_movie_==show_movie
             &&scene_available_==scene.available()&&video_available_==video.available()
             &&(!show_movie||(movie_rect_.x==movie_rect.x&&movie_rect_.y==movie_rect.y
                 &&movie_rect_.w==movie_rect.w&&movie_rect_.h==movie_rect.h));
+        const auto record_swap=[&]{
+            has_frame_=true;list_on_screen_=false;show_scene_=show_scene;show_movie_=show_movie;
+            scene_available_=scene.available();video_available_=video.available();movie_rect_=movie_rect;
+            ++presented;
+        };
+#if defined(__ANDROID__) || defined(MAJIRO_GLES3_TEST)
         if(!native_failed_){
-            if(native_layout&&!screen.dirty()&&!movie.dirty())return true;
+            if(same_layout&&!screen.dirty()&&!movie.dirty())return true;
             ++attempts;
             const auto revision=(uint64_t(1)<<63)|software_revision_;
             if(resident.draw_cpu(renderer,scene.width,scene.height,show_scene&&scene.available()?scene.rgba:nullptr,
-                revision,show_movie&&video.available()?video.rgba:nullptr,video.width,video.height,movie_rect,last_error)){
-                has_frame_=true;list_on_screen_=false;show_scene_=show_scene;show_movie_=show_movie;
-                scene_available_=scene.available();video_available_=video.available();movie_rect_=movie_rect;
-                screen.consumed();movie.consumed();++presented;return true;
+                revision,show_movie&&video.available()?video.rgba:nullptr,video.width,video.height,movie_rect,last_error,
+                same_layout&&!movie.dirty())){
+                screen.consumed();movie.consumed();record_swap();return true;
             }
             // A permanent transition to SDL after a GLES failure prevents
             // successive frames from alternating the window's swap owner.
-            native_failed_=true;++failures;screen.changed();movie.changed();
+            native_failed_=true;++failures;reupload();
         }
 #endif
         ++attempts;
@@ -305,11 +347,7 @@ public:
         if (show_movie && video.available()
             && !movie.upload(renderer, video.width, video.height, *video.rgba, "movie", error))
             return failed();
-        const bool same_layout=has_frame_&&!list_on_screen_&&show_scene_==show_scene&&show_movie_==show_movie
-            &&scene_available_==scene.available()&&video_available_==video.available()
-            &&(!show_movie||(movie_rect_.x==movie_rect.x&&movie_rect_.y==movie_rect.y
-                &&movie_rect_.w==movie_rect.w&&movie_rect_.h==movie_rect.h));
-        if(same_layout&&screen_uploads==screen.uploads&&movie_uploads==movie.uploads)
+        if(has_frame_&&same_layout&&screen_uploads==screen.uploads&&movie_uploads==movie.uploads)
             return true;
         if(show_scene&&scene.available()&&!check(SDL_SetTextureBlendMode(screen.get(),SDL_BLENDMODE_NONE),"screen blend"))return failed();
         if (!check(SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255), "SDL_SetRenderDrawColor")
@@ -325,9 +363,7 @@ public:
         const bool presented_ok = SDL_RenderPresent(renderer);
         if (cpu_present_timing) cpu_present_timing((SDL_GetTicksNS() - started_ns) / 1000);
         if (!check(presented_ok, "SDL_RenderPresent")) return failed();
-        has_frame_=true;list_on_screen_=false;show_scene_=show_scene;show_movie_=show_movie;
-        scene_available_=scene.available();video_available_=video.available();movie_rect_=movie_rect;
-        ++presented;
+        record_swap();
         return true;
     }
     void clear() {

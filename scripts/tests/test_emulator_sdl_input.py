@@ -111,7 +111,7 @@ void* SDL_GetAndroidJNIEnv(){return &fixture_env;}
 void lua_getglobal(void*,const char* name){assert(std::string(name)=="PLAYER_SUSPEND");++suspend_calls;}
 bool lua_isfunction(void*,int){return true;}
 int lua_pcall(void*,int,int,int){return 0;}
-const char* lua_tostring(void*,int){return "fixture suspend failure";}
+void check_lua(void*,int status){if(status)throw std::runtime_error("fixture suspend failure");}
 void lua_pop(void*,int){}
 struct LogicExecutor{template<typename F>void run(F task){task();}}fixture_executor;
 LogicExecutor* logic_executor=&fixture_executor;

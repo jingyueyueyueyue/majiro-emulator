@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 import hashlib
 import json
 from pathlib import Path
+import struct
 import sys
 
 from lua_bridge import create_lua
@@ -102,41 +103,178 @@ def registered_providers(minmax_arguments=None, string_case=None, integer_parse=
     return lua, names, result, system
 
 
-def call_sites(game, definitions):
+def call_sites(game, definitions, *, preflight=False):
     signatures = {}
     errors = []
     parsed = 0
-    for arc in game["archives"]:
-        path = Path(game["directory"]) / arc["name"]
-        archive = Archive(path)
-        if archive.index_sha256 != arc["index_sha256"]:
-            raise ValueError(f"sample archive index changed: {path}")
-        for member in archive.members:
-            if member.extension != ".mjo":
-                continue
-            try:
-                script = Script(member.name, member.read(), opcodes=definitions)
-                parsed += 1
-            except (ValueError, UnicodeError) as error:
-                errors.append({"archive": path.name, "script": member.name, "error": str(error)})
-                continue
-            for ins in script.instructions:
-                if ins.name not in ("syscall", "syscallp"):
-                    continue
+    functions = set()
+    ordinary = {}
+    directory = Path(game["directory"])
+    # Signature inspection needs operand lengths and boundaries only. The
+    # original semantics audit retains the decoder's strict CP932 handling.
+    decoder = (lambda _: "") if preflight else None
+
+    def inspect(archive, name, read):
+        nonlocal parsed
+        try:
+            script = Script(name, read(), opcodes=definitions, string_decoder=decoder)
+        except (ValueError, OSError, struct.error) as error:
+            if not preflight and not isinstance(error, ValueError):
+                raise
+            errors.append({"archive": archive, "script": name, "error": str(error)})
+            return
+        parsed += 1
+        if preflight:
+            functions.update(hash_ for hash_, _ in script.functions)
+        for ins in script.instructions:
+            if ins.name in ("syscall", "syscallp"):
                 hash_, argc = ins.operands
-                key = f"{hash_:08x}/{argc}/{ins.name}"
-                row = signatures.setdefault(key, {
-                    "hash": f"{hash_:08x}", "argc": argc, "opcode": ins.name,
-                    "count": 0, "examples": [],
-                })
-                row["count"] += 1
-                if len(row["examples"]) < 4:
-                    row["examples"].append({
-                        "archive": path.name, "script": member.name,
-                        "script_sha256": script.sha256, "offset": ins.offset,
-                    })
-    return {"parsed_members": parsed, "errors": errors,
-            "signatures": [signatures[key] for key in sorted(signatures)]}
+                groups = signatures
+            elif preflight and ins.name in ("call", "callp"):
+                hash_, _, argc = ins.operands
+                groups = ordinary
+            else:
+                continue
+            key = f"{hash_:08x}/{argc}/{ins.name}"
+            if key not in groups:
+                groups[key] = {"hash": f"{hash_:08x}", "argc": argc, "opcode": ins.name,
+                               "count": 0, "examples": []}
+            row = groups[key]
+            row["count"] += 1
+            if len(row["examples"]) < 4:
+                row["examples"].append({"archive": archive, "script": name,
+                                        "script_sha256": script.sha256, "offset": ins.offset})
+
+    for arc in game["archives"]:
+        path = directory / arc["name"]
+        try:
+            archive = Archive(path)
+            if (not preflight or "index_sha256" in arc) and archive.index_sha256 != arc["index_sha256"]:
+                raise ValueError(f"sample archive index changed: {path}")
+        except (OSError, ValueError, struct.error) as error:
+            if not preflight:
+                raise
+            errors.append({"archive": path.name, "error": str(error)})
+            continue
+        for member in archive.members:
+            if member.extension == ".mjo":
+                inspect(path.name, member.name, member.read)
+    if preflight:
+        for path in game.get("loose_files", []):
+            inspect("loose", path.relative_to(directory).as_posix(), lambda: read_loose_script(path))
+    result = {"parsed_members": parsed, "errors": errors,
+              "signatures": [signatures[key] for key in sorted(signatures)]}
+    if preflight:
+        result.update(functions=functions, calls=[ordinary[key] for key in sorted(ordinary)])
+    return result
+
+
+def read_loose_script(path):
+    limit = 64 * 1024 * 1024
+    if path.stat().st_size > limit:
+        raise ValueError("loose MJO exceeds read limit")
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("loose MJO exceeds read limit")
+    return data
+
+
+def classify_calls(rows, functions, fallbacks):
+    unresolved, compatibility = [], []
+    for row in rows:
+        number = int(row["hash"], 16)
+        if number in functions:
+            continue
+        rule = fallbacks.get(number)
+        if (rule and rule["scope"] == "ordinary_call_only" and row["opcode"] in ("call", "callp")
+                and row["argc"] == rule["argc"] and rule["target_hash"] in functions):
+            compatibility.append({**row, "target_hash": f"{int(rule['target_hash']):08x}",
+                                  "policy": rule["policy"]})
+        else:
+            unresolved.append(row)
+    return unresolved, compatibility
+
+
+def call_preflight(games, names, providers, *, deep=False, fallbacks=None):
+    """Check script demand independently of the set recovered from EXE dispatch."""
+    definitions = opcode_table() if deep else None
+    samples, totals, missing = [], Counter(), Counter()
+    for game in games:
+        sample = game.get("id") or Path(game["directory"]).name
+        signatures = defaultdict(list)
+        if deep:
+            sites = call_sites(game, definitions, preflight=True)
+            counts = Counter()
+            for row in sites["signatures"]:
+                counts[row["hash"]] += row["count"]
+                signatures[row["hash"]].append(row)
+            parsed, errors = sites["parsed_members"], sites["errors"]
+        else:
+            counts = Counter(game["syscalls"])
+            parsed = game["parsed_scripts"]
+            errors = [row for row in game["scripts"] if row["status"] != "parsed"]
+        totals.update(counts)
+        gaps = []
+        for hash_, count in sorted(counts.items()):
+            number = int(hash_, 16)
+            if number in providers:
+                continue
+            name = names.get(number)
+            if name and name in providers:
+                continue
+            missing[hash_] += count
+            gaps.append({"hash": hash_, "name": name, "count": count, "signatures": signatures[hash_]})
+        result = {"sample": sample, "directory": game["directory"], "parsed_scripts": parsed,
+                  "syscall_sites": sum(counts.values()), "syscall_hashes": len(counts),
+                  "missing_syscalls": gaps, "parse_errors": errors}
+        if deep:
+            unresolved, compatibility = classify_calls(sites["calls"], sites["functions"], fallbacks or {})
+            result.update(unresolved_calls=unresolved, compatibility_calls=compatibility,
+                          ordinary_call_sites=sum(row["count"] for row in sites["calls"]))
+        samples.append(result)
+    summary = {"games": len(samples), "parsed_scripts": sum(row["parsed_scripts"] for row in samples),
+               "syscall_hashes": len(totals), "syscall_sites": sum(totals.values()),
+               "missing_syscall_hashes": len(missing), "missing_syscall_sites": sum(missing.values()),
+               "parse_errors": sum(len(row["parse_errors"]) for row in samples)}
+    if deep:
+        for field in ("unresolved_calls", "compatibility_calls"):
+            summary[field] = sum(group["count"] for row in samples for group in row[field])
+    return {"mode": "deep" if deep else "indexed", "summary": summary, "samples": samples,
+            "missing_syscalls": dict(sorted(missing.items())),
+            "limits": "Advisory registration inventory. Deep scans check instruction structure and skip dialogue "
+                      "decoding, including CP936 and tunnel strings. They include inactive layers and dead branches. "
+                      "Function availability depends on runtime load order. Four examples per signature."}
+
+
+def directory_sample(directory):
+    root = directory.resolve()
+    if not root.is_dir():
+        raise ValueError(f"missing game directory: {root}")
+    archives = [{"name": path.name} for path in sorted(root.glob("*.arc"))
+                if path.name.lower() != "savedata.arc"]
+    loose = sorted(path for folder in (root, root / "scenario", root / "#mjo") for path in folder.glob("*.mjo"))
+    if not archives and not loose:
+        raise ValueError(f"no ARC or MJO sources: {root}")
+    return {"directory": str(root), "archives": archives, "loose_files": loose}
+
+
+def run_preflight(args):
+    games = ([directory_sample(path) for path in args.game_dir] if args.game_dir else
+             json.loads((ROOT / "reports/majiro_samples.json").read_text("utf8"))["games"])
+    if args.include_sumire:
+        games.append(directory_sample(ROOT.parents[1] / "games/MajiroGames/SUMIRE"))
+    deep = bool(args.deep or args.game_dir or args.include_sumire)
+    lua, names, providers, _ = registered_providers()
+    fallbacks = {}
+    if deep:
+        vm = lua.execute((ROOT / "player/runtime/majiro_vm.lua").read_text("utf8"))
+        fallbacks = dict(vm["script_function_fallbacks"].items())
+    report = call_preflight(games, dict(names.items()), providers, deep=deep, fallbacks=fallbacks)
+    report["timestamp"] = timestamp()
+    write_json(args.output or ROOT / "reports/player_call_preflight.json", report)
+    print(json.dumps(report["summary"], ensure_ascii=False))
+    return 0
 
 
 def numeric_evidence(report, sample, opcode, vm_hash, identity):
@@ -393,7 +531,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-call-sites", action="store_true")
     parser.add_argument("--require-complete", action="store_true")
+    parser.add_argument("--preflight", action="store_true", help="Compare indexed script syscalls with registered providers")
+    parser.add_argument("--deep", action="store_true", help="Decode scripts and locate unresolved ordinary CALLs")
+    parser.add_argument("--game-dir", action="append", type=Path, help="Deep scan this directory instead of the index; repeatable")
+    parser.add_argument("--include-sumire", action="store_true", help="Add the workspace SUMIRE source to a deep scan")
+    parser.add_argument("--output", type=Path, help="Override the preflight JSON report path")
     args = parser.parse_args()
+    if args.preflight or args.deep or args.game_dir or args.include_sumire:
+        if args.require_complete or args.skip_call_sites:
+            parser.error("semantic audit flags cannot be combined with the advisory preflight")
+        raise SystemExit(run_preflight(args))
+    if args.output:
+        parser.error("--output requires a preflight option")
     result = audit(not args.skip_call_sites)
     gate = json.loads((ROOT / "reports/player_semantics.json").read_text(encoding="utf-8"))["semantic_gate"]
     raise SystemExit(1 if args.require_complete and gate != "passed" else result)

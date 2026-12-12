@@ -12,7 +12,10 @@ namespace majiro::render {
 // update are delivered with its replacement, after a successful draw.
 class OrderedPresenter {
     std::function<void()> frame_;
-    std::vector<std::function<void()>> receipts_;
+    // Most frames have exactly one receipt. Allocate a list only when a
+    // replacement or unchanged request shares the pending display boundary.
+    std::function<void()> first_receipt_;
+    std::vector<std::function<void()>> additional_receipts_;
     std::exception_ptr failure_;
 public:
     uint64_t staged=0,drawn=0,backpressure=0,coalesced=0;
@@ -20,10 +23,13 @@ public:
     void drain(){
         if(!frame_)return;
         auto frame=std::move(frame_);frame_=nullptr;
-        auto receipts=std::move(receipts_);receipts_.clear();
+        auto first=std::exchange(first_receipt_,nullptr);
+        auto additional=std::move(additional_receipts_);
+        additional_receipts_.clear();
         try{frame();}catch(...){failure_=std::current_exception();throw;}
         ++drawn;
-        for(auto& receipt:receipts)receipt();
+        if(first)first();
+        for(auto& receipt:additional)receipt();
     }
     void submit(std::function<void()> frame){
         if(failure_)std::rethrow_exception(failure_);
@@ -37,8 +43,13 @@ public:
     }
     void acknowledge(std::function<void()> receipt){
         if(failure_)std::rethrow_exception(failure_);
-        if(frame_)receipts_.push_back(std::move(receipt));else receipt();
+        if(!frame_){receipt();return;}
+        if(!first_receipt_)first_receipt_=std::move(receipt);
+        else additional_receipts_.push_back(std::move(receipt));
     }
-    void clear(){frame_=nullptr;receipts_.clear();failure_=nullptr;staged=drawn=backpressure=coalesced=0;}
+    void clear(){
+        frame_=nullptr;first_receipt_=nullptr;additional_receipts_.clear();
+        failure_=nullptr;staged=drawn=backpressure=coalesced=0;
+    }
 };
 }

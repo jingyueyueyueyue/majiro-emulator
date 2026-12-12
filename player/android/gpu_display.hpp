@@ -35,7 +35,8 @@ public:
     uint64_t uploads=0,uploaded_bytes=0,frames=0,draws=0,evictions=0;
     void invalidate(){for(auto& entry:entries_)SDL_DestroyTexture(entry.second.texture);entries_.clear();bytes_=0;}
     size_t bytes()const{return bytes_;}
-    bool draw(SDL_Renderer* renderer,const majiro::render::DisplayList& list,std::string& error){
+    // SDL renders directly to the window and has no retained integer target.
+    bool draw(SDL_Renderer* renderer,const majiro::render::DisplayList& list,std::string& error,bool /*prepared*/=false){
         std::set<uint64_t> pinned;
         size_t required=0;
         for(const auto& draw:list.draws){

@@ -145,6 +145,7 @@ static std::string partial_upload_checks(){
     const auto initial=publish(11);
     check(initial.draws.front().texture.source_page==11,"page-backed source not marked for texture reuse");
     compare_upload_pixels(partial,full,initial);
+    check(partial.draws==1&&partial.blits==0,"single batch copied its final target");
     check(partial.uploaded_bytes==frame_bytes&&partial.full_texture_uploads==1,"first texture requires complete initialization");
     call("set 11 7 8 1193046");call("set 11 860 451 6636321");
     const auto edited=publish(11);
@@ -165,7 +166,9 @@ static std::string partial_upload_checks(){
     DisplayList mixed=initial;
     mixed.draws.front().right=width/2;
     mixed.draws.push_back(edited.draws.front());mixed.draws.back().left=width/2;
+    const auto before_mixed=partial.blits;
     compare_upload_pixels(partial,full,mixed);
+    check(partial.blits==before_mixed+1,"two batches should mirror only the first");
     check(partial.uploaded_bytes==reading_partial+frame_bytes+12,
           "live versions could not coexist while introducing an earlier snapshot");
     partial.invalidate();
@@ -175,8 +178,15 @@ static std::string partial_upload_checks(){
 
     // An independently attached mask follows its own texture version.
     call("create 13 1024 576 0 8");call("antidata 12 13");
+    call("set 13 960 500 255");
+    const auto raw_base=publish(12);
+    check(raw_base.draws.size()==1&&!raw_base.draws.front().mask.rgba&&
+          !gpu_sources.count(TextureKey{13,-1,0}),"raw background cached the discarded mask");
+    check(*raw_base.draws.front().texture.rgba==get(12).rgba,"raw background applied sprite alpha");
     const auto present_masked=[](){call("presentview 11 0 0 0 screen\n12 0 0 1024 576 0 0 1 1 0 0 0");return submitted;};
     compare_upload_pixels(partial,full,present_masked());
+    check(submitted.draws.back().mask.rgba&&*submitted.draws.back().mask.rgba==get(13).rgba,
+          "masked sprite lost its independent alpha after use as a background");
     const auto mask_before=partial.partial_upload_bytes;
     call("set 13 800 50 37");
     compare_upload_pixels(partial,full,present_masked());
@@ -190,6 +200,15 @@ static std::string partial_upload_checks(){
         call("set 14 "+std::to_string(x)+" "+std::to_string(y)+" 1");
     compare_upload_pixels(partial,full,publish(14));
     check(partial.partial_upload_regions-fragmented_before<=48,"fragmented update exceeded GL call budget");
+    // An empty band must break a vertical run, even in the same column.
+    // Include the last pixel of a partial tile and a one-tile horizontal gap.
+    call("create 15 131 67 0");
+    compare_upload_pixels(partial,full,publish(15));
+    const auto gap_regions=partial.partial_upload_regions,gap_bytes=partial.partial_upload_bytes;
+    call("set 15 130 0 1");call("set 15 130 66 2");call("set 15 0 66 3");
+    compare_upload_pixels(partial,full,publish(15));
+    check(partial.partial_upload_regions-gap_regions==3&&partial.partial_upload_bytes-gap_bytes==12,
+          "clean bands or intervening tiles merged independent changes");
     partial.clear();full.clear();
     return "{\"full_bytes\":"+std::to_string(reading_full)+",\"partial_path_bytes\":"+std::to_string(reading_partial)+
         ",\"full_versions\":1,\"partial_versions\":2,\"unchanged_versions\":1,\"partial_regions\":3,\"partial_bytes\":12}";
@@ -228,15 +247,29 @@ static std::string partial_target_upload_checks(){
           "CPU scene did not reuse composed-frame target");
     const auto reading_full=full.uploaded_bytes,reading_partial=partial.uploaded_bytes;
 
+    // A partial last draw has untouched borders and raw (non-opaque) alpha.
+    // Exercise both physical targets, a subsequent CPU upload and readback.
+    copy.texture.upload_origin=Texture::UploadOrigin::dynamic;
+    copy.left=11;copy.top=17;copy.right=23;copy.bottom=25;
+    const DisplayList patch{width,height,0x1199ffu,2,{copy}};
+    const auto expected=materialize(patch,false);
+    for(int i=0;i<2;++i){
+        check(partial.render(patch,error),error);check(full.render(patch,error),error);
+        readback(expected);
+        check(partial.blits==0&&full.blits==0,"last patch was mirrored");
+        scene(pixels,width,height);
+    }
+    const auto prior_full=partial.full_texture_uploads;
     const DisplayList ordinary_gpu{width,height,0x1199ffu,2,{}};
     check(partial.render(ordinary_gpu,error),error);check(full.render(ordinary_gpu,error),error);
+    readback(materialize(ordinary_gpu,false));
     scene(pixels,width,height);
-    check(partial.full_texture_uploads==2,"ordinary GPU render did not invalidate the target snapshot");
+    check(partial.full_texture_uploads==prior_full+1,"ordinary GPU render did not invalidate the target snapshot");
     scene(pixels,height,width);
-    check(partial.full_texture_uploads==3,"same-sized storage with new dimensions reused the old target snapshot");
+    check(partial.full_texture_uploads==prior_full+2,"same-sized storage with new dimensions reused the old target snapshot");
     partial.invalidate();
     scene(pixels,height,width);
-    check(partial.full_texture_uploads==4,"context invalidation did not clear the target snapshot");
+    check(partial.full_texture_uploads==prior_full+3,"context invalidation did not clear the target snapshot");
     partial.clear();full.clear();
     return "{\"full_bytes\":"+std::to_string(reading_full)+",\"partial_path_bytes\":"+std::to_string(reading_partial)+
         ",\"full_versions\":1,\"partial_versions\":2,\"unchanged_versions\":2,\"partial_regions\":3,\"partial_bytes\":12}";

@@ -48,6 +48,7 @@ bool psp_input_focused=true;
 // PROVIDER
 struct SDL_Event{
  int type=0;struct{int windowID=1;}render,window;
+ struct{int code=0;}user;
  struct{float x=0,y=0;int which=0;}motion;
  struct{float x=0,y=0;int button=0,which=0;}button;
  struct{float x=0,y=0;uint64_t touchID=0,fingerID=0;int windowID=1;}tfinger;
@@ -78,11 +79,25 @@ std::vector<int> reset_requests;
 void reset_presentation(int type){reset_requests.push_back(type);presentation.event(type);++shared_scene_epoch;}
 void debug(std::string){}
 int renderer=0,window=0,held=0,buttons=0,input_activity=0;
+const int host_event=9999;
+bool display_frame=false,host_wake=false;
+// Match the host wake and suspend callbacks used by the extracted SDL loop.
+struct JNIEnv{};JNIEnv fixture_env;JNIEnv* env=nullptr;void* lua=nullptr;
+int suspend_calls=0;
+void* SDL_GetAndroidJNIEnv(){return &fixture_env;}
+void lua_getglobal(void*,const char* name){assert(std::string(name)=="PLAYER_SUSPEND");}
+bool lua_isfunction(void*,int){return true;}
+int lua_pcall(void*,int,int,int){++suspend_calls;return 0;}
+void check_lua(void*,int status){if(status)throw std::runtime_error("fixture suspend failure");}
+void lua_pop(void*,int){}
+struct LogicExecutor{template<typename F>void run(F task){task();}}fixture_executor;
+LogicExecutor* logic_executor=&fixture_executor;
 int screen_width=1280,screen_height=720,logical_w=1280,logical_h=720;
 majiro::android_host::DirectPointer direct_pointer;
 bool quit=false,paused=false,render_paused=false;uint64_t paused_at=0,began=0;
 float x=0,y=0;std::vector<int> pressed;
 void process(){SDL_Event event;cursor=0;pressed.clear();buttons=input_activity=0;
+display_frame=host_wake=false;
 // LOOP
 queue.clear();}
 SDL_Event event(int type,int key=0,bool repeat=false){SDL_Event e;e.type=type;e.key.key=key;e.key.repeat=repeat;return e;}
@@ -91,6 +106,12 @@ void check(bool condition){++checks;if(!condition)throw std::runtime_error("chec
 auto sample(){return sample_psp_controller();}
 void key(int type,int keycode,bool repeat=false){queue={event(type,keycode,repeat)};process();}
 void lifecycle_checks(){
+ const auto keys_before=physical_keys;
+ auto tick=event(host_event);tick.user.code=1;
+ queue={tick};process();
+ check(display_frame&&!host_wake&&pressed.empty()&&physical_keys==keys_before);
+ queue={event(host_event)};process();
+ check(host_wake&&!display_frame&&pressed.empty()&&physical_keys==keys_before);
  for(int type:{SDL_EVENT_RENDER_DEVICE_RESET,SDL_EVENT_RENDER_TARGETS_RESET}){
   for(int id:{0,1,2}){
    auto next=event(type);next.render.windowID=id;
@@ -151,8 +172,14 @@ int main(){
   key(SDL_EVENT_KEY_UP,owners[1]);check(!key_down[owners[2]]&&physical_keys.empty());
  }
  for(int lose:{SDL_EVENT_WINDOW_FOCUS_LOST,SDL_EVENT_WILL_ENTER_BACKGROUND}){
+  const int before_suspend=suspend_calls;
   queue={event(SDL_EVENT_KEY_DOWN,'q'),event(SDL_EVENT_KEY_DOWN,SDLK_DOWN),event(lose)};process();
   auto unfocused=sample();check(unfocused.buttons==0&&unfocused.poll_result==1&&unfocused.sources==1&&physical_keys.empty()&&pressed.empty());
+  if(lose==SDL_EVENT_WILL_ENTER_BACKGROUND){
+   check(paused&&render_paused&&env==&fixture_env&&suspend_calls==before_suspend+1);
+   queue={event(lose)};process();
+   check(suspend_calls==before_suspend+1);
+  }else check(suspend_calls==before_suspend);
   queue={event(SDL_EVENT_KEY_DOWN,'q'),event(SDL_EVENT_KEY_DOWN,SDLK_DOWN,true)};process();check(physical_keys.empty()&&sample().buttons==0);
   queue={event(SDL_EVENT_DID_ENTER_FOREGROUND),event(SDL_EVENT_WINDOW_FOCUS_GAINED),event(SDL_EVENT_KEY_DOWN,'q',true)};process();
   check(sample().buttons==0&&physical_keys.empty());

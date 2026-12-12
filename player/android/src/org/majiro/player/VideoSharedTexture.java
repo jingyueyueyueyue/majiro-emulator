@@ -40,6 +40,11 @@ final class VideoSharedTexture {
         return writing=backend.writable(generation,width,height);
     }
     boolean valid(){return opened&&!closed&&backend.valid(generation);}
+    long shareEpoch(){
+        if(!opened||closed||backend!=NATIVE)return 0;
+        try{return nativeShareEpoch(generation);}
+        catch(UnsatisfiedLinkError olderLibrary){return 0;}
+    }
     void publish(int texture,int sequence){
         if(closed||!opened||texture==0||texture!=writing||sequence<=lastSequence)
             throw new IllegalStateException("stale shared movie publication");
@@ -51,6 +56,7 @@ final class VideoSharedTexture {
     }
     private static native boolean nativeOpen(int generation);
     private static native boolean nativeValid(int generation);
+    private static native long nativeShareEpoch(int generation);
     private static native int nativeWritable(int generation,int width,int height);
     private static native void nativePublish(int generation,int texture,int sequence);
     private static native void nativeClose(int generation);

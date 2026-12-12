@@ -193,12 +193,13 @@ inline int eglReleaseThread(){return 1;}
 inline void glWaitSync(GLsync,int,uint64_t){assert(current);++waits;}
 inline void glDeleteSync(GLsync){assert(current);}
 inline GLsync glFenceSync(int,int){assert(current);return fenceAvailable?reinterpret_cast<void*>(uintptr_t(++fences)):nullptr;}
-inline void glFlush(){assert(current);}
+inline int flushes=0,sampler_parameters=0;
+inline void glFlush(){assert(current);++flushes;}
 inline void glFinish(){assert(current);++finishes;}
 inline void glDeleteTextures(int count,const GLuint*){assert(current);deleted+=count;}
 inline void glGenTextures(int count,GLuint* names){assert(current);for(int i=0;i<count;++i)names[i]=++allocated;}
 inline void glBindTexture(int,GLuint){assert(current);}
-inline void glTexParameteri(int,int,int){assert(current);}
+inline void glTexParameteri(int,int,int){assert(current);++sampler_parameters;}
 inline void glTexImage2D(int,int,int,int,int,int,int,int,const void*){assert(current);}
 inline int glGetError(){int error=glError;glError=0;return error;}
 """
@@ -214,21 +215,40 @@ int main(){
  check(Java_org_majiro_player_VideoSharedTexture_nativeOpen(nullptr,nullptr,1));
  check(!Java_org_majiro_player_VideoSharedTexture_nativeOpen(nullptr,nullptr,1));
  check(Java_org_majiro_player_VideoSharedTexture_nativeValid(nullptr,nullptr,1));
+ const auto epoch=[](int generation){return Java_org_majiro_player_VideoSharedTexture_nativeShareEpoch(nullptr,nullptr,generation);};
+ const auto first_epoch=epoch(1);
+ check(first_epoch!=0&&epoch(2)==0);
+ currentContext=(void*)99;check(epoch(1)==0);currentContext=(void*)4;
+ check(epoch(1)==first_epoch);
  check(!acquire_latest());
  int first=Java_org_majiro_player_VideoSharedTexture_nativeWritable(nullptr,nullptr,1,1280,720);
  Java_org_majiro_player_VideoSharedTexture_nativePublish(nullptr,nullptr,1,first,1);
  auto a=acquire_latest(1);check(a&&a.sequence==1&&a.width==1280&&waits==1);
+ const int token_before=detail::next_token,waits_before=waits,fences_before=fences,flushes_before=flushes;
+ for(int i=0;i<128;++i)check(!acquire_latest(1,1,1));
+ check(detail::next_token==token_before&&detail::leases.size()==1&&waits==waits_before);
+ check(fences==fences_before&&flushes==flushes_before);
+ // A new movie can reuse the sequence. An invalidated output must also
+ // accept the same frame even if no newer decode has completed.
+ auto different_movie=acquire_latest(1,2,1);check(different_movie&&release(different_movie.token));
+ auto redraw=acquire_latest(1,0,1);check(redraw&&release(redraw.token));
  int second=Java_org_majiro_player_VideoSharedTexture_nativeWritable(nullptr,nullptr,1,640,360);
  check(second!=first);Java_org_majiro_player_VideoSharedTexture_nativePublish(nullptr,nullptr,1,second,2);
- auto b=acquire_latest(1);check(b&&b.sequence==2&&b.width==640);
+ auto b=acquire_latest(1,1,1);check(b&&b.sequence==2&&b.width==640);
  int third=Java_org_majiro_player_VideoSharedTexture_nativeWritable(nullptr,nullptr,1,640,360);
  Java_org_majiro_player_VideoSharedTexture_nativePublish(nullptr,nullptr,1,third,3);
  auto c=acquire_latest(1);check(c&&c.sequence==3);
  check(Java_org_majiro_player_VideoSharedTexture_nativeWritable(nullptr,nullptr,1,640,360)==0);
  check(release(a.token)&&!release(a.token));
+ check(sampler_parameters==12);
+ const int prior_waits=waits;
  int reused=Java_org_majiro_player_VideoSharedTexture_nativeWritable(nullptr,nullptr,1,640,360);
+ check(sampler_parameters==12&&waits==prior_waits+1);
  check(reused==first&&waits>=4);Java_org_majiro_player_VideoSharedTexture_nativePublish(nullptr,nullptr,1,reused,4);
  reset_share();check(!Java_org_majiro_player_VideoSharedTexture_nativeValid(nullptr,nullptr,1)&&!acquire_latest());
+ set_share((void*)1,(void*)2);
+ check(epoch(1)==0&&!Java_org_majiro_player_VideoSharedTexture_nativeValid(nullptr,nullptr,1));
+ reset_share();
  Java_org_majiro_player_VideoSharedTexture_nativeClose(nullptr,nullptr,1);
  check(finishes==1&&deleted==0&&destroyed==0&&!current);
  current=true;currentDisplay=(void*)1;currentContext=(void*)4;
@@ -260,9 +280,18 @@ int main(){
  auto abandoned=acquire_latest(4);check(retire(abandoned.token));
  check(retire_destroyed_context((void*)1,(void*)99)==0&&detail::sessions.count(4)==1);
  check(retire_destroyed_context((void*)1,(void*)4)==1&&detail::sessions.count(4)==1);
+ // The stub reuses the same EGL handles. A new share epoch must not
+ // revive an old generation or collect its destroyed consumer's lease.
+ const auto prior_epoch=detail::share_epoch;
+ reset_share();set_share((void*)1,(void*)9);
+ check(detail::share_epoch>prior_epoch&&!acquire_latest(4)&&epoch(4)==0);
+ const auto before_collect=finishes;
+ check(collect_retired()==0&&finishes==before_collect);
  check(!detail::sessions.at(4)->state.idle()&&!Java_org_majiro_player_VideoSharedTexture_nativeValid(nullptr,nullptr,4));
  Java_org_majiro_player_VideoSharedTexture_nativeClose(nullptr,nullptr,4);check(detail::sessions.empty());
  check(Java_org_majiro_player_VideoSharedTexture_nativeOpen(nullptr,nullptr,5));
+ check(Java_org_majiro_player_VideoSharedTexture_nativeValid(nullptr,nullptr,5));
+ check(epoch(5)!=0&&epoch(5)!=first_epoch&&epoch(4)==0);
  failed=Java_org_majiro_player_VideoSharedTexture_nativeWritable(nullptr,nullptr,5,8,8);
  Java_org_majiro_player_VideoSharedTexture_nativePublish(nullptr,nullptr,5,failed,1);
  abandoned=acquire_latest(5);check(retire(abandoned.token));
@@ -316,6 +345,7 @@ int main(int argc,char** argv){
  }catch(...){producerError=std::current_exception();try{produced.set_value();}catch(...){}}});
  produced.get_future().wait();if(producerError){finish.set_value();producer.join();std::rethrow_exception(producerError);}
  Frame a=acquire_latest(1),b=acquire_latest(1);check(bool(a)&&bool(b)&&a.sequence==3&&a.texture==b.texture);
+ check(!acquire_latest(1,a.generation,a.sequence)&&detail::leases.size()==2);
  GLuint framebuffer=0;glGenFramebuffers(1,&framebuffer);glBindFramebuffer(GL_FRAMEBUFFER,framebuffer);
  glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,a.texture,0);
  check(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE);

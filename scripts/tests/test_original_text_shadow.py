@@ -65,6 +65,7 @@ def main():
 #include "portable_pixels.hpp"
 #include <cassert>
 #include <iostream>
+#include <limits>
 int main(){
     for(int h:{16,20,24,30,36})for(int mode:{0,1,2,3,4,127,128}){
         auto effects=majiro::text_shadow(h,(uint32_t(mode)<<24)|0x123456);
@@ -73,16 +74,37 @@ int main(){
         std::cout<<"\n";
     }
     assert(majiro::text_shadow(20,0xffffffffu).empty());
+    using majiro::pixels::GlyphRaster;
+    for(auto malformed:std::vector<std::vector<uint8_t>>{{},{1,2,3},{1,2,0,0,0,1,0,0,0},
+            {1,255,255,255,255,255,255,255,255}}){
+        try{GlyphRaster::unpack(std::move(malformed));assert(false);}
+        catch(const std::runtime_error&){}
+    }
+    std::vector<uint8_t> large(257,193);
+    large.insert(large.end(),{1,1,0,0,1,0,0,0});
+    const auto* storage=large.data();
+    auto retained=GlyphRaster::unpack(std::move(large));
+    assert(retained.width==257&&retained.height==1&&retained.alpha.size()==257);
+    assert(retained.alpha.data()==storage&&retained.alpha.back()==193);
     std::vector<uint8_t> frame;
     majiro::pixels::Host host;
-    host.glyphs=[](const auto&,int,const auto&,const auto&,bool){
-        majiro::pixels::GlyphRaster r;r.width=r.height=20;r.alpha.assign(400,0);
-        r.alpha[10*20+10]=255;return r;
+    const GlyphRaster ink{5,4,{0,1,127,128,255, 254,85,173,0,1, 255,0,44,241,2, 7,139,0,253,255}};
+    host.glyphs=[&](const auto&,int,const auto&,const auto& message,bool){
+        if(message=="edges")return ink;
+        std::vector<uint8_t> mask(400,0);mask[10*20+10]=255;
+        mask.insert(mask.end(),{20,0,0,0,20,0,0,0});
+        return GlyphRaster::unpack(std::move(mask));
     };
+    majiro::Image background;
+    background.width=9;background.height=7;background.rgba.resize(9*7*4);
+    for(size_t at=0;at<background.rgba.size();++at)background.rgba[at]=uint8_t(at*37+13);
+    host.load=[&](const std::string&,bool){return background;};
+    host.png=[&](const std::string&,int,int,const auto& bytes){frame=bytes;};
     host.present=[&](int,int,std::vector<uint8_t> bytes){frame=std::move(bytes);};
     majiro::pixels::install(std::move(host));
     auto api=[](const std::string& text){
         auto reply=majiro::pixels::command(text);assert(reply.starts_with("OK"));
+        return reply;
     };
     api("create 1 40 40 0");api("fill 1 0 0 40 40 16777215");
     api("glyphs 1 5 5 20 10 16777215 50331648\nfixture\n20\nA");
@@ -92,6 +114,62 @@ int main(){
     assert(pixel(14,14)==0&&pixel(16,15)==0); // thin eight-neighbour stroke
     assert(pixel(17,17)==128&&pixel(17,16)==128); // mode 3 lightened drop
     assert(pixel(18,15)==255); // old radius=3 incorrectly painted this black
+    // Independent scalar reference: visit every source sample and clip after
+    // applying the effect, just as the original portable painter did.
+    for(bool masked:{false,true}){
+        auto verify=[&](const std::string& request,int x,int y,uint32_t shadow){
+            api("reset");api("load 1 1 fixture");
+            auto expected=background.rgba;
+            std::vector<unsigned> reverse(9*7);
+            if(masked){
+                api("create 2 9 7 0 8");api("fill 2 0 0 3 7 255");api("fill 2 3 0 3 7 131");
+                api("antidata 1 2");
+                for(int i=0;i<63;++i)reverse[i]=i%9<3?255:i%9<6?131:0;
+            }
+            assert(api(request)=="OK 5 4");
+            auto layers=majiro::text_shadow(20,shadow);
+            layers.push_back({0,0,0x123456});
+            for(auto effect:layers)for(int j=0;j<ink.height;++j)for(int i=0;i<ink.width;++i){
+                int px=x+i+effect.x,py=y+j+effect.y;
+                unsigned a=ink.alpha[j*ink.width+i];
+                if(!a||px<0||py<0||px>=9||py>=7||px<x||py<y||px>=x+ink.width||py>=y+ink.height)continue;
+                const int index=py*9+px;
+                const unsigned prior=255-reverse[index],out=a+(prior*(255-a)+127)/255;
+                auto* dest=expected.data()+4*index;
+                for(int c=0;c<3;++c){
+                    const unsigned src=(effect.color>>(8*c))&255;
+                    dest[c]=uint8_t(masked?(src*a+(dest[c]*prior*(255-a)+127)/255+out/2)/out
+                                           :(dest[c]*(255-a)+src*a+127)/255);
+                }
+                dest[3]=255;reverse[index]=255-out;
+            }
+            if(masked){
+                api("antidata 1 0");
+                for(int i=0;i<63;++i){
+                    const auto value=std::to_string(reverse[i]);
+                    assert(api("pixel 2 "+std::to_string(i%9)+" "+std::to_string(i/9))==
+                           "OK "+value+" "+value+" "+value+" 255");
+                }
+            }
+            api("png 1 raw");assert(frame==expected);
+        };
+        for(unsigned mode:{0u,1u,2u,3u,4u,128u}){
+            const uint32_t shadow=(mode<<24)|0x234765;
+            auto glyphs=[&](int64_t x,int64_t y){
+                return "glyphs 1 "+std::to_string(x)+" "+std::to_string(y)+" 20 10 1193046 "+
+                    std::to_string(shadow)+"\nfixture\n5\nedges";
+            };
+            verify(glyphs(2,1),2,1,shadow);
+            verify(glyphs(-2,-1),-2,-1,shadow);
+            verify(glyphs(7,5),7,5,shadow);
+            verify(glyphs(std::numeric_limits<int64_t>::min(),0),-20,0,shadow);
+            verify(glyphs(0,std::numeric_limits<int64_t>::max()),0,20,shadow);
+        }
+        verify("text 1 -1 1 20 0 1193046 9 6 0\nfixture\nedges",1,2,0xffffffffu);
+        verify("text 1 1 2 20 0 1193046 3 1 -2\nfixture\nedges",-1,1,0xffffffffu);
+        verify("text 1 9223372036854775807 0 20 0 1193046 9 0 -2\nfixture\nedges",20,0,0xffffffffu);
+        verify("text 1 0 -9223372036854775808 20 0 1193046 0 1 0\nfixture\nedges",0,-20,0xffffffffu);
+    }
     std::cout<<"PIXELS passed\n";
 }
 ''',encoding="utf8")
@@ -114,11 +192,12 @@ int main(){
         assert int(height)==expected["height"]and int(mode)==expected["mode"]
         assert [list(map(int,e.split(",")))for e in effects]==expected["effects"],expected
     report={"status":"passed","timestamp":timestamp(),"original_cases":len(rows),
-            "portable_pixel_checks":6,"original_code_range":["0x414301","0x415403"],
+            "portable_pixel_checks":6,"mask_transport_checks":6,"raster_comparison_cases":68,
+            "original_code_range":["0x414301","0x415403"],
             "scope":"original effect dispatch and exact ordered color/offset samples; real shared pixel composition",
             "device_accessed":False,"evidence":str(folder.relative_to(ROOT)),
             "source_sha256":{name:sha256(ROOT/name)for name in(
-                "player/core/text_shadow.hpp","player/core/portable_pixels_wrapper.inc")}}
+                "player/core/text_shadow.hpp","player/core/portable_pixels.hpp","player/core/portable_pixels_wrapper.inc")}}
     write_json(folder/"report.json",report);write_json(ROOT/"reports/original_text_shadow_tests.json",report)
     print(json.dumps(report))
     return 0

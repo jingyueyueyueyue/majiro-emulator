@@ -5,6 +5,7 @@ import android.graphics.Rect;
 
 /** Keep every measured glyph inside the source engine's fixed-height text cell. */
 final class GlyphCell {
+    private static final String[] REFERENCE = {"\u56fd", "H", "g"};
     final float baseline, verticalScale;
 
     private GlyphCell(float baseline, float verticalScale) {
@@ -13,16 +14,20 @@ final class GlyphCell {
     }
 
     static GlyphCell measure(Paint paint,int[] codepoints,int cellHeight,int quality) {
+        String[] glyphs = new String[codepoints.length];
+        for (int i = 0; i < glyphs.length; ++i)
+            glyphs[i] = new String(Character.toChars(codepoints[i]));
+        return measure(paint, glyphs, cellHeight, quality);
+    }
+
+    static GlyphCell measure(Paint paint,String[] glyphs,int cellHeight,int quality) {
         Rect bounds=new Rect();
         int top=0,bottom=0;
         // Stable reference bounds keep punctuation and short chunks aligned
         // with the surrounding CJK/Latin dialogue in the same font.
-        int[] reference={0x56fd,'H','g'};
         for(int pass=0;pass<2;++pass){
-            int[] values=pass==0?reference:codepoints;
-            for(int value:values){
-                if(value=='\n'||value=='\r')continue;
-                String glyph=new String(Character.toChars(value));
+            for(String glyph : pass == 0 ? REFERENCE : glyphs){
+                if(glyph.equals("\n")||glyph.equals("\r"))continue;
                 paint.getTextBounds(glyph,0,glyph.length(),bounds);
                 top=Math.min(top,bounds.top);bottom=Math.max(bottom,bounds.bottom);
             }

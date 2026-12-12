@@ -25,9 +25,15 @@ function M.compact(commands,live,verified_candidate)
   for i,command in ipairs(commands)do
     local op=command:match('^(%S+)')
     local numbers={}
-    for number in command:sub(#op+1):gmatch('[-+]?%d+%.?%d*')do
-      numbers[#numbers+1]=tonumber(number)
-      if #numbers>=14 then break end
+    if op=='page_pixels'then
+      -- The remainder is an opaque encoded pixel block, often tens of KiB.
+      -- Only its destination participates in backward dependency tracking.
+      numbers[1]=tonumber(command:match('^page_pixels%s+([-+]?%d+)'))
+    else
+      for number in command:sub(#op+1):gmatch('[-+]?%d+%.?%d*')do
+        numbers[#numbers+1]=tonumber(number)
+        if #numbers>=9 then break end
+      end
     end
     if op=='create'or op=='page_state'then sizes[numbers[1]]={numbers[2],numbers[3]}end
     -- A handle can be released and recreated at a different size. Keep the

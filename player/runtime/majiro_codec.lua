@@ -16,12 +16,22 @@ function M.clone(value,memo,depth)
   if memo[value]then return memo[value]end
   local out={};memo[value]=out
   for k,v in pairs(value)do
-    if type(k)~='function'and type(v)~='function'then out[M.clone(k,memo,depth)]=M.clone(v,memo,depth)end
+    -- Most checkpoint entries are scalar marks. Only nested tables need
+    -- recursion and the shared identity map.
+    local key_type,value_type=type(k),type(v)
+    if key_type~='function'and value_type~='function'then
+      local key=key_type=='table'and M.clone(k,memo,depth)or k
+      out[key]=value_type=='table'and M.clone(v,memo,depth)or v
+    end
   end
   return out
 end
-function M.encode(root)
+-- An index owner may cache its immutable last field across profile-only
+-- commits. MJS1 numbers tables in traversal order. Reuse requires the same
+-- starting number and no references from the suffix back into the prefix.
+function M.encode(root,tail)
   local out={'MJS1\n'};local seen={};local count,bytes=0,5
+  local tail_start,prefix_tables
   local function append(text)
     bytes=bytes+#text;assert(bytes<=LIMIT,'snapshot byte limit')
     out[#out+1]=text
@@ -41,7 +51,10 @@ function M.encode(root)
       append('S'..#value..'\n')
       append((value:gsub('.',HEX)))
     elseif kind=='table'then
-      if seen[value]then append('R'..seen[value]..'\n');return end
+      if seen[value]then
+        if tail_start and seen[value]<=prefix_tables then tail_start=nil end
+        append('R'..seen[value]..'\n');return
+      end
       count=count+1;assert(count<=200000,'snapshot object limit');seen[value]=count
       local keys={}
       for k in pairs(value)do
@@ -55,10 +68,30 @@ function M.encode(root)
         return a<b
       end)
       append('T'..count..','..#keys..'\n')
-      for _,k in ipairs(keys)do write(k,depth+1);write(value[k],depth+1)end
+      for i,k in ipairs(keys)do
+        write(k,depth+1)
+        if tail and depth==0 and i==#keys and k==tail.key then
+          if tail.data and tail.prefix_tables==count and rawequal(tail.value,value[k])then
+            append(tail.data)
+            return
+          end
+          tail.data,tail.value,tail.prefix_tables=nil,nil,nil
+          tail_start,prefix_tables=bytes+1,count
+        end
+        write(value[k],depth+1)
+      end
     else error('unsupported snapshot type: '..kind)end
   end
-  write(root,0);return table.concat(out)
+  write(root,0)
+  local encoded=table.concat(out)
+  -- Keep at most one bounded suffix. Tiny catalogs cost little to encode.
+  local length=tail_start and #encoded-tail_start+1
+  if length and length>=4096 and length<=2*1024*1024 then
+    tail.data=encoded:sub(tail_start)
+    tail.prefix_tables=prefix_tables
+    tail.value=root[tail.key]
+  end
+  return encoded
 end
 function M.decode(data)
   assert(type(data)=='string'and #data<=LIMIT and data:sub(1,5)=='MJS1\n','invalid snapshot header')

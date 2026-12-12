@@ -11,11 +11,64 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'convert'))
 from port_common import ROOT, archive_dir, timestamp, write_json
 
 
+def checkpoint_marks(kind, runtime):
+    native = Pixels(initialize_font=False)
+    lua, system, vm, call, store = fixture(kind, native, {}, runtime=runtime, deferred=True)
+    options = captured_options(lua, system.providers['$do_save'])
+    options.incremental_checkpoint_marks = True
+    state = system.state
+    document = {}
+    def export(action, data):
+        assert action == 'save'
+        document['packet'] = store.codec.decode(data).packet
+        return 'OK'
+    options.external_save = export
+    def marks():
+        assert call('$do_extsave') == 0
+        return document['packet'].state.progress
+
+    state.progress_changed('read', 'legacy:12', True)
+    state.progress_changed('lines', 'first:1', True)
+    call('$save_point')
+    state.progress_changed('read', 'legacy:12', None)
+    state.progress_changed('lines', 'second:2', True)
+    system.saves.flush(vm)
+    previous = marks()
+    assert previous.read['legacy:12'] and previous.lines['second:2'] is None
+    graphics = options.graphics
+    options.graphics = lambda command: 'ERR failed capture' if command == 'checkpoint_capture' else graphics(command)
+    try:
+        call('$save_point')
+        raise AssertionError('failure injection missed checkpoint')
+    except Exception as error:
+        assert 'native save point capture failed' in str(error)
+    finally:
+        options.graphics = graphics
+    assert store.codec.encode(previous) == store.codec.encode(marks())
+    call('$save_point')
+    current = marks()
+    assert current.read['legacy:12'] is None and current.lines['second:2']
+    assert call('$do_save', 1) == 0
+    state.progress_changed('lines', 'third:3', True)
+    assert marks().lines['third:3'] is None
+    call('$do_load', 1)
+    call('$save_point')
+    assert marks().lines['third:3'] and marks().lines['first:1']
+    # Imported non-boolean values require independent, complete snapshots.
+    state.progress_changed('lines', 'legacy:4', lua.table_from({'old': 1}))
+    call('$save_point')
+    state.progress.lines['legacy:4'].old = 2
+    assert marks().lines['legacy:4'].old == 1
+    call('$save_point')
+    assert marks().lines['legacy:4'].old == 2
+
+
 def run(runtime=None, output=None):
     runtime = Path(runtime) if runtime else ROOT / 'player/runtime'
     folder = archive_dir('save_slot_compaction')
     cases = []
     for kind in ('lua51', 'luajit21'):
+        checkpoint_marks(kind, runtime)
         native = Pixels(initialize_font=False)
         files = {}
         lua, system, vm, call, store = fixture(kind, native, files, runtime=runtime)
@@ -133,7 +186,8 @@ def run(runtime=None, output=None):
         assert stream(native)[0] == expected
         vm2['run'](vm2, 10)
         assert vm2['status'] == 'finished'
-        cases.append({'runtime': kind, 'pages': len(pages), 'history_entries': 500,
+        cases.append({'runtime': kind, 'incremental_checkpoint_marks': True,
+                      'pages': len(pages), 'history_entries': 500,
                       'graphics_objects': len(record['graphics']),
                       'legacy_graphics_objects': len(tiny),
                       'migrated_graphics_objects': len(migrated['graphics']),

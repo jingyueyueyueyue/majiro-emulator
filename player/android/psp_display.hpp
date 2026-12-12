@@ -13,7 +13,7 @@ int psp_present_page(int page) {
     const auto response=majiro::pixels::command("present "+std::to_string(page)+" screen");
     need(response.rfind("OK",0)==0,response);
     if(presentation.presented==previous)presentation.redraw();
-    const majiro::android_host::FrameView scene{screen_width,screen_height,&screen_rgba};
+    const auto scene=screen_frame();
     const majiro::android_host::FrameView video{};
     const SDL_FRect rectangle{};
     if(presentation.presented==previous)need(presentation.draw(renderer,scene,video,true,false,rectangle),presentation.last_error);

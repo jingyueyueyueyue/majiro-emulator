@@ -31,7 +31,20 @@ function make_fixture()
   return vm,log
 end
 function capture(v)
-  return CODEC.encode(v:export_state())
+  local exported=v:export_state()
+  local position=0
+  local ids={}
+  for i,id in ipairs(v.thread_order)do
+    local present=not v.threads[id].finished or id==1 or id==v.thread_id
+    assert(present==(exported.threads[id]~=nil),'serialized thread membership changed')
+    if present then
+      ids[#ids+1]=id
+      if i<=v.schedule_cursor then position=#ids end
+    end
+  end
+  assert(table.concat(ids,',')==table.concat(exported.thread_order,','))
+  assert(exported.schedule_cursor==position,'checkpoint lost the round-robin cursor')
+  return CODEC.encode(exported)
 end
 function check_scenarios()
   local snapshots={}
@@ -45,6 +58,7 @@ function check_scenarios()
   for id,record in pairs(records)do assert(v.threads[id]==record and record.finished)end
   assert(#v.thread_order==257 and v.next_thread==258)
   snapshots[#snapshots+1]=capture(v)
+  v:select_thread(40);capture(v);v:select_thread(1)
   local first=v:spawn(10,{},false)
   local cleanup=v:spawn(8,{},false)
   local child=v:spawn(10,{},true)
@@ -85,6 +99,7 @@ function check_scenarios()
   local main=make_fixture();main.waiting=nil;main:exec_at(main:load('live-contexts.mjo'),100,{},true)
   main:run(20);assert(main.threads[1].finished)
   if main.active_thread_ids then assert(#main:active_thread_ids()==0)end
+  capture(main)
   main:exec_at(main:load('live-contexts.mjo'),400,{},true);main.status='running';main:run(20)
   assert(not main.threads[1].finished and main.waiting.kind=='yield')
   snapshots[#snapshots+1]=capture(main)

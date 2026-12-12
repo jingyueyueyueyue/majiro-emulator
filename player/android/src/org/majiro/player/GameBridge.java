@@ -30,13 +30,12 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.charset.Charset;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
+import java.util.regex.Pattern;
 import tv.danmaku.ijk.media.player.IjkMediaPlayer;
 import tv.danmaku.ijk.media.player.IMediaPlayer;
 
@@ -55,6 +54,7 @@ public final class GameBridge {
     private static volatile String launchFailure;
     private static final java.util.concurrent.atomic.AtomicInteger gameButtons=
         new java.util.concurrent.atomic.AtomicInteger();
+    private static final Pattern SAVE_FILENAME = Pattern.compile("[A-Za-z0-9_-][A-Za-z0-9_.-]{0,119}");
     private static File gameFiles;
     private static SaveMigration saveMigration;
     private static SaveObjectCatalog saveObjectCatalog;
@@ -187,7 +187,7 @@ public final class GameBridge {
         // Re-adding the same game through another parent grant keeps its saves.
         String stable=(fileMode?fileRoot.getAbsolutePath():tree.getAuthority())+"\n"+rootId;
         android.content.SharedPreferences locations=context.getSharedPreferences("game-save-roots",0);
-        String stableKey=hex(MessageDigest.getInstance("SHA-256").digest(stable.getBytes(StandardCharsets.UTF_8))).substring(0,24);
+        String stableKey=hash(stable.getBytes(StandardCharsets.UTF_8)).substring(0,24);
         String identity=locations.getString(stableKey,null);
         sourceIdentity=locations.getString(stableKey+"-source",stable);
         if(identity==null) {
@@ -202,7 +202,7 @@ public final class GameBridge {
             }
             identity=stableKey;
             for(String candidate:candidates) {
-                String legacy=hex(MessageDigest.getInstance("SHA-256").digest(candidate.getBytes(StandardCharsets.UTF_8))).substring(0,24);
+                String legacy=hash(candidate.getBytes(StandardCharsets.UTF_8)).substring(0,24);
                 if(new File(context.getFilesDir(),"games/"+legacy).isDirectory()){
                     identity=legacy;sourceIdentity=candidate;break;
                 }
@@ -806,15 +806,16 @@ public final class GameBridge {
         bitmap.recycle(); return result;
     }
 
-    public static int[] glyphs(String face, int height, int[] steps, String message, boolean boxed) {
+    public static byte[] glyphMask(String face, int height, int[] steps, String message, boolean boxed) {
         message=displayPcFontText(message);
         final int quality=fontQualityMode==0?1:4;
-        int[] codepoints = message.codePoints().toArray();
-        if(height<=0||height>4096||steps==null||(boxed?steps.length<2:steps.length!=codepoints.length))
+        if (height <= 0 || height > 4096 || steps == null ||
+                (boxed ? steps.length < 2 : steps.length != message.codePointCount(0, message.length())))
             throw new IllegalArgumentException("invalid glyph host geometry");
         // Measurement and rasterization must use the same font on the first
         // call too; loading a private face after measuring changes wrapping.
-        if (customTypeface == null && !patchTypefaceChecked&&"local".equals(translationMode())) {
+        final boolean localMode = "local".equals(translationMode());
+        if (customTypeface == null && !patchTypefaceChecked && localMode) {
             try {
                 byte[] bytes = readFile("patches/fonts/SourceHanSansSC-Regular.otf");
                 if (bytes != null) {
@@ -825,86 +826,23 @@ public final class GameBridge {
                 patchTypefaceChecked = true;
             } catch (Exception error) { throw new IllegalStateException("private font load failed", error); }
         }
-        int half = boxed ? steps[0] : 0;
-        int boxw = boxed ? steps[1] : 0;
-        Paint measure = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
-        Typeface privateFace = privateTypefaces.get(key(PatchTypography.family(face)));
-        if(privateFace==null&&!"local".equals(translationMode()))
-            privateFace=OriginalTypefaces.resolve(context,PatchTypography.family(face));
+        String family = PatchTypography.family(face);
+        Typeface privateFace = privateTypefaces.get(key(family));
+        if (privateFace == null && !localMode)
+            privateFace = OriginalTypefaces.resolve(context, family);
         Typeface resolvedFace=PatchTypography.apply(face,privateFace!=null?privateFace:
-            customTypeface!=null?customTypeface:Typeface.create(PatchTypography.family(face),Typeface.NORMAL));
+            customTypeface!=null?customTypeface:Typeface.create(family,Typeface.NORMAL));
         resolvedFace=resolvePcFontFace(resolvedFace);
-        StringBuilder cacheKeyBuilder=new StringBuilder(face.length()+message.length()+80);
-        cacheKeyBuilder.append(face).append('\0').append(height).append('\0').append(quality)
-            .append('\0').append(boxed?1:0);
-        for(int step:steps)cacheKeyBuilder.append('\0').append(step);
-        cacheKeyBuilder.append('\0').append(message);
-        String cacheKey=cacheKeyBuilder.toString();
-        int[] cached=glyphCache.get(resolvedFace,cacheKey);
-        if(cached!=null)return cached;
-        measure.setTypeface(resolvedFace);
-        measure.setTextLocale("local".equals(translationMode())?Locale.SIMPLIFIED_CHINESE:Locale.JAPANESE);
-        measure.setTextSize(height);
-        ArrayList<Integer> advances = new ArrayList<Integer>();
-        ArrayList<Integer> xs = new ArrayList<Integer>(), ys = new ArrayList<Integer>();
-        int x = 0, y = 0, max = 0;
-        for (int i = 0; i < codepoints.length; ++i) {
-            int cp = codepoints[i];
-            int advance = boxed ? (half == 0
-                ? (int)Math.ceil(measure.measureText(new String(Character.toChars(cp))))
-                : (cp < 128 ? half : half * 2)) : steps[i];
-            if(advance<0)throw new IllegalArgumentException("negative glyph advance");
-            if((long)x+advance>Integer.MAX_VALUE)
-                throw new IllegalStateException("glyph raster memory limit");
-            if (cp == '\n' || (boxed && boxw > 0 && x != 0 && x + advance > boxw)) {
-                if((long)y+2L*height>Integer.MAX_VALUE)
-                    throw new IllegalStateException("glyph raster memory limit");
-                max = Math.max(max, x); x = 0; y += height;
-                if (cp == '\n') { advances.add(0); xs.add(-1); ys.add(y); continue; }
-            }
-            advances.add(advance); xs.add(x); ys.add(y); x += advance;
-        }
-        int w = Math.max(1, Math.max(max, x)), h = Math.max(height, y + height);
-        if ((long) w * h * quality * quality > 16 * 1024 * 1024)
-            throw new IllegalStateException("glyph raster memory limit");
-        Bitmap bitmap = Bitmap.createBitmap(w * quality, h * quality, Bitmap.Config.ALPHA_8);
-        Canvas canvas = new Canvas(bitmap);
-        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
-        paint.setTypeface(resolvedFace);
-        paint.setTextLocale("local".equals(translationMode())?Locale.SIMPLIFIED_CHINESE:Locale.JAPANESE);
-        paint.setTextSize(height * quality);
-        paint.setColor(Color.WHITE);
-        GlyphCell cell=GlyphCell.measure(paint,codepoints,height*quality,quality);
-        for (int i = 0; i < codepoints.length; ++i) {
-            if (xs.get(i) < 0) continue;
-            String glyph = new String(Character.toChars(codepoints[i]));
-            float width = paint.measureText(glyph);
-            canvas.save();
-            canvas.translate(xs.get(i) * quality, ys.get(i) * quality+cell.baseline);
-            canvas.scale(width>0?(advances.get(i)*quality)/width:1,cell.verticalScale);
-            canvas.drawText(glyph, 0, 0, paint);
-            canvas.restore();
-        }
-        int samples=quality*quality;
-        int scaledHeight=h*quality;
-        int rowBytes=bitmap.getRowBytes();
-        ByteBuffer scratch=GlyphScratch.acquire(rowBytes*scaledHeight);
-        byte[] source=scratch.array();
-        bitmap.copyPixelsToBuffer(scratch); bitmap.recycle();
-        int[] result = new int[w * h + 2];
-        result[0] = w; result[1] = h;
-        for (int yy = 0; yy < h; ++yy) for (int xx = 0; xx < w; ++xx) {
-            int total = 0;
-            for (int sy = 0; sy < quality; ++sy) for (int sx = 0; sx < quality; ++sx)
-                total += source[(yy * quality + sy) * rowBytes + xx * quality + sx] & 255;
-            result[2 + yy * w + xx] = (total + samples/2) / samples;
-        }
-        glyphCache.put(resolvedFace,cacheKey,result);
-        return result;
+        return GlyphRasterizer.render(glyphCache, resolvedFace, localMode, height, quality, steps, message, boxed);
+    }
+
+    // Older native clients and the on-device pixel oracle use the int[] ABI.
+    public static int[] glyphs(String face, int height, int[] steps, String message, boolean boxed) {
+        return GlyphScratch.expand(glyphMask(face, height, steps, message, boxed));
     }
 
     private static File saved(String name) {
-        if (!name.matches("[A-Za-z0-9_-][A-Za-z0-9_.-]{0,119}"))
+        if (!SAVE_FILENAME.matcher(name).matches())
             throw new IllegalArgumentException("invalid save filename");
         return new File(gameFiles, name);
     }
@@ -918,17 +856,8 @@ public final class GameBridge {
         finally { Os.close(descriptor); }
     }
 
-    private static String hex(byte[] bytes) {
-        char[] result = new char[bytes.length * 2];
-        final String digits = "0123456789abcdef";
-        for (int i = 0; i < bytes.length; ++i) {
-            result[i * 2] = digits.charAt((bytes[i] & 255) >>> 4);
-            result[i * 2 + 1] = digits.charAt(bytes[i] & 15);
-        }
-        return new String(result);
-    }
     public static String hash(byte[] bytes) throws Exception {
-        return hex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        return SaveChunkIO.sha256(bytes);
     }
     private static void setMediaError(String value) {
         mediaError=value; mediaErrorSequence.incrementAndGet();
@@ -1216,6 +1145,18 @@ public final class GameBridge {
         } finally { bitmap.recycle(); }
     }
 
+    public static byte[] readSaveChunk(String name) throws Exception {
+        if (!name.endsWith(".mjb")) throw new IllegalArgumentException("invalid save chunk name");
+        File file = saved(name);
+        return file.isFile() ? SaveChunkIO.read(file, true) : null;
+    }
+
+    public static void writeSaveChunk(String name, byte[] data) throws Exception {
+        if (!name.endsWith(".mjb")) throw new IllegalArgumentException("invalid save chunk name");
+        SaveChunkIO.replace(saved(name), SaveChunkIO.encode(data));
+        syncSaveDirectory();
+    }
+
     public static String storage(String request) throws Exception {
         if(request.equals("psp_savedata_catalog"))return "OK data\n"+pspSavedata.catalog();
         if(request.startsWith("psp_savedata_read ")){
@@ -1241,7 +1182,7 @@ public final class GameBridge {
         if(head.startsWith("save_gc_delete "))return saveObjectCatalog.delete(head.substring(15),body);
         if(head.startsWith("save_gc_pack "))return saveObjectCatalog.pack(head.substring(13),body);
         if (head.equals("sha256"))
-            return "OK " + hex(MessageDigest.getInstance("SHA-256").digest(body.getBytes(StandardCharsets.UTF_8)));
+            return "OK " + hash(body.getBytes(StandardCharsets.UTF_8));
         if(head.equals("save_legacy_identity")){
             if(legacySaveIdentity==null)throw new IllegalStateException("legacy save identity is not initialized");
             return "OK "+legacySaveIdentity;

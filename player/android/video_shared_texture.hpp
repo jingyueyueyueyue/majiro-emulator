@@ -75,7 +75,7 @@ inline void set_share(EGLDisplay display, EGLContext context) {
 }
 inline void reset_share() { set_share(EGL_NO_DISPLAY, EGL_NO_CONTEXT); }
 // The consumer's ES3 context must be current for both acquisition and release.
-inline Frame acquire_latest(int generation = 0) {
+inline Frame acquire_latest(int generation = 0, int displayed_generation = 0, int displayed_sequence = 0) {
     std::lock_guard lock(detail::mutex);
     for (auto it = detail::sessions.rbegin(); it != detail::sessions.rend(); ++it) {
         auto session = it->second;
@@ -83,8 +83,16 @@ inline Frame acquire_latest(int generation = 0) {
         if (session->epoch != detail::share_epoch || detail::share_context == EGL_NO_CONTEXT || !session->retired.empty()) continue;
         int index = session->state.acquire();
         if (index < 0) continue;
+        auto& slot = session->slots[index];
+        // Compare the native publication while holding the producer lock.
+        // An already visible frame needs neither a token nor a new GPU
+        // consumer fence. Preserve both fences for the next real use.
+        if (session->generation == displayed_generation && slot.sequence == displayed_sequence) {
+            session->state.release(index);
+            return {};
+        }
         if (detail::next_token == INT_MAX) { session->state.release(index); return {}; }
-        auto& slot = session->slots[index]; detail::wait(slot.producer);
+        detail::wait(slot.producer);
         int token = ++detail::next_token;
         detail::leases.emplace(token, detail::Lease{session, index, eglGetCurrentDisplay(), eglGetCurrentContext()});
         return {slot.texture, slot.width, slot.height, slot.sequence, session->generation, token};
@@ -130,7 +138,9 @@ inline size_t collect_retired() {
     for (auto it = detail::sessions.begin(); it != detail::sessions.end();) {
         auto session = it->second;
         for (auto item = session->retired.begin(); item != session->retired.end();) {
-            if (item->display != display || item->context != context) { ++item; continue; }
+            // A new consumer can have the same EGL handle. Only nativeClose
+            // can release a destroyed consumer's still-quarantined slot.
+            if (item->destroyed || item->display != display || item->context != context) { ++item; continue; }
             if (!finished) {
                 glFinish();
                 if (glGetError() != GL_NO_ERROR) return 0;
@@ -205,6 +215,20 @@ Java_org_majiro_player_VideoSharedTexture_nativeValid(JNIEnv*, jclass, jint gene
     return found != detail::sessions.end() && found->second->epoch == detail::share_epoch
         && found->second->retired.empty() && detail::share_context != EGL_NO_CONTEXT ? JNI_TRUE : JNI_FALSE;
 }
+// A recycled EGL handle is not a share-group identity. Read the epoch of
+// the calling movie producer, never the epoch of an unrelated new owner.
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_majiro_player_VideoSharedTexture_nativeShareEpoch(JNIEnv*, jclass, jint generation) {
+    using namespace majiro::android_host::video_shared;
+    std::lock_guard lock(detail::mutex);
+    const auto found = detail::sessions.find(generation);
+    if (found == detail::sessions.end()) return 0;
+    const auto& session = *found->second;
+    if (session.state.closed() || !session.retired.empty() || session.epoch != detail::share_epoch ||
+        detail::share_context == EGL_NO_CONTEXT || session.display != eglGetCurrentDisplay() ||
+        session.context != eglGetCurrentContext()) return 0;
+    return static_cast<jlong>(session.epoch);
+}
 extern "C" JNIEXPORT jint JNICALL
 Java_org_majiro_player_VideoSharedTexture_nativeWritable(JNIEnv* env, jclass, jint generation, jint width, jint height) {
     using namespace majiro::android_host::video_shared;
@@ -218,12 +242,15 @@ Java_org_majiro_player_VideoSharedTexture_nativeWritable(JNIEnv* env, jclass, ji
     int index = session.state.writable(); if (index < 0) return 0;
     session.writing = index;
     auto& slot = session.slots[index]; detail::wait(slot.consumer); detail::wait(slot.producer);
-    if (!slot.texture) glGenTextures(1, &slot.texture);
+    const bool create = !slot.texture;
+    if (create) glGenTextures(1, &slot.texture);
     glBindTexture(GL_TEXTURE_2D, slot.texture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    if (create) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
     if (slot.width != width || slot.height != height) {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         slot.width = width; slot.height = height;

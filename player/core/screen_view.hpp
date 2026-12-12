@@ -1,7 +1,9 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 #include <functional>
 
@@ -9,10 +11,13 @@ namespace majiro::screen {
 // These are emulated client pixels. SDL/other hosts apply the final device
 // aspect fit after this operation, independently of the engine's own zoom.
 enum class Kind { modern = 0, fixed = 1, legacy = 2 };
+using SharedViewSink = std::function<std::shared_ptr<const std::vector<uint8_t>>(
+    int width, int height, std::vector<uint8_t>& pixels, bool comparable)>;
 
 class Frame {
     int width_ = 0, height_ = 0;
     std::vector<uint8_t> pixels_;
+    std::shared_ptr<const std::vector<uint8_t>> shared_;
     std::function<std::vector<uint8_t>()> pending_;
     void black(int64_t left, int64_t top, int64_t right, int64_t bottom) {
         left = std::max<int64_t>(0, left); top = std::max<int64_t>(0, top);
@@ -25,8 +30,24 @@ class Frame {
             }
     }
 public:
-    void reset() { width_ = height_ = 0; std::vector<uint8_t>().swap(pixels_);pending_={}; }
-    void defer(int width,int height,std::function<std::vector<uint8_t>()> pending){width_=width;height_=height;pending_=std::move(pending);}
+    void reset() {
+        width_ = height_ = 0;
+        std::vector<uint8_t>().swap(pixels_);
+        shared_.reset();
+        pending_ = {};
+    }
+    void defer(int width,int height,std::function<std::vector<uint8_t>()> pending) {
+        width_ = width; height_ = height;
+        shared_.reset();
+        pending_ = std::move(pending);
+    }
+    void retain(int width,int height,std::shared_ptr<const std::vector<uint8_t>> snapshot) {
+        if (width <= 0 || height <= 0 || !snapshot || snapshot->size() != size_t(width)*height*4)
+            throw std::runtime_error("invalid shared screen view");
+        width_ = width; height_ = height;
+        pending_ = {};
+        shared_ = std::move(snapshot);
+    }
     const std::vector<uint8_t>& compose(std::vector<uint8_t>& source, int width, int height,
                                        int32_t home_x, int32_t home_y, Kind kind) {
         if (width <= 0 || height <= 0 || source.size() != size_t(width) * height * 4)
@@ -35,16 +56,25 @@ public:
             throw std::runtime_error("unknown screen view profile");
         if (home_x == 0 && home_y == 0) {
             // Retain the unzoomed client for the next legacy border operation.
-            pending_={};pixels_.swap(source);
+            shared_.reset();pending_={};pixels_.swap(source);
             width_ = width; height_ = height;
             return pixels_;
         }
-        if(pending_){pixels_=pending_();pending_={};}
-        if (width_ != width || height_ != height) {
-            width_ = width; height_ = height;
+        // Only a partial legacy translation can expose the preceding client.
+        // The other profiles copy or blacken every pixel, even after a resize.
+        const bool needs_border = kind == Kind::legacy && (home_x % width || home_y % height);
+        if (needs_border && (width_ != width || height_ != height)) {
             pixels_.assign(source.size(), 0);
             for (size_t at = 3; at < pixels_.size(); at += 4) pixels_[at] = 255;
+        } else if (needs_border && pending_) {
+            pixels_ = pending_();
+        } else if (needs_border && shared_) {
+            pixels_ = *shared_;
+        } else {
+            pixels_.resize(source.size());
         }
+        shared_.reset();pending_={};
+        width_ = width; height_ = height;
         int64_t dx = home_x, dy = home_y;
         if (kind == Kind::legacy) {
             const int64_t rx = home_x % width, ry = home_y % height;

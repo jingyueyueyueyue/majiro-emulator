@@ -30,7 +30,53 @@ static void scalar_copy(uint8_t* output,const uint8_t* input,size_t bytes){
 static uint64_t hash(const Buffer& bytes){uint64_t value=14695981039346656037ull;
     for(auto byte:bytes){value^=byte;value*=1099511628211ull;}return value;}
 static double median(std::vector<double> samples){std::sort(samples.begin(),samples.end());return samples[samples.size()/2];}
+static void retained_view_checks(){
+    using majiro::screen::Frame;
+    using majiro::screen::Kind;
+    constexpr int w=5,h=3;
+    Buffer previous(w*h*4),next(w*h*4);
+    for(size_t i=0;i<previous.size();++i){
+        previous[i]=uint8_t(i*13+33);
+        next[i]=uint8_t(i*17+7);
+    }
+    struct View { Kind kind; int x,y; bool reads_border; };
+    const View views[]={
+        {Kind::modern,2,-1,false},{Kind::fixed,-1,1,false},{Kind::modern,-17,0,false},
+        {Kind::legacy,0,0,false},{Kind::legacy,w,-2*h,false},
+        {Kind::legacy,1,0,true},{Kind::legacy,-1,2,true},{Kind::legacy,0,-1,true}
+    };
+    for(const auto& view:views)for(bool resized:{false,true}){
+        // Swapping the dimensions preserves byte count but invalidates all borders.
+        const int old_w=resized?h:w,old_h=resized?w:h;
+        Frame eager,deferred,shared;
+        auto prior=previous;
+        eager.compose(prior,old_w,old_h,0,0,Kind::modern);
+        int restores=0;
+        deferred.defer(old_w,old_h,[&]{++restores;return previous;});
+        const auto lease=std::make_shared<const Buffer>(previous);
+        shared.retain(old_w,old_h,lease);
+        auto a=next,b=next,c=next;
+        const auto& expected=eager.compose(a,w,h,view.x,view.y,view.kind);
+        check(deferred.compose(b,w,h,view.x,view.y,view.kind)==expected,"deferred border RGBA");
+        check(shared.compose(c,w,h,view.x,view.y,view.kind)==expected,"shared border RGBA");
+        check(restores==int(view.reads_border&&!resized),"redundant or missing legacy restoration");
+        check(lease.use_count()==1&&*lease==previous,"immutable client retained or overwritten");
+    }
+    Frame mixed;
+    int restores=0;
+    mixed.defer(w,h,[&]{++restores;return next;});
+    const auto lease=std::make_shared<const Buffer>(previous);
+    mixed.retain(w,h,lease);
+    auto input=next;
+    check(mixed.compose(input,w,h,1,0,Kind::legacy)[16]==previous[16]&&restores==0,
+          "CPU client did not supersede pending GPU client");
+    mixed.retain(w,h,lease);
+    mixed.defer(w,h,[&]{++restores;return next;});
+    check(lease.use_count()==1&&mixed.compose(input,w,h,1,0,Kind::legacy)[16]==next[16]&&restores==1,
+          "GPU client did not supersede retained CPU client");
+}
 int main(){try{
+    retained_view_checks();
     std::mt19937 random(73129);majiro::screen::ZoomFrame zoomer;
     for(int test=0;test<2400;++test){
         const int width=1+int(random()%85),height=1+int(random()%81),zoom=1+int(random()%180);

@@ -393,7 +393,7 @@ function VM:trim_scripts(limit,deadline)
 end
 function VM:spawn(hash,args,child)
   local fn=self:resolve(hash)
-  if not fn then self:fail(string.format('thread function missing %08x',unsigned(hash))) end
+  if not fn then self:fail(string.format('thread function missing %08x',unsigned(hash)),'thread',hash,args)end
   local parent=self.thread_id
   local id=self.next_thread;self.next_thread=id+1
   local active=self:active_thread_ids()
@@ -405,7 +405,7 @@ function VM:spawn(hash,args,child)
   self:select_thread(parent)
   return id
 end
-function VM:inject_event(id,calls)
+function VM:inject_event(id,calls,hook_hash)
   -- Native do_event_single pushes callback frames on the target context,
   -- then restores the sender. A parent's wait belongs to its suspended
   -- frame, so callbacks run before that wait resumes.
@@ -415,7 +415,9 @@ function VM:inject_event(id,calls)
   if #calls==0 then return true end
   for _,call in ipairs(calls)do
     local script=self:load(call.script)
-    if not script.positions[call.offset]then self:fail('event callback source position missing')end
+    if not script.positions[call.offset]then
+      self:fail('event callback source position missing','event_callback',call.hash or hook_hash,call.args)
+    end
   end
   local sender=self.thread_id
   self:select_thread(id)
@@ -456,11 +458,19 @@ function VM:unwind()
   self:push(0);frame.cancel_cleanup=true;self:finish()
   if #self.frames>=depth then thread.unwind_depth=depth end
 end
-function VM:next_deadline(excluded_thread)
+-- A host asking for a wake delay needs both timers and runnable contexts.
+-- Keep deadline-only callers (replay and save reconstruction) single-valued.
+function VM:next_deadline(excluded_thread,delay)
   self:save_thread()
   local next_time
   for _,id in ipairs(self:active_thread_ids())do
     local t=self.threads[id]
+    if delay and not t.finished and #t.frames>0 then
+      local pending=t.waiting
+      if pending and pending.kind=='yield'then delay=0
+      elseif not pending or t.terminate_requested or t.pending_input or
+          pending.kind=='present'or pending.kind=='context'then delay=math.min(delay,1)end
+    end
     if id~=excluded_thread and not t.finished and t.waiting and
         (t.waiting.kind=='time'or t.waiting.kind=='movie'or t.waiting.kind=='audio')then
       local deadline=t.waiting.until_ms
@@ -468,19 +478,29 @@ function VM:next_deadline(excluded_thread)
       if deadline then next_time=math.min(next_time or math.huge,deadline)end
     end
   end
+  if delay then return next_time,delay end
   return next_time
 end
 function VM:frame() return self.frames[#self.frames] end
 function VM:float(value)return f32(value)end
-function VM:fail(reason)
+function VM:fail(reason,call_type,hash,args)
   local frame=self:frame()
   self.status='blocked'
   self.problem={
     reason=tostring(reason),script=frame and frame.script.name or '',
-    offset=self.current_offset or -1,line=frame and frame.line or 0,steps=self.steps,
+    offset=self.current_offset or -1,line=frame and frame.line or 0,steps=self.steps,thread=self.thread_id,
   }
-  error(string.format('%s@%08x line %d: %s',self.problem.script,
-    math.max(0,self.problem.offset),self.problem.line,self.problem.reason),0)
+  local detail=''
+  if call_type then
+    local problem=self.problem
+    problem.call_type=call_type
+    problem.hash=hash and unsigned(hash)
+    problem.argc=type(args)=='number'and args or type(args)=='table'and #args or 0
+    detail=string.format(' [%s hash=%s argc=%d thread=%s]',call_type,
+      problem.hash and string.format('%08x',problem.hash)or'?',problem.argc,tostring(self.thread_id))
+  end
+  error(string.format('%s@%08x line %d: %s%s',self.problem.script,
+    math.max(0,self.problem.offset),self.problem.line,self.problem.reason,detail),0)
 end
 function VM:push(value,kind)
   if value==nil then self:fail('nil cannot be placed on Majiro stack') end
@@ -531,6 +551,23 @@ function VM:argument_slice(args,first,last)
     values._types[target]=args._types and args._types[i]or value_type(args[i])
   end
   return values
+end
+-- Only the native decoder owns the compact execution cache. A data-only copy
+-- would detach its Lua tables from the userdata that fills them on misses.
+-- Keep all mutable script metadata and the lazy position map private.
+function M.stage_script(script,codec)
+  if not script or not script.compact_native_bytes or type(script.code)~='userdata'then
+    return codec.clone(script)
+  end
+  local memo={}
+  if script.execution_code then memo[script.execution_code]=script.execution_code end
+  if script.execution_indices then memo[script.execution_indices]=script.execution_indices end
+  local positions=script.positions
+  local meta=positions and getmetatable(positions)
+  if type(meta)=='table'and type(meta.__index)=='function'then
+    memo[positions]=setmetatable({},meta)
+  end
+  return codec.clone(script,memo)
 end
 function VM:load(name)
   -- Original script loading uses _splitpath's filename and replaces its
@@ -722,13 +759,15 @@ function VM:call(hash,args,wants_result,on_return)
       if args==nil then count=0
       elseif kind=='number'then count=args
       elseif kind=='table'then count=#args end
-      if count~=0 then self:fail('$set_syson_select@MENU compatibility requires 0 arguments')end
+      if count~=0 then
+        self:fail('$set_syson_select@MENU compatibility requires 0 arguments',wants_result and 'call'or'callp',hash,args)
+      end
       -- Enter the real source frame directly, preserving return continuations
       -- and checkpoint identity without inventing a missing-script frame.
       fn,args=setter,{0,_types={0}}
     end
   end
-  if not fn then self:fail(string.format('unresolved function %08x',hash)) end
+  if not fn then self:fail(string.format('unresolved function %08x',hash),wants_result and 'call'or'callp',hash,args)end
   self:enter(fn.script,fn.offset,args,wants_result,on_return)
 end
 local clear_table=table.clear
@@ -813,7 +852,7 @@ function VM:exec_function(hash,args)
   -- The native context is cleared before resolving this hash. Its PC is
   -- therefore zero: only loaded-script order supplies the fallback target.
   local fn=self.functions[unsigned(hash)]
-  if not fn then self:fail(string.format('unresolved function %08x',unsigned(hash)))end
+  if not fn then self:fail(string.format('unresolved function %08x',unsigned(hash)),'exec_function',hash,args)end
   self:exec_at(fn.script,fn.offset,args,true)
 end
 function VM:exit_context(reason)
@@ -867,6 +906,21 @@ function VM:unwind_input()
   thread.pending_input=nil;thread.unwind_depth=nil;self.waiting=nil
   self:jump(pending.offset)
 end
+local function export_thread(thread)
+  local saved={frames={}}
+  for k,v in pairs(thread)do if k~='frames'then saved[k]=v end end
+  for i,frame in ipairs(thread.frames)do
+    assert(type(frame.on_return)~='function','non-serializable VM continuation')
+    -- Snapshot tables can outlive the returning frame.
+    frame.storage=nil
+    local copy={}
+    for k,v in pairs(frame)do if k~='script'and k~='index'then copy[k]=v end end
+    local row=assert(frame.script.code[frame.index],'checkpoint outside bytecode')
+    copy.script=frame.script.name;copy.offset=row[1]
+    saved.frames[i]=copy
+  end
+  return saved
+end
 function VM:export_state()
   assert(not self.modal_dialog and not self.external_checker,
     'cannot checkpoint while an external owner request is pending')
@@ -882,34 +936,18 @@ function VM:export_state()
         directory=not self.scripts[source.name] and source.directory or nil}
     end
   end
-  local function export_threads(source)
-  local threads={}
-  for id,thread in pairs(source)do
+  -- Preserve the historical scheduler cursor without traversing every
+  -- terminated thread on each page. The finished main/current records
+  -- are retained by the save format even when absent from the active list.
+  local order=self:active_thread_ids()
+  if self.threads[1].finished or self.threads[self.thread_id].finished then order=self.thread_order end
+  local threads,thread_order,cursor={},{},0
+  for _,id in ipairs(order)do
+    local thread=self.threads[id]
     if not thread.finished or id==self.thread_id or id==1 then
-    local saved={}
-    for k,v in pairs(thread)do if k~='frames'then saved[k]=v end end
-    saved.frames={}
-    for i,frame in ipairs(thread.frames)do
-      assert(type(frame.on_return)~='function','non-serializable VM continuation')
-      -- Snapshot tables can outlive the returning frame.
-      frame.storage=nil
-      local copy={}
-      for k,v in pairs(frame)do if k~='script'and k~='index'then copy[k]=v end end
-      local row=assert(frame.script.code[frame.index],'checkpoint outside bytecode')
-      copy.script=frame.script.name;copy.offset=row[1]
-      saved.frames[i]=copy
-    end
-    threads[id]=saved
-    end
-  end
-  return threads
-  end
-  local threads=export_threads(self.threads)
-  local thread_order={};local cursor=0
-  for position,id in ipairs(self.thread_order)do
-    if threads[id]then
+      threads[id]=export_thread(thread)
       thread_order[#thread_order+1]=id
-      if position<=self.schedule_cursor then cursor=#thread_order end
+      if self.thread_positions[id]<=self.schedule_cursor then cursor=#thread_order end
     end
   end
   return {schema=1,scripts=scripts,threads=threads,thread_id=self.thread_id,
@@ -1372,7 +1410,7 @@ function VM:run(budget,deadline,clock,hard_deadline)
   -- before the following transition installs its old-picture cover. A repeated
   -- site in the same live call frame is a polling loop: leave it until the
   -- next host tick so input and the cached virtual clock can advance.
-  local yield_sites={}
+  local yield_sites
   self:save_thread()
   for _,id in ipairs(self:active_thread_ids())do
     local t=self.threads[id]
@@ -1391,10 +1429,12 @@ function VM:run(budget,deadline,clock,hard_deadline)
     local id
     local order=self:active_thread_ids()
     local low,high=1,#order
-    while low<=high do
-      local middle=math.floor((low+high)/2)
-      if self.thread_positions[order[middle]]<=self.schedule_cursor then low=middle+1
-      else high=middle-1 end
+    if high>1 then
+      while low<=high do
+        local middle=math.floor((low+high)/2)
+        if self.thread_positions[order[middle]]<=self.schedule_cursor then low=middle+1
+        else high=middle-1 end
+      end
     end
     for shift=1,#order do
       local position=(low+shift-2)%#order+1
@@ -1410,7 +1450,8 @@ function VM:run(budget,deadline,clock,hard_deadline)
         if self.status=='finished'then return self.status end
       else self:select_thread(1);return 'waiting'end
     else
-    self:select_thread(id)
+    -- The current context was saved immediately before the runnable scan.
+    if id~=self.thread_id then self:select_thread(id)end
     local generation=self.context_generation
     local quantum,quantum_limit=1,math.min(256,budget-consumed)
     while quantum<=quantum_limit do
@@ -1434,6 +1475,7 @@ function VM:run(budget,deadline,clock,hard_deadline)
       consumed=consumed+used;quantum=quantum+used
       if self.waiting and self.waiting.kind=='yield'then
         local frame=self:frame()
+        yield_sites=yield_sites or{}
         local sites=yield_sites[frame]
         if not sites then sites={};yield_sites[frame]=sites end
         if not sites[frame.index]then

@@ -21,8 +21,16 @@ def available_variants(baseline, current):
     return ([("before", baseline)] if baseline.is_file() else []) + [("after", current)]
 
 
+def production_tick(source):
+    # Supply a deterministic clock, but take the deadlines, phase helpers
+    # and flush interval from the same version as the tick under test.
+    start = source.index("\n", source.index("local budget_clock=")) + 1
+    timing = source[start:source.index("local last_font_quality", start)]
+    return timing + source[source.index("function PLAYER_TICK("):source.index("\nfunction PLAYER_SHUTDOWN")]
+
+
 def gate(runtime, source):
-    tick = source[source.index("function PLAYER_TICK("):source.index("\nfunction PLAYER_SHUTDOWN")]
+    tick = production_tick(source)
     helpers = source[source.index("local tick_serial=0"):source.index("options.native_present=function()")]
     lua = runtime(unpack_returned_tuples=True)
     lua.execute(r'''
@@ -39,9 +47,7 @@ def gate(runtime, source):
       local clock,last_font_quality,last_present_reply=0,nil,nil
       local configuration={environment={}}
       local budget_clock=function()return 0 end
-      local tick_budget_seconds,tick_hard_budget_seconds=0.010,0.032
-      local submitted_frames,last_flush=0,0
-      local section_cache_limit=12
+      local submitted_frames=0
       local save_maintenance={step=function()end}
       local update_online,update_instruction_hook,complete_presents,record_present=
         function()end,function()end,function()end,function()end

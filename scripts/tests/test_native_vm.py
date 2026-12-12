@@ -18,6 +18,7 @@ def run():
     folder = archive_dir("native_vm")
     inputs = [ROOT / path for path in ("player/core/lua_script.cpp", "player/core/lua_script.hpp",
         "player/core/native_vm.inc", "player/runtime/majiro_vm.lua", "player/runtime/player_boot.lua",
+        "player/runtime/majiro_codec.lua",
         "scripts/tests/native_vm_probe.cpp", "scripts/tests/native_vm_checks.lua")]
     source_hashes = {str(path.relative_to(ROOT)): sha256(path) for path in inputs}
     env = msvc_environment()

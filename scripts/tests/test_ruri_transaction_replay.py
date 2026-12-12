@@ -6,7 +6,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "convert"))
 from port_common import ROOT, timestamp, write_json
 from ruri_source_session import RuriSession
-from test_transaction_publication import native_present_checks, source_boundary_checks
+from test_transaction_publication import native_present_checks, production_tick, source_boundary_checks
 
 BASE = ROOT / "archive/2026-12/20261203_render_followup"
 
@@ -45,7 +45,7 @@ class Replay(RuriSession):
 
     def bind_tick(self, source):
         helpers = source[source.index("local tick_serial=0"):source.index("vm:begin('start.mjo')")]
-        tick = source[source.index("function PLAYER_TICK("):source.index("\nfunction PLAYER_SHUTDOWN")]
+        tick = production_tick(source)
         self.lua.globals()["REPLAY_VM"] = self.vm
         self.lua.globals()["REPLAY_SYSTEM"] = self.system
         self.lua.globals()["REPLAY_OPTIONS"] = self.options
@@ -55,10 +55,8 @@ class Replay(RuriSession):
           local configuration={environment={}}
           local clock,last_font_quality,last_present_reply=0,nil,nil
           local budget_clock=function()return 0 end
-          local tick_budget_seconds,tick_hard_budget_seconds=0.010,0.032
-          local submitted_frames,last_flush=0,0
+          local submitted_frames=0
           local last_invalidation_state
-          local section_cache_limit=12
           local save_maintenance={step=function()end}
           local complete_presents=function()end
           local record_present=function(generation)system.presented(generation)end

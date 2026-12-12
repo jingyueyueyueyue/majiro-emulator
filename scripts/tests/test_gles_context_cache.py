@@ -10,7 +10,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1] / name) for name in ("bu
 from build_player_core import msvc_environment
 from port_common import ROOT, archive_dir, timestamp, write_json
 from test_render_pipeline_recovery import FAKE_SDL
-from test_single_swap_presentation import CHECKS, available_modes
+from test_single_swap_presentation import available_modes, presentation_checks
 from gles_test_support import ANGLE, import_libraries, include_headers
 
 
@@ -21,8 +21,9 @@ static EGLBoolean counted_make_current(EGLDisplay d,EGLSurface draw,EGLSurface r
  ++egl_context_switches;last_make_target=reinterpret_cast<uintptr_t>(context);last_make_result=eglMakeCurrent(d,draw,read,context);return last_make_result;
 }
 '''
-    assert CHECKS.count('#define eglSwapBuffers counted_swap') == 1
-    text = CHECKS.replace('#define eglSwapBuffers counted_swap', hook + '#define eglMakeCurrent counted_make_current\n#define eglSwapBuffers counted_swap')
+    text = presentation_checks()
+    assert text.count('#define eglSwapBuffers counted_swap') == 1
+    text = text.replace('#define eglSwapBuffers counted_swap', hook + '#define eglMakeCurrent counted_make_current\n#define eglSwapBuffers counted_swap')
     text = text.replace('#undef eglSwapBuffers', '#undef eglMakeCurrent\n#undef eglSwapBuffers')
     anchor = ' const auto mixed_native=native_swaps;const auto mixed_sdl=fake::presents;'
     replacement = anchor + '''
@@ -31,7 +32,7 @@ static EGLBoolean counted_make_current(EGLDisplay d,EGLSurface draw,EGLSurface r
  const auto mixed_context_retentions=p.resident.context_retentions;
 #endif
 '''
-    assert CHECKS.count(anchor) == 1
+    assert text.count(anchor) == 1
     text = text.replace(anchor, replacement)
     anchor = ' <<",\\"mixed_sdl_presents\\":"<<mixed_sdl<<",\\"movie_top_down_rgba\\":true'
     replacement = ' <<",\\"mixed_sdl_presents\\":"<<mixed_sdl<<",\\"mixed_context_switches\\":"<<mixed_context_switches\n' \

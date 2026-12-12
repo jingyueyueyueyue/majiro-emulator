@@ -35,13 +35,18 @@ class Gles3Display {
 #else
         const auto surface=eglGetCurrentSurface(EGL_DRAW);
 #endif
+        const bool current=eglGetCurrentContext()==context_;
+        // SDL can take back the thread and replace the window surface while
+        // a presenter binding is retained. Its old restore target is stale.
+        if(!current)retained_={};
         if(surface==EGL_NO_SURFACE){error="SDL Android EGL surface unavailable";return false;}
-        if(eglGetCurrentContext()==context_){
-            if(eglGetCurrentSurface(EGL_DRAW)==surface&&eglGetCurrentSurface(EGL_READ)==surface)return true;
-            if(make_current(display_,surface,surface,context_)){
-                if(retained_.changed){retained_.draw=surface;retained_.read=surface;}return true;
+        if(current){
+            if((eglGetCurrentSurface(EGL_DRAW)!=surface||eglGetCurrentSurface(EGL_READ)!=surface)&&
+               !make_current(display_,surface,surface,context_)){
+                error="rebind integer EGL surface: "+std::to_string(eglGetError());return false;
             }
-            error="rebind integer EGL surface: "+std::to_string(eglGetError());return false;
+            if(retained_.changed){retained_.draw=surface;retained_.read=surface;}
+            return true;
         }
         if(renderer_){
             const auto started=SDL_GetTicksNS();
@@ -49,17 +54,16 @@ class Gles3Display {
             renderer_flush_ns+=SDL_GetTicksNS()-started;
             if(!flushed){error=SDL_GetError();return false;}
         }
-        previous={eglGetCurrentDisplay(),eglGetCurrentContext(),eglGetCurrentSurface(EGL_DRAW),eglGetCurrentSurface(EGL_READ),true};
-        if(previous.display!=display_||previous.context==EGL_NO_CONTEXT){error="SDL EGL context unavailable";previous.changed=false;return false;}
+        if(eglGetCurrentDisplay()!=display_||eglGetCurrentContext()==EGL_NO_CONTEXT){error="SDL EGL context unavailable";return false;}
         // Restore SDL to the replacement surface too; never bind the retired
         // draw/read surface when leaving the shared presentation context.
-        previous.draw=surface;previous.read=surface;
-        if(!make_current(display_,surface,surface,context_)){error="make integer EGL context current: "+std::to_string(eglGetError());previous.changed=false;return false;}
+        if(!make_current(display_,surface,surface,context_)){error="make integer EGL context current: "+std::to_string(eglGetError());return false;}
+        previous={display_,sdl_context_,surface,surface,true};
         return true;
     }
     void leave(const Previous& previous,bool retain=false){
         if(!previous.changed)return;
-        if(retain){retained_=previous;retained_.display=display_;retained_.context=sdl_context_;++context_retentions;return;}
+        if(retain){retained_=previous;++context_retentions;return;}
         make_current(previous.display,previous.draw,previous.read,previous.context);retained_={};
     }
     bool surface_size(int& width,int& height,std::string& error){
@@ -167,10 +171,7 @@ public:
     EGLContext shared_context()const{return certified_?context_:EGL_NO_CONTEXT;}
     bool with_context(const std::function<bool()>& action,std::string& error,bool retain=false){
         Previous previous;if(!enter(previous,error))return false;
-        const auto restore=[&]{
-            if(retained_.changed){const auto saved=retained_;retained_={};make_current(saved.display,saved.draw,saved.read,saved.context);}
-            else if(previous.changed){auto restored=previous;restored.display=display_;restored.context=sdl_context_;leave(restored);}
-        };
+        const auto restore=[&]{leave(previous.changed?previous:retained_);};
         try{const bool ok=action();if(ok&&retain)leave(previous,true);else restore();return ok;}
         catch(...){restore();throw;}
     }
@@ -178,10 +179,19 @@ public:
         if(!initialize(renderer,error))return false;
         return with_context([&]{cpu_scene_=false;return pixels.render(list,error);},error,true);
     }
-    bool draw(SDL_Renderer* renderer,const majiro::render::DisplayList& list,std::string& error){
+    bool draw(SDL_Renderer* renderer,const majiro::render::DisplayList& list,std::string& error,bool prepared=false){
         if(!initialize(renderer,error))return false;
-        return with_context([&]{cpu_scene_=false;int w,h;if(!pixels.render(list,error)||!surface_size(w,h,error))return false;
-            const auto view=output_view(w,h);return pixels.present(w,h,true,error,&view)&&swap(error);},error,true);
+        return with_context([&]{
+            // Exposure and shared overlays change the window, not the list's
+            // integer target. CPU uploads or reinitialization replace it.
+            if(!prepared||cpu_scene_||pixels.width()!=list.width||pixels.height()!=list.height){
+                cpu_scene_=false;
+                if(!pixels.render(list,error))return false;
+            }
+            int w,h;if(!surface_size(w,h,error))return false;
+            const auto view=output_view(w,h);
+            return pixels.present(w,h,true,error,&view)&&swap(error);
+        },error,true);
     }
     bool scene_frame(SDL_Renderer* renderer,int width,int height,const std::vector<uint8_t>& bytes,uint64_t revision,std::string& error){
         if(!initialize(renderer,error))return false;
@@ -200,7 +210,7 @@ public:
     // owner as display lists. SDL only swaps when GLES initialization fails.
     bool draw_cpu(SDL_Renderer* renderer,int width,int height,const std::vector<uint8_t>* scene,
                   uint64_t revision,const std::vector<uint8_t>* video,int video_width,int video_height,
-                  const SDL_FRect& rectangle,std::string& error){
+                  const SDL_FRect& rectangle,std::string& error,bool video_unchanged=false){
         if(!initialize(renderer,error))return false;
         if(scene&&!scene_frame(renderer,width,height,*scene,revision,error))return false;
         return with_context([&]{int w,h;if(!surface_size(w,h,error))return false;
@@ -209,19 +219,29 @@ public:
             if(video){
                 if(video_width<=0||video_height<=0||uint64_t(video_width)*video_height*4!=video->size()){
                     error="invalid CPU movie frame";return false;}
-                if(!cpu_video_){glGenTextures(1,&cpu_video_);}
-                glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,cpu_video_);
-                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-                glPixelStorei(GL_UNPACK_ALIGNMENT,1);glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
-                const auto upload_started=SDL_GetTicksNS();
-                if(cpu_video_width_!=video_width||cpu_video_height_!=video_height){
-                    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,video_width,video_height,0,GL_RGBA,GL_UNSIGNED_BYTE,video->data());
-                    cpu_video_width_=video_width;cpu_video_height_=video_height;
-                }else glTexSubImage2D(GL_TEXTURE_2D,0,0,0,video_width,video_height,GL_RGBA,GL_UNSIGNED_BYTE,video->data());
-                pixels.upload_ns+=SDL_GetTicksNS()-upload_started;
-                pixels.record_upload(video->size(),majiro::render::Texture::UploadOrigin::dynamic);
-                ++pixels.full_texture_uploads;
+                // A scene-only refresh still needs the overlay, but the last
+                // successfully presented movie texels can stay resident.
+                const bool resize=!cpu_video_||cpu_video_width_!=video_width||cpu_video_height_!=video_height;
+                if(resize||!video_unchanged){
+                    const bool create=!cpu_video_;
+                    if(create)glGenTextures(1,&cpu_video_);
+                    glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,cpu_video_);
+                    if(create){
+                        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+                        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+                        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+                        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+                    }
+                    glPixelStorei(GL_UNPACK_ALIGNMENT,1);glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
+                    const auto upload_started=SDL_GetTicksNS();
+                    if(resize){
+                        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,video_width,video_height,0,GL_RGBA,GL_UNSIGNED_BYTE,video->data());
+                        cpu_video_width_=video_width;cpu_video_height_=video_height;
+                    }else glTexSubImage2D(GL_TEXTURE_2D,0,0,0,video_width,video_height,GL_RGBA,GL_UNSIGNED_BYTE,video->data());
+                    pixels.upload_ns+=SDL_GetTicksNS()-upload_started;
+                    pixels.record_upload(video->size(),majiro::render::Texture::UploadOrigin::dynamic);
+                    ++pixels.full_texture_uploads;
+                }
                 // Movie rectangles belong to the current SDL client, even
                 // when the retained CPU scene has a different resolution.
                 int logical_w=0,logical_h=0;

@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -17,6 +18,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 extern "C" {
 #include "lua.h"
@@ -61,13 +63,13 @@ std::vector<uint8_t> java_read(const std::string& path,bool asset=false,bool* fo
     if(!asset){file_bytes+=size;++file_reads;}
     return raw;
 }
-std::string hash(const std::vector<uint8_t>& data){
+template<class Bytes> std::string hash(const Bytes& data){
     hash_bytes+=data.size();++hash_calls;
     BCRYPT_ALG_HANDLE algorithm=nullptr;BCRYPT_HASH_HANDLE digest=nullptr;
     need(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0,"SHA provider");
     need(BCryptCreateHash(algorithm,&digest,nullptr,0,nullptr,0,0)>=0,"SHA creation");
     uint8_t bytes[32]{};
-    auto status=BCryptHashData(digest,const_cast<PUCHAR>(data.data()),ULONG(data.size()),0);
+    auto status=BCryptHashData(digest,const_cast<PUCHAR>(reinterpret_cast<const UCHAR*>(data.data())),ULONG(data.size()),0);
     if(status>=0)status=BCryptFinishHash(digest,bytes,sizeof(bytes),0);
     BCryptDestroyHash(digest);BCryptCloseAlgorithmProvider(algorithm,0);need(status>=0,"SHA digest");
     std::ostringstream out;out<<std::hex<<std::setfill('0');
@@ -93,20 +95,192 @@ std::string convert(const std::vector<uint8_t>& bytes,const char* from,const cha
     need(WideCharToMultiByte(target,flags,wide.data(),int(wide.size()),result.data(),count,nullptr,usedp)==count&&!used,
         "unmappable fixture text");return result;
 }
-// Keep the exact production storage callback in this fixture. A binary hash
-// must finish through hash(byte[]) before the Java String transport is reached.
-using jstring=void*;
+// The production storage callback is extracted below. Simulate only JNI,
+// including the trailing representation flag supplied by SaveChunkIO.
+using jstring=std::string*;
+using jbyteArray=std::string*;
+using jbyte=signed char;
 struct TextTransport {
-    void* CallStaticObjectMethod(void*,void*,void*){throw std::runtime_error("unexpected text storage transport");}
+    std::map<std::string,std::string> chunks;
+    std::string input,payload,reply;
+    std::string* CallStaticObjectMethod(void*,std::string_view operation,jstring name){
+        if(operation=="storage"){
+            need(*name=="save_read index.mjs"||name->starts_with("pc_"),"unexpected text storage request");
+            reply="OK text";return &reply;
+        }
+        need(operation=="readSaveChunk","unexpected chunk read");
+        auto found=chunks.find(*name);
+        return found==chunks.end()?nullptr:&found->second;
+    }
+    void CallStaticVoidMethod(void*,std::string_view operation,jstring name,jbyteArray data){
+        need(operation=="writeSaveChunk"&&name->ends_with(".mjb"),"unexpected chunk write");
+        chunks[*name]=*data+char(0);
+    }
+    int GetArrayLength(jbyteArray data){return int(data->size());}
+    void GetByteArrayRegion(jbyteArray data,int at,int count,jbyte* output){
+        need(at==0&&size_t(count)==data->size(),"incomplete chunk transport");
+        std::memcpy(output,data->data(),count);
+    }
     void DeleteLocalRef(void*){}
 } text_transport;
 TextTransport* env=&text_transport;
 void* bridge=nullptr;
-void* java_string(const std::string&){throw std::runtime_error("binary hash crossed Java String boundary");}
-void* method(const char*,const char*){throw std::runtime_error("unexpected text storage method");}
+jstring java_string(const std::string& input){env->input=input;return &env->input;}
+jbyteArray byte_array(std::string_view bytes){env->payload=bytes;return &env->payload;}
+std::string_view method(std::string_view name,std::string_view signature){
+    need((name=="readSaveChunk"&&signature=="(Ljava/lang/String;)[B")||
+         (name=="writeSaveChunk"&&signature=="(Ljava/lang/String;[B)V")||
+         (name=="storage"&&signature=="(Ljava/lang/String;)Ljava/lang/String;"),"storage method signature");
+    return name;
+}
 void checked_java(){}
-std::string native_string(void*){throw std::runtime_error("unexpected text storage response");}
+std::string native_string(jstring value){return *value;}
+namespace jni_probe {
+using jobject=void*;using jclass=void*;using jthrowable=void*;using jstring=void*;
+using jint=int;using jintArray=std::vector<int>*;
+struct Java {
+    bool pending=false;
+    int fault=0,refs=0,strings=0;
+    std::vector<int> array;
+    bool ExceptionCheck(){return pending;}
+    void ExceptionClear(){pending=false;}
+    void* local(int point){
+        if(point==fault){pending=true;return nullptr;}
+        ++refs;return this;
+    }
+    void* ExceptionOccurred(){return local(1);}
+    void* FindClass(const char*){return local(2);}
+    void* GetMethodID(void* cls,const char*,const char*){
+        need(cls&&!pending,"invalid class lookup");pending=fault==3;return pending?nullptr:this;
+    }
+    void* CallObjectMethod(void* obj,void* method){
+        need(obj&&method&&!pending,"invalid Throwable.toString");return local(4);
+    }
+    const char* GetStringUTFChars(void* message,void*){
+        need(message&&!pending,"invalid message");if(fault==5){pending=true;return nullptr;}
+        ++strings;return "original throwable";
+    }
+    void ReleaseStringUTFChars(void*,const char*){--strings;}
+    void DeleteLocalRef(void* obj){if(obj)--refs;}
+    void* NewGlobalRef(void*){pending=fault==6;return pending?nullptr:this;}
+    jintArray NewIntArray(size_t n){
+        if(fault==7){pending=true;return nullptr;}
+        ++refs;array.resize(n);return &array;
+    }
+    void SetIntArrayRegion(jintArray a,int,size_t n,const int* data){
+        need(a&&!pending,"invalid int array");pending=fault==8;std::copy_n(data,n,a->data());
+    }
+    int GetArrayLength(jintArray a){need(a&&!pending,"invalid bitmap");return int(a->size());}
+    void GetIntArrayRegion(jintArray a,int,int n,int* data){
+        std::copy_n(a->data(),n,data);pending=fault==9;
+    }
+} java;
+Java* env=&java;
+void* throwable_to_string=nullptr;
+}
 #include "text_loader.inc"
+namespace jni_probe {
+void verify(){
+    for(int fault=0;fault<=9;++fault){
+        java.fault=fault;
+        throwable_to_string=fault==0?&java:nullptr;
+        bool caught=false;
+        try{
+            if(fault<=5){java.pending=true;checked_java();}
+            else if(fault==6)global_reference(java.local(0));
+            else bitmap_values(int_array({1,1,123}));
+        }catch(const std::runtime_error& error){
+            caught=true;
+            need(std::string(error.what())==(fault>=1&&fault<=5?"Java host error":"original throwable"),
+                 "secondary JNI failure lost its fallback");
+        }
+        need(caught&&!java.pending&&!java.refs&&!java.strings,"JNI failure leaked a reference or exception");
+    }
+    java.fault=0;
+    for(auto values:std::vector<std::vector<int>>{{},{1,1},{-1,1,0},{2,2,0}}){
+        try{bitmap_values(int_array(values));}catch(const std::runtime_error&){continue;}
+        throw std::runtime_error("invalid bitmap accepted");
+    }
+    need(bitmap_values(int_array({1,1,123})).back()==123&&!java.refs,"valid bitmap after JNI failures");
+}
+}
+void check_lua_failures(){
+    lua_pushliteral(lua,"sentinel");
+    auto reject=[](const char* source,const char* expected){
+        try{
+            execute(source,"failure fixture",6);
+            tick_status(lua);
+        }catch(const std::runtime_error& error){
+            need(std::string(error.what()).find(expected)!=std::string::npos,"unexpected Lua diagnostic");
+            need(lua_gettop(lua)==1&&argument(lua,1)=="sentinel","error stack imbalance");
+            return;
+        }
+        throw std::runtime_error("Lua failure accepted");
+    };
+    reject("error('original reason',0)","original reason");
+    reject("error(setmetatable({}, {__tostring=function() error('secondary') end}))","Lua error (table)");
+    reject("error(nil)","Lua error (nil)");
+    reject("error(false)","Lua error (boolean)");
+    reject("return 'blocked',77,0,'broken.mjo',0,false","blocked script=broken.mjo steps=77");
+    reject("return nil,0,0,nil,0,false","invalid PLAYER_TICK status");
+    execute("return 'finished',12,0,'ok.mjo',0,false","valid fixture",6);
+    need(std::strcmp(tick_status(lua),"finished")==0&&lua_gettop(lua)==7,"valid tick lost results");
+    lua_settop(lua,0);
+}
+void check_relocation_cache(){
+    const uint8_t code[]={0x2c,8,0,0,0,0,0x2b,8,0x2b,8};
+    std::vector<uint8_t> raw(32,0);
+    std::memcpy(raw.data(),"MajiroObjV1.000",16);
+    raw[28]=sizeof(code);
+    raw.insert(raw.end(),std::begin(code),std::end(code));
+    const std::vector<majiro::ScriptRelocation> repairs{{0,6,8}};
+    const auto fixed=majiro::repair_script_jumps(raw,repairs);
+    auto decode=[](const auto&){return std::string{};};
+    const std::string digest(64,'b');
+    const auto policy=std::getenv("MAJIRO_SCRIPT_PARSE_CACHE");
+    const bool enabled=!policy||std::strcmp(policy,"0")!=0;
+    for(int pass=0;pass<2;++pass)for(bool patched:{false,true}){
+        if(patched)majiro::push_script(lua,"repair.mjo",fixed,digest,decode,repairs);
+        else majiro::push_script(lua,"repair.mjo",raw,digest,decode);
+        lua_getfield(lua,-1,"compact_parse_cached");
+        need(lua_tointeger(lua,-1)==(pass&&enabled),"unexpected relocation cache ownership");
+        lua_pop(lua,1);
+        lua_getfield(lua,-1,"code");lua_pushinteger(lua,1);lua_gettable(lua,-2);
+        lua_rawgeti(lua,-1,3);
+        need(lua_tointeger(lua,-1)==(patched?8:6),"stale jump target from another relocation plan");
+        lua_pop(lua,3); // Retain both original scripts while probing warm entries.
+    }
+    lua_settop(lua,0);
+}
+void check_save_transport(const std::string& every_byte){
+    const auto name=std::string(64,'a')+".mjb";
+    auto send=[](const std::string& request){
+        lua_settop(lua,0);
+        lua_pushlstring(lua,request.data(),request.size());
+        return storage(lua);
+    };
+    need(send("save_read "+name)==1&&argument(lua,-1)=="OK absent","missing save chunk");
+    for(const auto& bytes:std::vector<std::string>{"",every_byte,std::string(60000,'\xff')}){
+        need(send("save_write "+name+"\n"+bytes)==1&&argument(lua,-1)=="OK","save write reply");
+        need(env->chunks.at(name)==bytes+char(0),"save write changed binary bytes");
+        for(char flag:{0,1}){
+            env->chunks.at(name).back()=flag;
+            need(send("save_read "+name)==2&&argument(lua,-2)=="OK data\n"+bytes&&
+                 lua_isboolean(lua,-1)&&lua_toboolean(lua,-1)==flag,"save bytes or packed flag");
+        }
+    }
+    auto reject=[&](const std::string& request){
+        try{send(request);}catch(const std::runtime_error&){return;}
+        throw std::runtime_error("malformed save transport accepted");
+    };
+    reject("save_write "+name+"\n"+std::string(60001,'x'));
+    for(const auto& malformed:std::vector<std::string>{"","bad\x02",std::string(60002,0)}){
+        env->chunks.at(name)=malformed;reject("save_read "+name);
+    }
+    for(const char* text:{"save_read index.mjs","pc_slots"})
+        need(send(text)==1&&argument(lua,-1)=="OK text","legacy storage routing");
+    env->chunks.clear();lua_settop(lua,0);
+}
 int guarded(lua_State* state,lua_CFunction callback){
     try{return callback(state);}catch(const std::exception& error){lua_pushstring(state,error.what());}
     return lua_error(state);
@@ -176,11 +350,15 @@ int wmain(int argc,wchar_t** argv){
             binary_hash_inputs.emplace_back(1,char(value));every_byte+=char(value);
         }
         binary_hash_inputs.push_back(every_byte);
+        jni_probe::verify();
+        check_lua_failures();
+        check_relocation_cache();
+        check_save_transport(every_byte);
         for(const auto& raw:binary_hash_inputs){
             const auto request="sha256\n"+raw;
             lua_pushlstring(lua,request.data(),request.size());
             need(storage(lua)==1,"storage hash did not return one value");
-            need(argument(lua,-1)=="OK "+hash({raw.begin(),raw.end()}),"binary storage hash differs from raw bytes");
+            need(argument(lua,-1)=="OK "+hash(raw),"binary storage hash differs from raw bytes");
             lua_settop(lua,0);
         }
         std::ifstream file(argv[2],std::ios::binary);std::string plan((std::istreambuf_iterator<char>(file)),{});
@@ -274,7 +452,7 @@ int wmain(int argc,wchar_t** argv){
         // Exact identity uses content and owner scope; original and online agree.
         std::string identity="text-resources-v2\n"+std::string(translation_mode=="local"?"local":"original");
         for(const auto& row:text_snapshot)identity+="\n"+row.first+"\n"+row.second;
-        auto source_hash=hash({identity.begin(),identity.end()});
+        auto source_hash=hash(identity);
         lua_getglobal(lua,"RES");lua_getfield(lua,-1,"identity");lua_pushstring(lua,source_hash.c_str());
         need(lua_pcall(lua,1,1,0)==0,"fixture identity");auto final_hash=argument(lua,-1);lua_settop(lua,0);
         lua_getglobal(lua,"executed");auto executed=lua_tointeger(lua,-1);lua_pop(lua,1);
@@ -306,7 +484,7 @@ int wmain(int argc,wchar_t** argv){
             }
             break;
         }
-        std::cout<<"{\"status\":\"passed\",\"binary_hash_cases\":"<<binary_hash_inputs.size()
+        std::cout<<"{\"status\":\"passed\",\"lua_failure_checks\":true,\"binary_save_checks\":true,\"binary_hash_cases\":"<<binary_hash_inputs.size()
           <<",\"scripts\":"<<parsed_scripts<<",\"resources\":"<<text_snapshot.size()
           <<",\"executed_replacements\":"<<executed<<",\"adapter_scripts\":"<<anchors
           <<",\"stale_rejections\":"<<rejected<<",\"identity\":\""<<final_hash

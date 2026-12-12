@@ -103,6 +103,7 @@ static uint64_t graphics_revision=0,last_composed_revision=0;
 static std::string last_composed_request;
 static std::vector<int> last_composed_pages;
 static majiro::screen::Frame screen_view;
+static majiro::screen::SharedViewSink shared_view_sink;
 static unsigned frame_session=0;
 static std::mutex guard;
 static void reset_presentation() {
@@ -2056,7 +2057,12 @@ static std::string run(const std::string& request) {
         // the already-composited screen a second time over an old frame.
         if(has_rows)majiro::screen::copy_opaque(result.rgba.data(),result.rgba.data(),result.rgba.size());
         const std::vector<uint8_t>* output=&result.rgba;
-        if(op=="presentview"||op=="presentzoom")
+        // At zero home the ordinary client is exactly the raster scratch.
+        // A sharing sink retains it for both the owner and any later legacy
+        // border read, even if this publication is replaced before drawing.
+        const bool share_view=op=="presentview"&&path=="screen"&&home_x==0&&home_y==0&&
+            kind>=0&&kind<=2&&shared_view_sink;
+        if(!share_view&&(op=="presentview"||op=="presentzoom"))
             output=&screen_view.compose(result.rgba,result.w,result.h,home_x,home_y,
                 static_cast<majiro::screen::Kind>(kind));
         if(zoom&&(zoom!=result.w||zoom!=result.h)){
@@ -2069,11 +2075,16 @@ static std::string run(const std::string& request) {
         if(presenting){
             const bool comparable=last_target==path&&last_width==result.w&&last_height==result.h;
             last_target.clear();last_composed_request.clear();
-            // Screen-view buffers retain legacy border pixels and must stay
-            // owned by screen_view. Only disposable raster scratch can move.
-            const bool changed=output==&result.rgba
-                ?present_rgba_owned(result.w,result.h,result.rgba,path,comparable)
-                :present_rgba(result.w,result.h,*output,path,comparable);
+            bool changed;
+            if(share_view){
+                auto snapshot=shared_view_sink(result.w,result.h,result.rgba,comparable);
+                screen_view.retain(result.w,result.h,std::move(snapshot));
+                changed=true;
+            }else if(output==&result.rgba){
+                changed=present_rgba_owned(result.w,result.h,result.rgba,path,comparable);
+            }else{
+                changed=present_rgba(result.w,result.h,*output,path,comparable);
+            }
             last_target=path;last_width=result.w;last_height=result.h;
             last_composed_request=request;last_composed_revision=graphics_revision;
             last_composed_pages=std::move(composed_pages);

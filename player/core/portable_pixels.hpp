@@ -1,16 +1,35 @@
 #pragma once
 #include "majiro_image.hpp"
 #include "display_list.hpp"
+#include "screen_view.hpp"
 #include <cstdint>
 #include <array>
 #include <optional>
 #include <functional>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 namespace majiro::pixels {
 struct GlyphRaster {
     int width = 0, height = 0;
     std::vector<uint8_t> alpha;
+
+    // GlyphScratch appends two little-endian dimensions to the alpha plane.
+    static GlyphRaster unpack(std::vector<uint8_t> bytes) {
+        if (bytes.size() <= 8 || bytes.size() > 16u * 1024 * 1024 + 8)
+            throw std::runtime_error("invalid glyph mask size");
+        const auto pixels = bytes.size() - 8;
+        auto dimension = [&](size_t at) {
+            return uint32_t(bytes[at]) | (uint32_t(bytes[at + 1]) << 8)
+                | (uint32_t(bytes[at + 2]) << 16) | (uint32_t(bytes[at + 3]) << 24);
+        };
+        const auto width = dimension(pixels), height = dimension(pixels + 4);
+        if (uint64_t(width) * height != pixels)
+            throw std::runtime_error("invalid glyph mask dimensions");
+        bytes.resize(pixels);
+        return {int(width), int(height), std::move(bytes)};
+    }
 };
 struct TriangleVertex {
     float x, y, alpha;
@@ -29,6 +48,9 @@ struct Host {
     // Optional ownership transfer for disposable composition scratch only.
     // The host may swap the vector with a reusable buffer before returning.
     std::function<bool(int, int, std::vector<uint8_t>&, bool comparable)> present_owned_frame;
+    // Accept an unzoomed client and return the immutable bytes retained by
+    // the presentation queue. A later legacy offset may need its borders.
+    majiro::screen::SharedViewSink present_shared_view;
 };
 void install(Host callbacks);
 std::string command(const std::string& request);

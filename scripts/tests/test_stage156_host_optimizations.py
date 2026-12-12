@@ -94,7 +94,7 @@ def main() -> int:
             path.write_text(text, encoding="utf8")
             stubs.append(path)
         production = [ANDROID / name for name in (
-            "PatchManifest.java", "TextMode.java", "EngineFeatures.java", "GlyphCache.java",
+            "PatchManifest.java", "TextMode.java", "EngineFeatures.java", "GlyphCache.java", "GlyphScratch.java",
             "SaveChunkIO.java", "TranslationService.java", "TranslationCacheKeys.java")]
         fixtures = [ROOT / "scripts/tests" / name for name in (
             "Stage156HostOptimizationChecks.java", "Stage156TranslationHostChecks.java",

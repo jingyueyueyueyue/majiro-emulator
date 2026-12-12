@@ -48,6 +48,7 @@ def native_build(formal, folder):
         ("std::string key(", "std::vector<uint8_t> read_at("),
         ("bool read_patch(", "void rebuild_members("),
         ("void text_field(", "double numeric("),
+        ("std::string lua_failure_message(", "void verify_patch_member("),
         ("void verify_patch_member(const std::string& name,const std::vector<uint8_t>& raw){",
          "std::vector<uint8_t> parse_hex("),
         ("int resource_text(", "int script_file_read("),
@@ -59,6 +60,9 @@ def native_build(formal, folder):
         "std::string decode_source(const std::vector<uint8_t>&,const majiro::TextSource&);\n"
     )
     selected = declarations + "\n".join(host[host.index(a):host.index(b, host.index(a))] for a, b in spans)
+    selected += "\nnamespace jni_probe {\n" + host[host.index("void checked_java();"):host.index("void initialize_jni()")]
+    selected += host[host.index("void checked_java() {"):host.index("jmethodID method(")]
+    selected += host[host.index("jintArray int_array("):host.index("jstring java_string(")] + "\n}\n"
     (folder / "text_loader.inc").write_text(selected, encoding="utf8")
     definitions = opcode_table(formal / "references/majiro-py/opcodes.py")
     (folder / "majiro_opcodes.hpp").write_text(

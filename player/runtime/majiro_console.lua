@@ -191,24 +191,27 @@ function M.install(define,state,options,emit)
         for _,record in ipairs(records)do
           part,x,y=record.text,record.x,record.y;steps={};c.y=record.y;c.x=record.x
           for char in part:gmatch('[%z\1-\127\194-\244][\128-\191]*')do
-            local width=advance(char);steps[#steps+1]=tostring(width);c.x=c.x+width
+            local width=advance(char);steps[#steps+1]=width;c.x=c.x+width
           end
           segment()
         end
       end
     end
     if not reused then
+      local chars={}
       for char in entry.text:gmatch('[%z\1-\127\194-\244][\128-\191]*')do
-        local width=advance(char)
-        if char=='\n'then
+        local newline=char=='\n'
+        local width=not newline and advance(char)
+        if newline or(c.x>area[2]and c.x+width>area[2]+area[4])then
+          part=table.concat(chars);chars={}
           segment();c.x=area[2];c.y=c.y+font[4];x,y=c.x,c.y
-        else
-          if c.x>area[2]and c.x+width>area[2]+area[4]then
-            segment();c.x=area[2];c.y=c.y+font[4];x,y=c.x,c.y
-          end
-          part=part..char;steps[#steps+1]=tostring(width);c.x=c.x+width
+        end
+        if not newline then
+          chars[#chars+1]=char
+          steps[#steps+1]=width;c.x=c.x+width
         end
       end
+      part=table.concat(chars)
       segment()
     end
     if entry.voice then

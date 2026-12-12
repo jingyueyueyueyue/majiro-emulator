@@ -18,11 +18,12 @@ final class MovieShaderCache {
         }
     }
     private static final class Entry {
-        final long display, context;
+        final long display, context, shareEpoch;
         final Program program;
-        Entry(long display, long context, Program program) {
+        Entry(long display, long context, long shareEpoch, Program program) {
             this.display = display;
             this.context = context;
+            this.shareEpoch = shareEpoch;
             this.program = program;
         }
     }
@@ -75,16 +76,19 @@ final class MovieShaderCache {
         }
     }
 
-    static synchronized Program acquire(EGLDisplay display, EGLContext context) throws IOException {
+    static synchronized Program acquire(EGLDisplay display, EGLContext context, long shareEpoch) throws IOException {
+        // For legacy libraries or detached producers the caller owns this program.
+        if (shareEpoch == 0) return compile();
         long displayHandle = display.getNativeHandle();
         long contextHandle = context.getNativeHandle();
-        if (cached != null && cached.display == displayHandle && cached.context == contextHandle
+        if (cached != null && cached.shareEpoch == shareEpoch
+            && cached.display == displayHandle && cached.context == contextHandle
             && GLES20.glIsProgram(cached.program.id)) {
             ++hits;
             return cached.program;
         }
         Program program = compile();
-        cached = new Entry(displayHandle, contextHandle, program);
+        cached = new Entry(displayHandle, contextHandle, shareEpoch, program);
         return program;
     }
 

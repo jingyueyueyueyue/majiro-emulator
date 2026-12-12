@@ -7,11 +7,15 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Read known save roots and copy immutable objects before publishing an index. */
 final class SaveMigration {
+    private static final Pattern SAVE_FILENAME=Pattern.compile("[A-Za-z0-9_-][A-Za-z0-9_.-]{0,119}");
+    private static final Pattern INDEX=Pattern.compile("index(?:_[0-9a-f]{64})?\\.mjs");
+    private static final Pattern OBJECT=Pattern.compile("(?:[0-9a-f]{64}\\.mjb|thumb_[0-9a-f]{64}\\.png)");
     private final File current;
     private final ArrayList<File> roots=new ArrayList<File>();
 
@@ -32,15 +36,11 @@ final class SaveMigration {
             if(bytes<0)throw new IOException("legacy archive missing: "+name);
             value.append(':').append(bytes);
         }
-        byte[] hash=java.security.MessageDigest.getInstance("SHA-256")
-            .digest(value.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        StringBuilder encoded=new StringBuilder();
-        for(byte b:hash)encoded.append(String.format(java.util.Locale.ROOT,"%02x",b&255));
-        return encoded.toString();
+        return SaveChunkIO.sha256(value.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     private File file(int root,String name) throws Exception {
-        if(root<0||root>=roots.size()||!name.matches("[A-Za-z0-9_-][A-Za-z0-9_.-]{0,119}"))
+        if(root<0||root>=roots.size()||!SAVE_FILENAME.matcher(name).matches())
             throw new IllegalArgumentException("invalid legacy save location");
         File base=roots.get(root),value=new File(base,name);
         if(!value.getCanonicalFile().getParentFile().equals(base))
@@ -52,7 +52,7 @@ final class SaveMigration {
         JSONArray result=new JSONArray();
         for(int root=0;root<roots.size();++root){
             File[] indexes=roots.get(root).listFiles(value->value.isFile()&&
-                value.getName().matches("index(?:_[0-9a-f]{64})?\\.mjs"));
+                INDEX.matcher(value.getName()).matches());
             if(indexes==null)continue;
             Arrays.sort(indexes,(a,b)->a.getName().compareTo(b.getName()));
             if(indexes.length>256)throw new IOException("too many legacy save indexes");
@@ -70,7 +70,7 @@ final class SaveMigration {
     }
 
     void copy(int root,String name) throws Exception {
-        if(!name.matches("(?:[0-9a-f]{64}\\.mjb|thumb_[0-9a-f]{64}\\.png)"))
+        if(!OBJECT.matcher(name).matches())
             throw new IllegalArgumentException("legacy copy requires an immutable save object");
         File source=file(root,name),destination=file(0,name);
         if(!source.isFile())throw new IOException("legacy save object missing: "+name);

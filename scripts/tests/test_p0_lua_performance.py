@@ -136,7 +136,8 @@ BOOT_STUBS = {
     "runtime/majiro_text_resources.lua": """return {new=function()return {
       preflight=function()end,identity=function(value)return value end,
       apply=function(script)return script end}end}""",
-    "runtime/majiro_store.lua": "return {new=function()return {load_index=function()return {profile={}}end}end}",
+    "runtime/majiro_store.lua": """return {new=function()return {
+      load_index=function()return {profile={}}end,load_profile=function()return {}end}end}""",
     "runtime/majiro_save_compatibility.lua": """return {new=function()return {
       recover=function()return {recovered=0,rejected=0,conflicts=0}end,
       accepts=function()return true end}end}""",

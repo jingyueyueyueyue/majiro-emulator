@@ -16,9 +16,12 @@ import java.nio.*;
 import java.util.*;
 public final class RenderMemoryChecks {
  static void check(boolean value,String why){if(!value)throw new AssertionError(why);}
- static int[] raster(int key){
-  int[] mask=new int[96*24+2];mask[0]=96;mask[1]=24;
-  for(int i=2;i<mask.length;i++)mask[i]=(key*17+i*31+(i>>>4))&255;
+ static GlyphCache.Key key(Object face,String text){
+  return new GlyphCache.Key(face,false,24,4,new int[]{96},text,false);
+ }
+ static byte[] raster(int key){
+  byte[] mask=GlyphScratch.mask(96,24);
+  for(int i=2;i<96*24+2;i++)mask[i-2]=(byte)(key*17+i*31+(i>>>4));
   return mask;
  }
  static String trace(boolean after){
@@ -29,10 +32,11 @@ public final class RenderMemoryChecks {
   for(int i=0;i<keys.length;i++)keys[i]="retained-line-"+i;
   long began=System.nanoTime(),hits=0,misses=0,allocated=0,checksum=0;
   for(int repeat=0;repeat<12;repeat++)for(int i=0;i<keys.length;i++){
-   int[] value=cache.get(face,keys[i]);
-   if(value==null){value=raster(i);cache.put(face,keys[i],value);misses++;allocated+=4L*value.length;}
+   GlyphCache.Key layout=key(face,keys[i]);
+   byte[] value=cache.get(layout);
+   if(value==null){value=raster(i);cache.put(layout,value);misses++;allocated+=value.length;}
    else hits++;
-   for(int sample=2;sample<value.length;sample+=97)checksum=checksum*31+value[sample];
+   for(int sample=0;sample<value.length-8;sample+=97)checksum=checksum*31+(value[sample]&255);
   }
   long elapsed=System.nanoTime()-began;
   return "{\"hits\":"+hits+",\"misses\":"+misses+",\"allocated_mask_bytes\":"+allocated+
@@ -56,14 +60,14 @@ public final class RenderMemoryChecks {
   check(RenderMemoryPolicy.glyphEntries(8_000_000_000L,128,false)==32,"small heap glyph entries");
   check(RenderMemoryPolicy.glyphBytes(8_000_000_000L,512,true)==8*m,"low memory glyph bytes");
   GlyphCache bounded=new GlyphCache(2,64);
-  Object face=new Object();int[] first={1,2,3};
-  bounded.put(face,"one",first);bounded.put(face,"two",new int[]{4,5,6});
-  check(bounded.get(face,"one")==first,"published mask identity");
-  bounded.put(face,"three",new int[]{7,8,9});
-  check(bounded.get(face,"two")==null&&bounded.get(face,"one")==first,"entry LRU");
-  check(bounded.get(new Object(),"one")==null,"font identity");
-  bounded.put(face,"huge",new int[100]);
-  check(bounded.get(face,"one")==first&&bounded.bytes()<=64,"oversized mask preserves useful cache");
+  Object face=new Object();byte[] first=GlyphScratch.mask(1,1);
+  bounded.put(key(face,"one"),first);bounded.put(key(face,"two"),GlyphScratch.mask(1,1));
+  check(bounded.get(key(face,"one"))==first,"published mask identity");
+  bounded.put(key(face,"three"),GlyphScratch.mask(1,1));
+  check(bounded.get(key(face,"two"))==null&&bounded.get(key(face,"one"))==first,"entry LRU");
+  check(bounded.get(key(new Object(),"one"))==null,"font identity");
+  bounded.put(key(face,"huge"),new byte[100]);
+  check(bounded.get(key(face,"one"))==first&&bounded.bytes()<=64,"oversized mask preserves useful cache");
   ByteBuffer one=GlyphScratch.acquire(1024),two=GlyphScratch.acquire(512);
   check(one==two&&two.position()==0&&two.limit()==512,"scratch reuse resets bounds");
   ByteBuffer grown=GlyphScratch.acquire(2048);
@@ -96,8 +100,8 @@ public final class RenderMemoryChecks {
 def run():
     source_dir=ROOT/"player/android/src/org/majiro/player"
     before=ROOT/"archive/2026-12/20261203_performance_p0/before/player/android/src/org/majiro/player/GameBridge.java"
-    # The cache algorithm is unchanged: only the constructor budget changes.
-    # Pin its old limits so this guard also runs in a clean source checkout.
+    # Hold the mask format constant across cache budgets. Report the previous
+    # int[] payload separately for the same number of misses.
     baseline_entries,baseline_mib=32,8
     if before.is_file():
         match=re.search(r"glyphCache=new GlyphCache\((\d+),(\d+)L\*1024\*1024\)",before.read_text("utf8"))
@@ -124,6 +128,7 @@ def run():
         "before_misses":baseline["misses"],"after_misses":after["misses"],
         "before_allocated_mask_bytes":baseline["allocated_mask_bytes"],
         "after_allocated_mask_bytes":after["allocated_mask_bytes"],
+        "legacy_bytes_for_after_misses":after["misses"]*(96*24+2)*4,
         "before_median_ms":statistics.median(row["elapsed_ns"]for row in report["before"])/1e6,
         "after_median_ms":statistics.median(row["elapsed_ns"]for row in report["after"])/1e6,
         "checksum":baseline["checksum"],

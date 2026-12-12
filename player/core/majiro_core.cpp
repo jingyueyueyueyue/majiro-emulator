@@ -145,12 +145,17 @@ ScriptSummary read_script(const std::vector<uint8_t>& data,
     boundaries.reserve(code.size()/6);
     std::vector<bool> valid_target(code.size());
     std::vector<int64_t> targets;
-    while (in.pos < code.size()) {
+    try {
+      while (in.pos < code.size()) {
         boundaries.push_back(static_cast<uint32_t>(in.pos));
         valid_target[in.pos]=true;
         uint16_t opcode = in.word();
         auto definition = opcode_definition(opcode);
-        require(definition != kOpcodes.end(), "unknown MJO opcode");
+        if (definition == kOpcodes.end()) {
+            std::ostringstream message;
+            message << "unknown MJO opcode 0x" << std::hex << opcode;
+            throw std::runtime_error(message.str());
+        }
         for (const char* field = definition->encoding; *field; ++field) {
             switch (*field) {
             case 's': {
@@ -179,6 +184,11 @@ ScriptSummary read_script(const std::vector<uint8_t>& data,
             default: throw std::runtime_error("unsupported opcode field definition");
             }
         }
+      }
+    } catch (const std::runtime_error& error) {
+        std::ostringstream message;
+        message << error.what() << " at offset 0x" << std::hex << boundaries.back();
+        throw std::runtime_error(message.str());
     }
     const auto contains = [&](uint32_t offset) {
         return offset < valid_target.size() && valid_target[offset];

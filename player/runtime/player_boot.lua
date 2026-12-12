@@ -32,6 +32,9 @@ local mode=HOST.text_mode and HOST.text_mode()or'original'
 local patch_config={raw_metadata='',text_adapter={kind='',path=''}}
 if mode=='local'then
   patch_config=module('runtime/majiro_json.lua').decode(assert(HOST.patch_configuration(),'patch manifest configuration missing'))
+  -- An explicitly empty directory tells GameBridge to reject all loose
+  -- image overrides. Avoid hashing filenames and probing JNI in that case.
+  if HOST.set_image_patches then HOST.set_image_patches(patch_config.image_directory~='')end
 end
 local resources=module('runtime/majiro_text_resources.lua').new(mode,patch_config,HOST,module)
 startup_phase('patch')
@@ -74,7 +77,7 @@ function PLAYER_PHASE_TIMING(active)tick_phases=active and{}or nil;phase_name=ni
 function PLAYER_TICK_PHASES()return tick_phases end
 local tick_budget_seconds=0.010
 local tick_hard_budget_seconds=0.032
-local last_flush=0
+local last_flush,profile_error
 local profile_flush_interval=30000
 local section_cache_limit=12
 local last_font_quality
@@ -123,7 +126,7 @@ startup_phase('save_recovery')
 if HOST.debug_output and(recovery.recovered>0 or recovery.rejected>0 or recovery.conflicts>0)then
   HOST.debug_output('save recovery: '..module('runtime/majiro_json.lua').encode(recovery),'',0)
 end
-local persisted=store:load_index().profile or {}
+local persisted=store:load_profile()or{}
 local save_maintenance=module('runtime/majiro_store_gc.lua').new(store,HOST.storage,function(message)
   if HOST.debug_output then HOST.debug_output(message,'',0)end
 end)
@@ -182,6 +185,7 @@ local options={
   history_layout_cache=configuration.environment.MAJIRO_HISTORY_LAYOUT_CACHE~='0',
   registry_write_dedup=configuration.environment.MAJIRO_SAVE_WRITE_DEDUP~='0',
   deferred_save_pixels=HOST.deferred_save_pixels and configuration.environment.MAJIRO_DEFERRED_SAVE_PIXELS~='0',
+  incremental_checkpoint_marks=configuration.environment.MAJIRO_INCREMENTAL_CHECKPOINT_MARKS~='0',
   event_driven_console=HOST.event_driven_console and configuration.environment.MAJIRO_EVENT_DRIVEN_CONSOLE~='0',
   display_animation_clock=HOST.display_animation_clock,
   save_recipe_single_replay=configuration.environment.MAJIRO_SAVE_RECIPE_SINGLE_REPLAY~='0',
@@ -383,10 +387,11 @@ function PLAYER_TICK(now,event)
     local quality=requested==2 and(system.providers['$is_fast_mode'](vm,empty_args or{})~=0 and 0 or 1)or requested
     if quality~=last_font_quality then HOST.service('font_quality',tostring(quality));last_font_quality=quality end
   end
+  local run_result,tick_started
   if not system.dialogs.active()then
     phase('vm_us')
-    local tick_started=budget_clock()
-    vm:run(30000,tick_started+tick_budget_seconds,budget_clock,
+    tick_started=budget_clock()
+    run_result=vm:run(30000,tick_started+tick_budget_seconds,budget_clock,
       tick_started+tick_hard_budget_seconds)
   end
   local state=system.state
@@ -414,10 +419,24 @@ function PLAYER_TICK(now,event)
   -- Persist actual changes at a settled input/reading boundary, at most once
   -- per 30 seconds. There is no save timer that wakes the VM during typing.
   -- Explicit saves/system_end/shutdown still publish immediately.
-  local settled=not vm.host_budget_exhausted and not state.dirty and not state.animation_active and
-    (state.reading_wait or state.ui_waiting)and vm.status=='waiting'
-  if state.persist_dirty and settled and now-last_flush>=profile_flush_interval then
-    system.saves.flush(vm);last_flush=now
+  -- run() reports whether the scheduler ran out of runnable threads.
+  -- vm.status describes the lifetime of the entire script, including waits.
+  local waiting=run_result=='waiting'and not vm.modal_dialog and not vm.external_checker and
+    not vm.host_budget_exhausted
+  local settled=waiting and not state.dirty and not state.animation_active and
+    not source_present_pending and state.invalidate~=false and (state.reading_wait or state.ui_waiting)
+  -- Restoring a slot rewinds the game clock. Reuse the monotonic budget
+  -- sample so an older save cannot disable periodic writes for hours.
+  local elapsed=HOST.monotonic_seconds and tick_started and tick_started*1000 or now
+  if tick_started and (not last_flush or elapsed<last_flush)then last_flush=elapsed end
+  if state.persist_dirty and settled and elapsed-last_flush>=profile_flush_interval then
+    last_flush=elapsed
+    local ok,why=pcall(system.saves.flush,vm)
+    if ok then profile_error=nil
+    else
+      profile_error=tostring(why)
+      if HOST.debug_output then pcall(HOST.debug_output,'Profile save pending: '..profile_error,'',0)end
+    end
   end
   phase('maintenance_us')
   if settled then
@@ -425,7 +444,7 @@ function PLAYER_TICK(now,event)
     save_maintenance:step()
     system.saves.maintenance_step()
   end
-  if vm.status=='waiting'and vm.section_script_count>section_cache_limit then
+  if waiting and vm.section_script_count>section_cache_limit then
     vm:trim_scripts(section_cache_limit,os.clock()+0.002)
   end
   local delay,animating=1,false
@@ -633,7 +652,7 @@ function PLAYER_STATUS()
     translation=online and online.stats or nil,
     last_syscall=vm.last_syscall and{hash=vm.last_syscall.hash,opcode=vm.last_syscall.opcode}or nil,
     memory_kib=collectgarbage('count'),save_stats=system.saves.stats(),
-    save_maintenance=save_maintenance:status(),
+    save_maintenance=save_maintenance:status(),profile_error=state.persist_dirty and profile_error or nil,
     frontbuffer=state.frontbuffer,invalidate_depth=state.invalidate_depth,
     invalidation_enabled=state.invalidate,submitted_frames=submitted_frames,last_present_reply=last_present_reply}
 end

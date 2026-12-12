@@ -61,6 +61,7 @@ def main():
 def migration_checks():
     from importlib import import_module
     from test_lua_vm_save_scheduling_20261210 import make_system, module
+    from test_save_maintenance import Fixture
     cases = []
     for kind in ('lua51', 'luajit21'):
         lua = import_module('lupa.' + kind).LuaRuntime(unpack_returned_tuples=True)
@@ -103,6 +104,39 @@ def migration_checks():
         assert migrated['state']['progress']['read']['other.mjo:4'] is None
         assert migrated['state']['progress']['read']['other.mjo:99'] is True
         cases[-1]['unloaded_scripts_migrate_at_idle'] = True
+        # A legacy profile can lack the script-visit table. Once its only
+        # offset is retired, $is_read must still work after a cold restart.
+        fixture = Fixture(kind)
+        lua = fixture.lua
+        policy = lua.table_from({'progress_codec': fixture.module('majiro_progress.lua')})
+        def reopen():
+            return fixture.stores.new(fixture.codec, fixture.host, 'a' * 64, None, policy)
+        store = reopen()
+        index = store.load_index(store)
+        index.profile = lua.eval("""{progress={read={['old.mjo:4']=true},
+          lines={['old-source:3']=true},pictures={}}}""")
+        store.commit(store, index)
+        script = lua.eval("""{name='old.mjo',source_sha256='old-source',line_count=8,
+          code={{0,0x83a,3},{4,0x840,'fixture'}}}""")
+        system, _ = make_system(lua, progress=store.load_index(store).profile.progress,
+                                store=store, readmark_script=lambda name: script)
+        system.progress_maintenance(lua.table())
+        system.saves.flush(lua.eval('{globals={[0]={}}}'))
+        cold = reopen()
+        saved = cold.load_index(cold).profile.progress
+        assert saved.read['old.mjo:4'] is None and saved.lines['old-source:3']
+        restarted, _ = make_system(lua, progress=saved)
+        assert restarted.providers['$is_read'](lua.table(), lua.table_from(['old.mjo'])) == 1
+        cases[-1]['visit_after_last_offset_retired'] = True
+        # Older system exports can have only pictures/lines, or a numeric
+        # custom mark which cannot be parsed as a script and bytecode offset.
+        marks = lua.eval("{lines={['source:1']=true}}")
+        make_system(lua, progress=marks)
+        assert marks.pictures is not None and marks.read is not None
+        marks.read[42] = True
+        legacy, _ = make_system(lua, progress=marks)
+        assert legacy.state.progress.read[42] is True
+        cases[-1]['partial_profile_and_unknown_keys_preserved'] = True
     return cases
 
 

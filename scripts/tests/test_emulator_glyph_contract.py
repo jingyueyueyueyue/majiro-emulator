@@ -11,7 +11,13 @@ from port_common import ROOT, archive_dir, read_json, sha256, timestamp, write_j
 
 def run():
     production = ROOT/"player/android/src/org/majiro/player/GameBridge.java"
-    body = method(production.read_text("utf8"), "public static int[] glyphs(")
+    host = production.read_text("utf8")
+    renderer = production.with_name("GlyphRasterizer.java").read_text("utf8")
+    body = "\n".join((method(host, "public static byte[] glyphMask("),
+                      method(host, "public static int[] glyphs("),
+                      "static " + method(renderer, "final class GlyphRasterizer")))
+    native = (ROOT / "player/android/game_host.cpp").read_text("utf8")
+    assert 'method("glyphMask", "(Ljava/lang/String;I[ILjava/lang/String;Z)[B")' in native
     folder = archive_dir("glyph_contract")
     source = r"""
 package org.majiro.player;
@@ -42,37 +48,95 @@ public class GameBridge{
  }
  static class Paint{
   static final int ANTI_ALIAS_FLAG=1,SUBPIXEL_TEXT_FLAG=2;
-  Typeface face;float size;Paint(int f){}
+  static int allocations;
+  Typeface face;float size;Paint(int f){++allocations;}
   void setTypeface(Typeface t){face=t;}void setTextSize(float s){size=s;}
   void setTextLocale(Locale l){}
-  float measureText(String s){return face.custom?8:2;}
+  float measureText(String s){return (face.custom?8:2)*(size/10f);}
   void setColor(int c){}
  }
  static class Color{static final int WHITE=-1;}
  static class Bitmap{
   static int allocations;static class Config{static final Config ARGB_8888=new Config();static final Config ALPHA_8=new Config();}
-  static Bitmap createBitmap(int w,int h,Config c){allocations++;return new Bitmap();}
-  void getPixels(int[] d,int o,int st,int x,int y,int w,int h){}
-  int getRowBytes(){return 64;}void copyPixelsToBuffer(ByteBuffer b){}
-  void recycle(){}
+  static int recycled;
+  int stride,rows;
+  static Bitmap createBitmap(int w,int h,Config c){
+   allocations++;Bitmap b=new Bitmap();b.stride=(w+3)&~3;b.rows=h;return b;
+  }
+  int getRowBytes(){return stride;}
+  void copyPixelsToBuffer(ByteBuffer b){
+   for(int y=0;y<rows;++y)for(int x=0;x<stride;++x)b.put((byte)(231+x*17+y*31));
+  }
+  void recycle(){++recycled;}
  }
  static class Canvas{
-  Canvas(Bitmap b){}void save(){}void translate(float x,float y){}void scale(float x,float y){}
-  void drawText(String s,float x,float y,Paint p){}void restore(){}
+  static final StringBuilder drawn=new StringBuilder();
+  static float left,top,scaleX,scaleY;
+  Canvas(Bitmap b){drawn.setLength(0);}
+  void save(){}void restore(){}
+  void translate(float x,float y){left=x;top=y;}
+  void scale(float x,float y){scaleX=x;scaleY=y;}
+  void drawText(String s,float x,float y,Paint p){drawn.append(s);}
  }
  static class GlyphCell{
-  float baseline=8,verticalScale=1;
-  static GlyphCell measure(Paint p,int[] c,int h,int q){return new GlyphCell();}
+  static int[] measured;
+  float baseline=8,verticalScale=.75f;
+  static GlyphCell measure(Paint p,String[] c,int h,int q){
+   if(p.size!=h)throw new AssertionError("cell measured at wrong raster size");
+   measured=Arrays.stream(c).mapToInt(s->s.codePointAt(0)).toArray();return new GlyphCell();
+  }
  }
  // METHOD
- static void check(boolean b,String why){if(!b)throw new AssertionError(why);}
+ static int checks;
+ static void check(boolean b,String why){if(!b)throw new AssertionError(why);++checks;}
+ static void pixels(int w,int h,int quality){
+  fontQualityMode=quality==1?0:1;
+  int[] steps={w};
+  byte[] mask=glyphMask("face",h,steps,"A",false);
+  check(mask.length==w*h+8,"packed mask length");
+  int[] ints=glyphs("face",h,steps,"A",false);
+  check(ints.length==w*h+2&&ints[0]==w&&ints[1]==h,"legacy dimensions");
+  for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+   int sum=0;
+   for(int yy=0;yy<quality;yy++)for(int xx=0;xx<quality;xx++)
+    sum+=(231+(x*quality+xx)*17+(y*quality+yy)*31)&255;
+   int samples=quality*quality,expected=(sum+samples/2)/samples;
+   check(ints[2+y*w+x]==expected&&(mask[y*w+x]&255)==expected,"alpha byte, stride or rounding");
+  }
+  ints[2]=-1;
+  check(glyphs("face",h,steps,"A",false)[2]>=0,"legacy caller corrupted cached alpha");
+ }
  public static void main(String[]args){
   int[] first=glyphs("face",10,new int[]{0,10},"AA",true);
   check(first[0]==8&&first[1]==20,"first layout measured a different font");
+  int paints=Paint.allocations,allocations=Bitmap.allocations;
+  check(paints==1,"layout and raster should share one Paint");
   int[] second=glyphs("face",10,new int[]{0,10},"AA",true);
   check(Arrays.equals(first,second),"first frame differs from subsequent layout");
-  int allocations=Bitmap.allocations;
-  check(first==second,"identical font/layout missed cache");
+  byte[] packed=glyphMask("face",10,new int[]{0,10},"AA",true);
+  check(packed==glyphMask("face",10,new int[]{0,10,50,-2},"AA",true),"destination alignment split cache");
+  check(Paint.allocations==paints&&Bitmap.allocations==allocations,"cache hit allocated Paint or Bitmap");
+  pixels(8,10,1);pixels(7,11,1);pixels(257,2,1);pixels(13,9,4);
+  check(Bitmap.recycled==Bitmap.allocations,"miss leaked a bitmap");
+
+  fontQualityMode=1;
+  int[] scaled=glyphs("face",10,new int[]{0,10},"AA",true);
+  check(scaled!=first&&scaled[0]==8&&scaled[1]==20&&Canvas.scaleX==1,
+        "supersampling changed proportional wrapping or glyph scale");
+  String text="A\uD83D\uDE00\nB";
+  int[] steps={4,12,7,5},original=steps.clone();
+  int[] line=glyphs("face",10,steps,text,false);
+  check(line[0]==16&&line[1]==20&&Arrays.equals(steps,original),"explicit advances or newline changed");
+  check(Arrays.equals(GlyphCell.measured,new int[]{'A',0x1F600,'\n','B'}),
+        "whole-line measurement split a surrogate pair or dropped a newline");
+  check(Canvas.drawn.toString().equals("A\uD83D\uDE00B")&&Canvas.left==0&&Canvas.top==48,
+        "non-BMP text or newline placement changed");
+  check(Canvas.scaleX==.625f&&Canvas.scaleY==.75f,"explicit advance or cell scale changed");
+  int[] box={4,8,0,-1};
+  int[] wrapped=glyphs("face",10,box,text,true);
+  check(wrapped[0]==8&&wrapped[1]==30&&Arrays.equals(box,new int[]{4,8,0,-1}),
+        "fixed-width non-BMP wrapping or box arguments changed");
+  fontQualityMode=0;
   customTypeface=new Typeface();
   int[] changed=glyphs("face",10,new int[]{0,10},"AA",true);
   check(changed[0]==4&&changed!=first,"different resolved font reused stale glyphs");
@@ -100,20 +164,8 @@ public class GameBridge{
   try{glyphs("face",4096,new int[]{4096},"A",false);throw new AssertionError("supersample bound missing");}
   catch(IllegalStateException expected){}
   check(Bitmap.allocations==allocations,"oversized supersampling allocated bitmap");
-  Object face1=new Object(),face2=new Object();
-  GlyphCache bounded=new GlyphCache(2,36);
-  int[] mask=new int[]{1,2,3};
-  bounded.put(face1,"a",mask);bounded.put(face1,"b",mask);
-  check(bounded.bytes()==28&&bounded.size()==2,"cache cost accounting");
-  check(bounded.get(face2,"a")==null,"font identity ignored");
-  bounded.get(face1,"a");bounded.put(face1,"c",mask);
-  check(bounded.get(face1,"b")==null&&bounded.get(face1,"a")==mask,"LRU eviction");
-  bounded.put(face1,"a",new int[6]);
-  check(bounded.size()==1&&bounded.bytes()==26,"replacement budget");
-  bounded.put(face1,"large",new int[100]);
-  check(bounded.bytes()==26&&bounded.size()==1,"oversized raster retained or flushed useful cache");
-  bounded.clear();check(bounded.bytes()==0&&bounded.size()==0,"cache reset");
-  System.out.println("{\"status\":\"passed\",\"checks\":17}");
+  glyphCache.clear();check(glyphCache.bytes()==0&&glyphCache.size()==0,"cache reset");
+  System.out.println("{\"status\":\"passed\",\"checks\":"+checks+"}");
  }
 }
 """
@@ -133,7 +185,8 @@ public class GameBridge{
     report = json.loads(result.stdout)
     report.update(timestamp=timestamp(), source_sha256=sha256(production), device_accessed=False,
                   cache_sha256=sha256(ROOT/"player/android/src/org/majiro/player/GlyphCache.java"),
-                  scope="unchanged production glyph method, deterministic font/raster boundary")
+                  rasterizer_sha256=sha256(production.with_name("GlyphRasterizer.java")),
+                  scope="production host, rasterizer and byte masks with deterministic font/bitmap stubs")
     write_json(folder/"report.json", report)
     write_json(ROOT/"reports/emulator_glyph_contract.json", report)
     print(json.dumps(report))

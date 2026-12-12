@@ -254,7 +254,7 @@ outputPixel=vec4(texture(pixels,vec2(p.x,flipY?1.0-p.y:p.y)).rgb,1.0);}
     }
     static std::vector<UploadRegion> changed_regions(int width,int height,const std::vector<uint8_t>& current,
                                                       const std::vector<uint8_t>& before){
-        if(current.data()==before.data()||std::memcmp(current.data(),before.data(),current.size())==0)return {};
+        if(current.data()==before.data())return {};
         const auto stride=size_t(width)*4;
         constexpr size_t region_limit=48,missing=~size_t(0);
         // Use larger tiles for fragmented damage to bound the GL call count.
@@ -265,12 +265,23 @@ outputPixel=vec4(texture(pixels,vec2(p.x,flipY?1.0-p.y:p.y)).rgb,1.0);}
             std::vector<size_t> preceding(columns,missing),band(columns,missing);
             for(int y=0;y<height&&regions.size()<=region_limit;y+=tile_height){
                 const int rows=std::min(tile_height,height-y);
+                // Most dialogue frames change only a few rows. Compare each
+                // clean band once instead of rescanning it tile by tile.
+                const size_t offset=size_t(y)*stride;
+                if(std::memcmp(current.data()+offset,before.data()+offset,stride*rows)==0){
+                    std::fill(preceding.begin(),preceding.end(),missing);
+                    continue;
+                }
                 const auto changed=[&](int column){
                     const int x=column*tile_width;
+                    // Full-screen effects usually change the first pixel of
+                    // every tile. A fixed-size comparison avoids a library
+                    // call per tile in this case.
+                    const auto first=offset+size_t(x)*4;
+                    if(std::memcmp(current.data()+first,before.data()+first,4)!=0)return true;
                     const auto bytes=size_t(std::min(tile_width,width-x))*4;
-                    const auto offset=size_t(y)*stride+size_t(x)*4;
                     for(int row=0;row<rows;++row){
-                        const auto at=offset+size_t(row)*stride;
+                        const auto at=first+size_t(row)*stride;
                         if(std::memcmp(current.data()+at,before.data()+at,bytes)!=0)return true;
                     }
                     return false;
@@ -290,6 +301,8 @@ outputPixel=vec4(texture(pixels,vec2(p.x,flipY?1.0-p.y:p.y)).rgb,1.0);}
                         band[start]=regions.size();
                         regions.push_back({x,y,span,rows});
                     }
+                    // The scan stopped at a known clean tile or the right edge.
+                    if(column<columns)++column;
                 }
                 preceding.swap(band);
             }
@@ -645,6 +658,15 @@ public:
             right=std::max(right,draw.right);bottom=std::max(bottom,draw.bottom);++draws;
           }
           if(right>left&&bottom>top){
+            // Both targets started equal and every preceding batch was
+            // mirrored. The last draw target already contains the whole
+            // client, including gaps and untouched borders. Keep its FBO
+            // and texture together for present, capture and CPU uploads.
+            if(&batch==&batches.back()){
+                std::swap(fbos_[0],fbos_[1]);
+                std::swap(targets_[0],targets_[1]);
+                break;
+            }
             // The untouched pixels are identical in both targets, so copying
             // the union also preserves gaps between independent characters.
             glScissor(left,top,right-left,bottom-top);

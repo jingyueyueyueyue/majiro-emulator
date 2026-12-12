@@ -131,14 +131,29 @@ public final class Stage27MediaOptimizationChecks {
         long before = MovieShaderCache.compilations();
         EGLDisplay display = new EGLDisplay(1);
         EGLContext context = new EGLContext(2);
-        MovieShaderCache.Program first = MovieShaderCache.acquire(display, context);
-        MovieShaderCache.Program second = MovieShaderCache.acquire(display, context);
+        MovieShaderCache.Program first = MovieShaderCache.acquire(display, context, 7);
+        MovieShaderCache.Program second = MovieShaderCache.acquire(display, context, 7);
         check(first == second && MovieShaderCache.compilations() == before + 1,
             "same EGL context recompiled its program");
-        MovieShaderCache.Program other = MovieShaderCache.acquire(display, new EGLContext(3));
+        MovieShaderCache.Program other = MovieShaderCache.acquire(display, new EGLContext(3), 7);
         check(other != first && MovieShaderCache.compilations() == before + 2,
             "distinct EGL contexts incorrectly share a program");
-        return MovieShaderCache.compilations() - before;
+        long firstThree = MovieShaderCache.compilations() - before;
+        // Same numeric handles, and the old GL program is still reported valid.
+        check(android.opengl.GLES20.glIsProgram(other.id), "fixture must retain old program id");
+        MovieShaderCache.Program rebuilt = MovieShaderCache.acquire(display, new EGLContext(3), 9);
+        check(rebuilt != other && rebuilt.id != other.id, "recycled EGL handles reused a stale shader");
+        check(MovieShaderCache.acquire(display, new EGLContext(3), 9) == rebuilt,
+            "stable replacement context missed its program");
+        MovieShaderCache.Program uncached = MovieShaderCache.acquire(display, new EGLContext(3), 0);
+        check(uncached != rebuilt && MovieShaderCache.acquire(display, new EGLContext(3), 0) != uncached,
+            "unknown share epoch reused a program");
+        check(MovieShaderCache.acquire(display, new EGLContext(3), 9) == rebuilt,
+            "uncached fallback evicted a valid shared program");
+        android.opengl.GLES20.glDeleteProgram(rebuilt.id);
+        check(MovieShaderCache.acquire(display, new EGLContext(3), 9) != rebuilt,
+            "deleted program reused in the same share epoch");
+        return firstThree;
     }
 
     static void audioChecks() throws Exception {

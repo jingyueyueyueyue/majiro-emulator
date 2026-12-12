@@ -27,14 +27,15 @@ def main():
     source = ROOT / "player/android/src/org/majiro/player"
     shiori = WORKSPACE / "Shiori/engine-majiro/src/main"
     from test_audio_preparation_cleanup import method
-    for name in ("PcFontPatch.java", "PcFontCodec.java", "PcFontTypography.java", "PatchManifest.java"):
+    for name in ("PcFontPatch.java", "PcFontCodec.java", "PcFontTypography.java", "PatchManifest.java",
+                 "GlyphRasterizer.java", "GlyphCell.java", "GlyphCache.java", "GlyphScratch.java"):
         assert (source / name).read_bytes() == (shiori / "java/org/majiro/player" / name).read_bytes(), name
     assert (ROOT / "player/runtime/majiro_text_resources.lua").read_bytes() == (
         shiori / "assets/runtime/majiro_text_resources.lua").read_bytes()
     first = (source / "GameBridge.java").read_text("utf8")
     second = (shiori / "java/org/majiro/player/GameBridge.java").read_text("utf8")
     for signature in ("private static PatchManifest patches(", "private static byte[] readRootFile(",
-        "public static int[] glyphs(", "public static byte[] convert(",
+        "public static byte[] glyphMask(", "public static int[] glyphs(", "public static byte[] convert(",
         "private static String displayPcFontText(", "private static Typeface resolvePcFontFace("):
         assert method(first, signature) == method(second, signature), signature
     jar = ROOT / "references/player/testing-json/json-20240303.jar"

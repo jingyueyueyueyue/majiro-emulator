@@ -26,6 +26,114 @@ local function make(bytes,native,profile)
 end
 local checked=0
 local native_opcodes={}
+-- Transaction and scheduling A/B tests also load archived native decoders.
+if EXPECT_GRACE~=false and CURRENT_FEATURES~=false then
+  for _,bad in ipairs{ins(0xffff),ins(0x800,'\0')}do
+    local ok,why=pcall(PUSH_SCRIPT,mjo(integer(1)..bad))
+    assert(not ok and tostring(why):find('.mjo',1,true)and tostring(why):find('offset 0x6',1,true),tostring(why))
+  end
+  local text=ins(0x840,word(6)..'hello\0')
+  local prefix=text..string.rep(integer(0),126)..ins(0x83a,word(17))
+  local tail=text..ins(0x83a,word(65535))
+  local bytes=mjo(prefix..tail..text..ins(0x82b))
+  local script=PUSH_SCRIPT(bytes)
+  local offsets={[0]='before-line',[#prefix]='first-text',[#prefix+1]='unknown',
+    [#prefix+#tail]='negative-line'}
+  local matches,line,next_row=script.readmark_slice(script.code,1,#bytes,offsets)
+  assert(not next(matches)and line==17 and next_row==129)
+  matches,line,next_row=script.readmark_slice(script.code,next_row,#bytes,offsets,line)
+  assert(not next_row and line==-1 and matches['first-text']==17 and matches['negative-line']==-1)
+  assert(not matches.unknown and not next(script.execution_code),'migration decoded the instruction cache')
+  local limited=script.readmark_slice(script.code,129,#prefix,offsets,17)
+  assert(limited['first-text']==17 and not limited['negative-line'])
+  local staged=VM.stage_script(script,CODEC)
+  assert(staged~=script and staged.positions~=script.positions)
+  assert(staged.positions[#prefix]==129 and not rawget(script.positions,#prefix))
+  assert(not next(script.execution_code),'resolving a native offset decoded text')
+  assert(staged.code[129][3]=='hello'and staged.execution_code[129]==staged.code[129])
+  assert(staged.execution_indices[129]==129)
+  script:materialize()
+  assert(not script.readmark_slice and type(script.code)=='table')
+  local mutable=VM.stage_script(script,CODEC)
+  mutable.code[129][3]='translated'
+  assert(script.code[129][3]=='hello' and staged.code[129][3]=='hello')
+
+  -- Distinct functions with a duplicate hash keep their original order
+  -- inside the sorted directory. Enumeration still uses disk order.
+  local code=integer(1)..integer(2)..ins(0x82b)
+  local disk=dword(20)..dword(6)..dword(10)..dword(0)..dword(20)..dword(12)
+  local many=PUSH_SCRIPT('MajiroObjV1.000\0'..dword(0)..dword(0)..dword(3)..disk..dword(#code)..code)
+  assert(many.function_directory==dword(10)..dword(0)..dword(20)..dword(6)..dword(20)..dword(12))
+  assert(many.functions[1][1]==20 and many.functions[2][1]==10 and many.functions[3][2]==12)
+
+  -- PC saves bind the same script through the live VM, frames and readmarks.
+  -- The compact instruction userdata supports numeric indexing, not ipairs.
+  local pc=dofile(PROJECT_ROOT..'/player/runtime/majiro_pc_save.lua')
+  local hash=0xf1234567
+  local function assignment(flags)return ins(0x1b0,word(flags)..dword(hash)..word(65535))end
+  local prefix=text..assignment(32)
+  local program=prefix..assignment(0)..text..assignment(0)
+  local compact=PUSH_SCRIPT(mjo(program..ins(0x82b)))
+  local loads,imports=0,0
+  local options={source_identity='fixture',decode_bytes=function(raw)return raw end}
+  local mock={globals={[0]={[hash]=17}},loader=function(name)
+    loads=loads+1;assert(name:lower()==compact.name:lower());return compact
+  end,export_state=function()return {scripts={{name=compact.name}}}end}
+  local system={state={sprites={[17]=true},pages={},persist_changed=function()end},saves={}}
+  system.saves.plan_native_import=function(_,_,manifest)
+    local binding=assert(manifest.resource_globals[1])
+    assert(binding.script==compact.name and binding.offset==#prefix and binding.kind=='sprite')
+    assert(manifest.scripts[compact.name:lower()].sha256==compact.source_sha256)
+    return manifest
+  end
+  system.saves.import_native=function()imports=imports+1 end
+  local encoded=compact.name:upper():gsub('.',function(c)return string.format('%02x',c:byte())end)
+  local frame={script_bytes_hex=encoded,fields={0,0,0,0,0,#program,0,0,0,#prefix}}
+  local story={frames={frame,frame}}
+  local marks={records={{script_bytes_hex=encoded,line_count=compact.line_count}}}
+  local profile={variables={{hash='f1234567',native_type=0,value=65536}}}
+  local function resume(exe)
+    loads=0;pc.resume(options,system,mock,story,profile,marks,exe or string.rep('a',64))
+    assert(loads==1)
+  end
+  assert(type(compact.code)=='userdata')
+  resume()
+  assert(imports==1 and not next(compact.execution_code),'PC binding decoded unrelated text')
+  for _,field in ipairs{1,6,7,8,9,10}do
+    local saved=frame.fields[field];frame.fields[field]=1
+    assert(not pcall(resume)and imports==1);frame.fields[field]=saved
+  end
+  marks.records[1].line_count=compact.line_count+1
+  assert(not pcall(resume)and imports==1)
+  marks.records[1].line_count=compact.line_count
+  assert(not pcall(resume,'invalid')and imports==1)
+  compact:materialize()
+  assert(not compact.positions and not compact.global_assignments)
+  resume()
+  compact.positions={[0]=1} -- partial position caches on older scripts
+  resume()
+  frame.fields[10]=1
+  assert(not pcall(resume)and imports==3)
+
+  local writer=dofile(PROJECT_ROOT..'/player/runtime/majiro_pc_writer.lua')
+  local head=ins(0x829,word(0))
+  local body=head..text..load(hash,1)
+  local saved_script=PUSH_SCRIPT(mjo(body..ins(0x82b)))
+  local saved_frame={script=saved_script.name,offset=#body,stack_base=0,locals={}}
+  local thread={frames={saved_frame},stack={},stack_types={},globals={}}
+  local point={vm={threads={thread},thread_id=1,globals={[1]={[hash]=3}}},
+    state={savepoint={},media={channels={}}}}
+  local owner={scripts={[saved_script.name]=saved_script},function_entry=function()return 0 end}
+  local settings={cp932=function(value)return value end,modules=function()return VM end}
+  local function write()return writer.story(settings,owner,point,'MajiroSavV1.104')end
+  local packed=write()
+  assert(not saved_script.execution_code[2],'writer decoded unrelated dialogue')
+  assert(pc.story(packed,'fixture').frames[1].fields[1]==#body)
+  saved_script:materialize()
+  assert(not saved_script.positions and not saved_script.pc_type_hints and write()==packed)
+  saved_frame.offset=1
+  assert(not pcall(write),'writer accepted invalid instruction offset')
+end
 local function equal_state(a,b)
   local left,right=CODEC.encode(a:export_state()),CODEC.encode(b:export_state())
   if left~=right then

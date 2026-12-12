@@ -48,6 +48,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #include "psp_ellipse_trig.hpp"
@@ -66,7 +67,11 @@ bool setting_enabled(const char* name) {
     return !value||std::strcmp(value,"0")!=0;
 }
 thread_local JNIEnv* env;
-thread_local std::vector<std::function<void()>>* presentation_collection=nullptr;
+struct PresentationCollection {
+    bool ordinary;
+    std::vector<std::function<void()>> draws;
+};
+thread_local PresentationCollection* presentation_collection=nullptr;
 std::unique_ptr<majiro::OwnerExecutor> logic_executor;
 std::unique_ptr<majiro::android_host::EventWait> event_wait;
 std::atomic<Uint32> host_event_type{0};
@@ -92,11 +97,22 @@ lua_State* lua;
 SDL_Renderer* renderer;
 majiro::android_host::Presentation presentation;
 majiro::android_host::LuaMemory lua_memory;
-std::vector<uint8_t> screen_rgba;
+std::optional<majiro::render::FramePublication::Reader> screen_buffer;
+const std::vector<uint8_t>& screen_pixels(){
+    static const std::vector<uint8_t> empty;
+    return screen_buffer?screen_buffer->pixels():empty;
+}
 majiro::render::FramePublication frame_publication;
 majiro::render::OrderedPresenter frame_presenter;
 bool async_presenter=true;
 bool gles3_available=false;
+// Owner-only. Never retain EGL handles across a reset, even if the driver
+// later recycles their numeric values.
+struct BackendRestore {
+    uint64_t swaps_at_reset;
+    bool enable_lists;
+};
+std::optional<BackendRestore> backend_restore;
 std::atomic<bool> movie_shared_surface{false};
 int movie_shared_generation=0,movie_shared_disabled_generation=0;
 uint64_t shared_movie_frames=0,shared_movie_cpu_bytes_avoided=0;
@@ -138,6 +154,7 @@ uint64_t began, clock_adjust;
 uint64_t startup_started=0;
 std::string root_uri;
 std::string translation_mode="original";
+bool image_patches_enabled=true;
 std::string runtime_text_encoding="cp932";
 struct PatchLayer{std::string directory,kind,encoding;};
 std::vector<PatchLayer> patch_layers;
@@ -193,6 +210,9 @@ std::atomic<bool> movie_clear_background{false};
 SDL_FRect movie_rect{0,0,1280,720};
 void refresh_movie_frame(bool force_cpu=false);
 bool psp_display_owned();
+majiro::android_host::FrameView screen_frame() {
+    return {screen_width,screen_height,&screen_pixels()};
+}
 std::map<int, bool> key_down;
 std::map<int, int> physical_keys;
 majiro::psp_host::Controller psp_controller;
@@ -267,20 +287,25 @@ bool update_client_dimensions(int width,int height){
     return false;
 }
 void checked_java();
+template<class T> T required_java(T value,const char* why){
+    checked_java();
+    if(!value)throw std::runtime_error(why);
+    return value;
+}
 jobject global_reference(jobject value) {
-    return env->NewGlobalRef(value);
+    required_java(value,"Java class unavailable");
+    auto global=env->NewGlobalRef(value);
+    env->DeleteLocalRef(value);
+    return required_java(global,"Java global reference unavailable");
 }
 void initialize_jni() {
     need(env->GetJavaVM(&java_vm)==JNI_OK,"Android JavaVM unavailable");
     if(!jni_cache_enabled)return;
-    auto strings=env->FindClass("java/lang/String");
-    auto throwable=env->FindClass("java/lang/Throwable");
-    string_class=static_cast<jclass>(global_reference(strings));
-    throwable_class=static_cast<jclass>(global_reference(throwable));
-    string_ctor=env->GetMethodID(string_class,"<init>","([BLjava/lang/String;)V");
-    string_get_bytes=env->GetMethodID(string_class,"getBytes","(Ljava/lang/String;)[B");
-    throwable_to_string=env->GetMethodID(throwable_class,"toString","()Ljava/lang/String;");
-    env->DeleteLocalRef(strings);env->DeleteLocalRef(throwable);checked_java();
+    string_class=static_cast<jclass>(global_reference(env->FindClass("java/lang/String")));
+    throwable_class=static_cast<jclass>(global_reference(env->FindClass("java/lang/Throwable")));
+    throwable_to_string=required_java(env->GetMethodID(throwable_class,"toString","()Ljava/lang/String;"),"Throwable.toString missing");
+    string_ctor=required_java(env->GetMethodID(string_class,"<init>","([BLjava/lang/String;)V"),"String constructor missing");
+    string_get_bytes=required_java(env->GetMethodID(string_class,"getBytes","(Ljava/lang/String;)[B"),"String.getBytes missing");
 }
 void release_jni() {
     std::lock_guard lock(jni_method_mutex);
@@ -291,73 +316,108 @@ void release_jni() {
 }
 void checked_java() {
     if(!env->ExceptionCheck())return;
-    jthrowable error=env->ExceptionOccurred();
+    // Formatting the original exception can itself fail (including OOM).
+    // Never recursively translate a secondary exception or use a null JNI handle.
+    struct Failure {
+        jthrowable original;
+        jclass local=nullptr;
+        jstring message=nullptr;
+        const char* text=nullptr;
+        ~Failure(){
+            if(env->ExceptionCheck())env->ExceptionClear();
+            if(text)env->ReleaseStringUTFChars(message,text);
+            if(message)env->DeleteLocalRef(message);
+            if(local)env->DeleteLocalRef(local);
+            if(original)env->DeleteLocalRef(original);
+        }
+    } failure{env->ExceptionOccurred()};
     env->ExceptionClear();
-    jclass cls=throwable_class;
+    if(!failure.original)throw std::runtime_error("Java host error");
     auto convert=throwable_to_string;
-    if(!jni_cache_enabled||!cls||!convert){
-        cls=env->FindClass("java/lang/Throwable");
-        convert=env->GetMethodID(cls,"toString","()Ljava/lang/String;");
-        auto message=static_cast<jstring>(env->CallObjectMethod(error,convert));
-        const char* text=env->GetStringUTFChars(message,nullptr);
-        std::string copy=text?text:"Java host error";
-        if(text)env->ReleaseStringUTFChars(message,text);
-        env->DeleteLocalRef(message);env->DeleteLocalRef(cls);env->DeleteLocalRef(error);
-        throw std::runtime_error(copy);
+    if(!convert){
+        failure.local=env->FindClass("java/lang/Throwable");
+        if(!failure.local||env->ExceptionCheck())throw std::runtime_error("Java host error");
+        convert=env->GetMethodID(failure.local,"toString","()Ljava/lang/String;");
+        if(!convert||env->ExceptionCheck())throw std::runtime_error("Java host error");
     }
-    auto message=static_cast<jstring>(env->CallObjectMethod(error,convert));
-    const char* text=env->GetStringUTFChars(message,nullptr);
-    std::string copy=text?text:"Java host error";
-    if(text)env->ReleaseStringUTFChars(message,text);
-    env->DeleteLocalRef(message);env->DeleteLocalRef(error);
-    throw std::runtime_error(copy);
+    failure.message=static_cast<jstring>(env->CallObjectMethod(failure.original,convert));
+    if(!failure.message||env->ExceptionCheck())throw std::runtime_error("Java host error");
+    failure.text=env->GetStringUTFChars(failure.message,nullptr);
+    if(!failure.text||env->ExceptionCheck())throw std::runtime_error("Java host error");
+    throw std::runtime_error(failure.text);
 }
 jmethodID method(const char* name,const char* signature) {
     if(!jni_cache_enabled){
-        auto result=env->GetStaticMethodID(bridge,name,signature);checked_java();return result;
+        return required_java(env->GetStaticMethodID(bridge,name,signature),name);
     }
     const auto key=std::make_pair(std::string(name),std::string(signature));
     std::lock_guard lock(jni_method_mutex);
     auto cached=jni_methods.find(key);
     if(cached!=jni_methods.end()){++jni_method_hits;return cached->second;}
-    auto result=env->GetStaticMethodID(bridge,name,signature);checked_java();
+    auto result=required_java(env->GetStaticMethodID(bridge,name,signature),name);
     jni_methods.emplace(key,result);++jni_method_lookups;return result;
 }
-jbyteArray byte_array(const std::vector<uint8_t>& bytes) {
-    auto value = env->NewByteArray(static_cast<jsize>(bytes.size())); checked_java();
+template<class Bytes> jbyteArray byte_array(const Bytes& bytes) {
+    static_assert(sizeof(typename Bytes::value_type)==1);
+    auto value=required_java(env->NewByteArray(static_cast<jsize>(bytes.size())),"Java byte array unavailable");
     if (!bytes.empty()) env->SetByteArrayRegion(value, 0, static_cast<jsize>(bytes.size()),
                                                reinterpret_cast<const jbyte*>(bytes.data()));
     checked_java(); return value;
 }
-jbyteArray byte_array(const std::string& bytes) {
-    return byte_array(std::vector<uint8_t>(bytes.begin(), bytes.end()));
+jintArray int_array(const std::vector<jint>& values){
+    auto array=required_java(env->NewIntArray(values.size()),"Java int array unavailable");
+    if(!values.empty()){
+        env->SetIntArrayRegion(array,0,values.size(),values.data());
+        if(env->ExceptionCheck()){env->DeleteLocalRef(array);checked_java();}
+    }
+    return array;
+}
+std::vector<jint> bitmap_values(jintArray array){
+    if(!array)throw std::runtime_error("Android bitmap unavailable");
+    const auto count=env->GetArrayLength(array);
+    if(count<3||count>16*1024*1024+2){
+        env->DeleteLocalRef(array);
+        throw std::runtime_error("invalid Android bitmap length");
+    }
+    std::vector<jint> values(static_cast<size_t>(count));
+    env->GetIntArrayRegion(array,0,count,values.data());
+    env->DeleteLocalRef(array);checked_java();
+    if(values[0]<=0||values[1]<=0||uint64_t(values[0])*values[1]!=values.size()-2)
+        throw std::runtime_error("invalid Android bitmap dimensions");
+    return values;
 }
 jstring java_string(const std::string& text) {
     jclass cls=string_class;
     auto ctor=string_ctor;
-    if(!jni_cache_enabled){cls=env->FindClass("java/lang/String");ctor=env->GetMethodID(cls,"<init>","([BLjava/lang/String;)V");}
+    if(!jni_cache_enabled){
+        cls=required_java(env->FindClass("java/lang/String"),"String class unavailable");
+        ctor=required_java(env->GetMethodID(cls,"<init>","([BLjava/lang/String;)V"),"String constructor missing");
+    }
     else ++jni_class_hits;
     auto bytes=byte_array(text);
     auto encoding=env->NewStringUTF("UTF-8");
-    auto value=static_cast<jstring>(env->NewObject(cls,ctor,bytes,encoding));
-    checked_java();
+    auto value=encoding?static_cast<jstring>(env->NewObject(cls,ctor,bytes,encoding)):nullptr;
     env->DeleteLocalRef(bytes);env->DeleteLocalRef(encoding);
     if(!jni_cache_enabled)env->DeleteLocalRef(cls);
-    return value;
+    return required_java(value,"Java string allocation failed");
 }
 std::string native_string(jstring value) {
     if(!value)return {};
     jclass cls=string_class;
     auto get_bytes=string_get_bytes;
-    if(!jni_cache_enabled){cls=env->FindClass("java/lang/String");get_bytes=env->GetMethodID(cls,"getBytes","(Ljava/lang/String;)[B");}
+    if(!jni_cache_enabled){
+        cls=required_java(env->FindClass("java/lang/String"),"String class unavailable");
+        get_bytes=required_java(env->GetMethodID(cls,"getBytes","(Ljava/lang/String;)[B"),"String.getBytes missing");
+    }
     else ++jni_class_hits;
     auto encoding=env->NewStringUTF("UTF-8");
-    auto bytes=static_cast<jbyteArray>(env->CallObjectMethod(value,get_bytes,encoding));
-    checked_java();
+    auto bytes=encoding?static_cast<jbyteArray>(env->CallObjectMethod(value,get_bytes,encoding)):nullptr;
+    env->DeleteLocalRef(encoding);
+    if(!jni_cache_enabled)env->DeleteLocalRef(cls);
+    required_java(bytes,"String.getBytes returned null");
     std::string result(static_cast<size_t>(env->GetArrayLength(bytes)),'\0');
     if(!result.empty())env->GetByteArrayRegion(bytes,0,result.size(),reinterpret_cast<jbyte*>(result.data()));
-    env->DeleteLocalRef(bytes);env->DeleteLocalRef(encoding);
-    if(!jni_cache_enabled)env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(bytes);
     checked_java();return result;
 }
 std::vector<uint8_t> native_bytes(jbyteArray bytes) {
@@ -518,7 +578,7 @@ majiro::ImageResource image_resource(const std::string& name) {
     need(!resource.derived_mask()||image_transparency(resource.alpha_source),"PNG has no transparency mask: "+name);
     return resource;
 }
-std::string hash(const std::vector<uint8_t>& bytes) {
+template<class Bytes> std::string hash(const Bytes& bytes) {
     auto data = byte_array(bytes);
     auto result = static_cast<jstring>(env->CallStaticObjectMethod(bridge, method("hash", "([B)Ljava/lang/String;"), data));
     env->DeleteLocalRef(data); checked_java();
@@ -546,11 +606,37 @@ double numeric(lua_State* state, int at, const char* name, double fallback = 0) 
 bool boolean(lua_State* state, int at, const char* name) {
     lua_getfield(state, at, name); bool value = lua_toboolean(state, -1); lua_pop(state, 1); return value;
 }
+std::string lua_failure_message(lua_State* state){
+    // Lua errors may be arbitrary values. Never invoke __tostring or raise
+    // another Lua error while crossing the owner/worker exception boundary.
+    const int type=lua_type(state,-1);
+    if(type==LUA_TSTRING){
+        size_t length=0;
+        const char* text=lua_tolstring(state,-1,&length);
+        if(text)return std::string(text,length);
+    }
+    const char* name=lua_typename(state,type);
+    return std::string("Lua error (")+(name?name:"unknown")+")";
+}
+void check_lua(lua_State* state,int result){
+    if(!result)return;
+    const auto error=lua_failure_message(state);
+    lua_pop(state,1);
+    throw std::runtime_error(error);
+}
+const char* tick_status(lua_State* state){
+    const char* status=lua_tostring(state,-6);
+    if(status&&std::strcmp(status,"blocked")!=0)return status;
+    const char* script=lua_tostring(state,-3);
+    std::ostringstream message;
+    message<<(status?"Majiro VM blocked":"invalid PLAYER_TICK status")
+           <<" script="<<(script?script:"?")<<" steps="<<lua_tonumber(state,-5);
+    lua_pop(state,6);
+    throw std::runtime_error(message.str());
+}
 void execute(const std::string& source, const std::string& name, int returns) {
-    need(luaL_loadbuffer(lua, source.data(), source.size(), name.c_str()) == 0,
-         lua_tostring(lua, -1) ? lua_tostring(lua, -1) : "Lua load error");
-    int status = lua_pcall(lua, 0, returns, 0);
-    if (status) throw std::runtime_error(lua_tostring(lua, -1));
+    check_lua(lua,luaL_loadbuffer(lua,source.data(),source.size(),name.c_str()));
+    check_lua(lua,lua_pcall(lua,0,returns,0));
 }
 void verify_patch_member(const std::string& name,const std::vector<uint8_t>& raw){
     const int base=lua_gettop(lua);
@@ -584,7 +670,7 @@ void verify_text_resource(const std::string& name,const std::vector<uint8_t>& ra
         lua_pushlstring(lua,digest.data(),digest.size());
         lua_pushlstring(lua,source.scope.data(),source.scope.size());
         lua_pushlstring(lua,source.path.data(),source.path.size());
-        if(lua_pcall(lua,4,0,0)!=0)throw std::runtime_error(argument(lua,-1));
+        check_lua(lua,lua_pcall(lua,4,0,0));
         lua_settop(lua,base);
         text_snapshot[normalized]=stamp;
         if(!text_snapshot_ready)text_catalog[normalized].insert(stamp);
@@ -600,7 +686,7 @@ std::string decode_source(const std::vector<uint8_t>& raw,const majiro::TextSour
         lua_getglobal(lua,"PLAYER_DECODE_PATCH");
         need(lua_isfunction(lua,-1),"raw translation patch decoder absent");
         lua_pushlstring(lua,reinterpret_cast<const char*>(raw.data()),raw.size());
-        if(lua_pcall(lua,1,1,0)!=0)throw std::runtime_error(argument(lua,-1));
+        check_lua(lua,lua_pcall(lua,1,1,0));
         need(lua_isstring(lua,-1),"raw translation patch decoder returned non-text");
         auto value=argument(lua,-1);lua_settop(lua,base);return value;
     }catch(...){lua_settop(lua,base);throw;}
@@ -641,8 +727,13 @@ void push_source_script(lua_State* state,const std::string& name,const std::vect
             lua_settop(state,base);
         }catch(...){lua_settop(state,base);throw;}
     }
-    const auto data=patched?majiro::repair_script_jumps(raw,repairs):raw;
-    majiro::push_script(state,name,data,sha,[source](const auto& bytes){return decode_source(bytes,source);});
+    std::vector<uint8_t> relocated;
+    if(!repairs.empty()){
+        try{relocated=majiro::repair_script_jumps(raw,repairs);}
+        catch(const std::runtime_error& error){throw std::runtime_error(name+": "+error.what());}
+    }
+    const auto& data=repairs.empty()?raw:relocated;
+    majiro::push_script(state,name,data,sha,[source](const auto& bytes){return decode_source(bytes,source);},repairs);
     text_field(state,"text_origin",source.scope);
     text_field(state,"text_encoding",patched?"cp932-tunnel":source.charset());
     text_field(state,"resource_path",source.path);
@@ -663,8 +754,12 @@ void discover_password() {
     std::string previous;
     int previous_opcode = 0;
     std::set<std::string> values;
-    for (size_t i = 1; i <= lua_objlen(lua, -1); ++i) {
-        lua_rawgeti(lua, -1, int(i));
+    // Compact bytecode is userdata. Lua 5.1 raw table access would bypass
+    // its checked instruction lookup and use the userdata size as a length.
+    for (int i = 1; ; ++i) {
+        lua_pushinteger(lua,i);lua_gettable(lua,-2);
+        if(lua_isnil(lua,-1)){lua_pop(lua,1);break;}
+        need(lua_istable(lua,-1),"invalid image initialization instruction");
         lua_rawgeti(lua, -1, 2); int opcode = int(lua_tonumber(lua, -1)); lua_pop(lua, 1);
         lua_rawgeti(lua, -1, 3);
         if ((opcode == 0x834 || opcode == 0x835) && lua_tonumber(lua, -1) == 0x7A7B6ED4u) {
@@ -772,8 +867,7 @@ SharedImage load_shared_image(std::string name,bool with_alpha=false,std::set<st
         auto bytes=java_read(name);auto data=byte_array(bytes);
         auto array=static_cast<jintArray>(env->CallStaticObjectMethod(bridge,method("bitmap","([B)[I"),data));
         env->DeleteLocalRef(data);checked_java();
-        std::vector<jint> values(static_cast<size_t>(env->GetArrayLength(array)));
-        env->GetIntArrayRegion(array,0,values.size(),values.data());env->DeleteLocalRef(array);
+        const auto values=bitmap_values(array);
         majiro::Image image;image.width=values[0];image.height=values[1];
         image.rgba.resize(size_t(image.width)*image.height*4);
         for(size_t i=2;i<values.size();++i){
@@ -825,13 +919,13 @@ SharedImage load_shared_image(std::string name,bool with_alpha=false,std::set<st
     const auto read_began=SDL_GetPerformanceCounter();
     auto bytes=read_member(name);
     image_read_us+=elapsed_us(read_began);
-    if(translation_mode=="local"){
+    if(translation_mode=="local"&&image_patches_enabled){
         const auto patch_began=SDL_GetPerformanceCounter();
         std::string label_hash;
         const auto label=image_patch_labels.find(name);
         if(label!=image_patch_labels.end())label_hash=label->second;
         else{
-            label_hash=hash(std::vector<uint8_t>(name.begin(),name.end())).substr(0,20);
+            label_hash=hash(name).substr(0,20);
             ++image_patch_hashes;
             if(image_patch_labels.size()<4096&&image_patch_label_bytes+name.size()+20<=512u*1024){
                 image_patch_labels.emplace(name,label_hash);image_patch_label_bytes+=name.size()+20;
@@ -862,8 +956,7 @@ SharedImage load_shared_image(std::string name,bool with_alpha=false,std::set<st
             env->DeleteLocalRef(data);checked_java();
             image_decode_us+=elapsed_us(decode_began);
             const auto copy_began=SDL_GetPerformanceCounter();
-            std::vector<jint> values(static_cast<size_t>(env->GetArrayLength(array)));
-            env->GetIntArrayRegion(array,0,values.size(),values.data());env->DeleteLocalRef(array);
+            const auto values=bitmap_values(array);
             image.width=values[0];image.height=values[1];image.rgba.resize(size_t(image.width)*image.height*4);
             for(size_t i=2;i<values.size();++i){
                 auto value=uint32_t(values[i]);auto at=(i-2)*4;
@@ -921,17 +1014,17 @@ int guarded(lua_State* state) {
         if constexpr(Owner)if(logic_executor&&!logic_executor->is_owner())return logic_executor->call([&]{
             // A staged frame precedes this host action in MJO order. Publish
             // it before actions can replace the movie, resize, or reset pages.
-            frame_presenter.drain();
+            // Suspension can synchronously flush storage after Android has
+            // detached the surface. Keep the staged frame for foreground.
+            if(!render_paused)frame_presenter.drain();
             // A local protected boundary is essential: luaL_check* must never
             // longjmp from the SDL owner into the suspended producer thread.
             const int arguments=lua_gettop(state);
             lua_pushcfunction(state,(guarded<Function,false>));lua_insert(state,1);
-            if(lua_pcall(state,arguments,LUA_MULTRET,0)){
-                std::string error=lua_tostring(state,-1);lua_pop(state,1);throw std::runtime_error(error);
-            }
+            check_lua(state,lua_pcall(state,arguments,LUA_MULTRET,0));
             return lua_gettop(state);
         });
-        if constexpr(Owner)frame_presenter.drain();
+        if constexpr(Owner)if(!render_paused)frame_presenter.drain();
         return Function(state);
     }
     catch (const std::exception& error) { return luaL_error(state, "%s", error.what()); }
@@ -1011,6 +1104,11 @@ int set_text_identity(lua_State* state){
     env->CallStaticVoidMethod(bridge,method("textIdentity","(Ljava/lang/String;)V"),identity);
     env->DeleteLocalRef(identity);checked_java();return 0;
 }
+int set_image_patches(lua_State* state){
+    // Older manifests without this field still support loose PNG overlays.
+    image_patches_enabled=lua_toboolean(state,1)!=0;
+    return 0;
+}
 int service(lua_State* state){
     auto action=java_string(argument(state,1)),value=java_string(argument(state,2));
     auto output=static_cast<jstring>(env->CallStaticObjectMethod(bridge,
@@ -1040,7 +1138,7 @@ int patch_configuration(lua_State* state){
 }
 int patch_resource_names(lua_State* state){
     auto rows=static_cast<jobjectArray>(env->CallStaticObjectMethod(bridge,
-        method("patchResourceNames","()[Ljava/lang/String;")));checked_java();
+        method("patchResourceNames","()[Ljava/lang/String;")));required_java(rows,"patch resource names unavailable");
     lua_newtable(state);
     for(jsize i=0;i<env->GetArrayLength(rows);++i){
         auto item=static_cast<jstring>(env->GetObjectArrayElement(rows,i));auto value=native_string(item);
@@ -1053,7 +1151,7 @@ int text_resource_names(lua_State* state){
     std::set<std::string> names;
     for(const auto& row:members)if(majiro::text_resource_member(row.first))names.insert(row.first);
     auto rows=static_cast<jobjectArray>(env->CallStaticObjectMethod(bridge,
-        method("resourceNames","()[Ljava/lang/String;")));checked_java();
+        method("resourceNames","()[Ljava/lang/String;")));required_java(rows,"resource names unavailable");
     for(jsize i=0;i<env->GetArrayLength(rows);++i){
         auto item=static_cast<jstring>(env->GetObjectArrayElement(rows,i));auto name=key(native_string(item));
         env->DeleteLocalRef(item);
@@ -1083,7 +1181,7 @@ int member_names(lua_State* state) {
         lua_pushlstring(state, row.second.name.data(), row.second.name.size()); lua_rawseti(state, -2, index++);
     }
     auto rows=static_cast<jobjectArray>(env->CallStaticObjectMethod(bridge,
-        method("resourceNames","()[Ljava/lang/String;")));checked_java();
+        method("resourceNames","()[Ljava/lang/String;")));required_java(rows,"resource names unavailable");
     loose_names.clear();
     for(jsize i=0;i<env->GetArrayLength(rows);++i){
         auto item=static_cast<jstring>(env->GetObjectArrayElement(rows,i));auto name=native_string(item);
@@ -1180,7 +1278,7 @@ void pin_archive_text(Source& owner){
     }
     need(packaged_rows==owner.packaged_text_digests.size(),"packaged script identity contains unexpected rows");
     archive_text_identity[key(name)]=packaged_identity.empty()
-        ?hash(std::vector<uint8_t>(identity.begin(),identity.end())):packaged_identity;
+        ?hash(identity):packaged_identity;
 }
 int archive_control(lua_State* state){
     auto action=argument(state,1),name=key(argument(state,2));
@@ -1280,7 +1378,7 @@ int identity(lua_State* state) {
     auto snapshot=text_snapshot;
     for(const auto& row:archive_text_snapshot)snapshot.emplace(row);
     for(const auto& row:snapshot)identity+="\n"+row.first+"\n"+row.second;
-    auto result = hash(std::vector<uint8_t>(identity.begin(), identity.end()));
+    auto result = hash(identity);
     lua_pushstring(state, result.c_str()); return 1;
 }
 int engine_requirements(lua_State* state) {
@@ -1297,7 +1395,7 @@ int engine_requirements(lua_State* state) {
     number_field(state,"archive_version",version);
     auto rows = static_cast<jobjectArray>(env->CallStaticObjectMethod(
         bridge, method("engineFeatures", "()[Ljava/lang/String;")));
-    checked_java();
+    required_java(rows,"engine features unavailable");
     lua_newtable(state);
     const auto count = env->GetArrayLength(rows);
     for (jsize index = 0; index < count; ++index) {
@@ -1366,9 +1464,12 @@ int graphics(lua_State* state) {
         if(logic_executor)logic_executor->call([]{refresh_movie_frame();});else refresh_movie_frame();
     }
     const bool presenting=request.rfind("present",0)==0;
-    std::vector<std::function<void()>> present_draws;
+    // Lua only opts ordinary updates into reuse. Bootstrap, explicit waits
+    // and owner-side presentations must keep their display boundary.
+    PresentationCollection collection{presenting&&lua_toboolean(state,2),{}};
+    auto& present_draws=collection.draws;
     if(present_receipt_batched&&presenting&&logic_executor&&!logic_executor->is_owner())
-        presentation_collection=&present_draws;
+        presentation_collection=&collection;
     std::string result;
     try{result=majiro::pixels::command(request);}
     catch(...){
@@ -1379,7 +1480,7 @@ int graphics(lua_State* state) {
     presentation_collection=nullptr;
     if(presenting&&result.rfind("OK",0)==0){
         const auto sequence=++submitted_sequence;
-        const bool overlap=async_presenter&&lua_toboolean(state,2)&&
+        const bool overlap=async_presenter&&collection.ordinary&&
             !movie_surface_active&&!movie_texture_mode;
         auto complete=[sequence]{completed_sequence=sequence;};
         if(!present_draws.empty()){
@@ -1390,11 +1491,9 @@ int graphics(lua_State* state) {
                 else dispatch_presentation(std::move(present_draws[i]));
             }
         }else{
-            auto acknowledge=[complete]{
-                if(async_presenter&&logic_executor)frame_presenter.acknowledge(complete);
-                else complete();
-            };
-            if(logic_executor)logic_executor->post(acknowledge);else acknowledge();
+            // An unchanged request can still be an explicit source boundary
+            // for the previous staged frame. Preserve its pending receipts.
+            schedule_presentation_with_receipt({},complete,overlap);
         }
     }else for(auto& draw:present_draws)dispatch_presentation(std::move(draw));
     if(result.rfind("ERR",0)==0){
@@ -1428,6 +1527,7 @@ int render_backend(lua_State* state){
     const auto selected=argument(state,1);
     need(selected=="cpu"||selected=="gpu"||selected=="auto","render backend must be cpu, gpu or auto");
     std::string reason;
+    backend_restore.reset();
     gles3_available=presentation.resident.initialize(renderer,reason);
     if(gles3_available)majiro::android_host::video_shared::set_share(
         presentation.resident.shared_display(),presentation.resident.shared_context());
@@ -1445,14 +1545,54 @@ int external_save(lua_State* state){
     lua_pushlstring(state,text.data(),text.size());return 1;
 }
 int storage(lua_State* state) {
-    const auto request=argument(state,1);
+    size_t length=0;
+    const auto* bytes=luaL_checklstring(state,1,&length);
+    const std::string_view request(bytes,length);
     // Hash requests carry raw bytes, including NUL and invalid UTF-8. Converting
     // them to a Java String would replace bytes before SHA-256 sees them.
     if(request.starts_with("sha256\n")){
-        const auto result="OK "+hash(std::vector<uint8_t>(request.begin()+7,request.end()));
+        const auto result="OK "+hash(request.substr(7));
         lua_pushlstring(state,result.data(),result.size());return 1;
     }
-    auto input = java_string(request);
+    const bool writing=request.starts_with("save_write ");
+    if(writing||request.starts_with("save_read ")){
+        const auto newline=request.find('\n');
+        const auto name=request.substr(0,newline).substr(writing?11:10);
+        if(name.ends_with(".mjb")){
+            need(name.size()<=120,"invalid save chunk name");
+            if(writing){
+                const auto data=newline==std::string_view::npos?std::string_view{}:request.substr(newline+1);
+                need(data.size()<=60000,"save chunk exceeds logical limit");
+                auto write=method("writeSaveChunk","(Ljava/lang/String;[B)V");
+                auto payload=byte_array(data);
+                auto file=java_string(std::string(name));
+                env->CallStaticVoidMethod(bridge,write,file,payload);
+                env->DeleteLocalRef(file);env->DeleteLocalRef(payload);checked_java();
+                lua_pushliteral(state,"OK");return 1;
+            }
+            auto read=method("readSaveChunk","(Ljava/lang/String;)[B");
+            auto file=java_string(std::string(name));
+            auto data=static_cast<jbyteArray>(env->CallStaticObjectMethod(bridge,read,file));
+            env->DeleteLocalRef(file);checked_java();
+            if(!data){lua_pushliteral(state,"OK absent");return 1;}
+            const auto size=env->GetArrayLength(data);
+            if(size<1||size>60001){
+                env->DeleteLocalRef(data);
+                throw std::runtime_error("invalid save chunk transport size");
+            }
+            // Copy once from Java into the framed reply, excluding the
+            // decoder's final flag from the Lua string and its SHA-256.
+            std::string reply(8+size,'\0');
+            std::memcpy(reply.data(),"OK data\n",8);
+            env->GetByteArrayRegion(data,0,size,reinterpret_cast<jbyte*>(reply.data()+8));
+            env->DeleteLocalRef(data);checked_java();
+            const char packed=reply.back();
+            need(packed==0||packed==1,"invalid save chunk transport flag");
+            lua_pushlstring(state,reply.data(),reply.size()-1);
+            lua_pushboolean(state,packed==1);return 2;
+        }
+    }
+    auto input = java_string(std::string(request));
     auto result = static_cast<jstring>(env->CallStaticObjectMethod(bridge,
         method("storage", "(Ljava/lang/String;)Ljava/lang/String;"), input));
     env->DeleteLocalRef(input); checked_java(); auto text = native_string(result); env->DeleteLocalRef(result);
@@ -1512,8 +1652,7 @@ int wallpaper(lua_State* state) {
     for(size_t i=0;i<values.size();++i)
         values[i]=jint(uint32_t(image.rgba[i*4+3])<<24|uint32_t(image.rgba[i*4])<<16|
             uint32_t(image.rgba[i*4+1])<<8|image.rgba[i*4+2]);
-    auto array=env->NewIntArray(values.size());
-    env->SetIntArrayRegion(array,0,values.size(),values.data());
+    auto array=int_array(values);
     int result=env->CallStaticIntMethod(bridge,method("wallpaper","(II[II)I"),
         int(image.width),int(image.height),array,int(luaL_checknumber(state,2)));
     env->DeleteLocalRef(array);checked_java();lua_pushinteger(state,result);return 1;
@@ -1776,6 +1915,14 @@ void fallback_shared_movie(const std::string& reason){
     movie_shared_disabled_generation=movie_shared_generation;movie_shared_surface=false;
     refresh_movie_frame(true);
 }
+void publish_scene_revision(bool cpu,bool ordinary){
+    shared_scene_is_cpu=cpu;
+    // Clocks for movie start, surface changes and explicit redraws advance
+    // separately. A hidden ordinary scene alone cannot change the output.
+    if(ordinary&&movie_surface_active&&movie_shared_surface&&movie_clear_background&&
+       !movie_texture_mode&&!psp_display_owned())return;
+    ++shared_scene_epoch;
+}
 bool draw_shared_movie(){
     if(!movie_shared_surface||!movie_surface_active||psp_display_owned())return false;
     if(!presentation.native_available()){
@@ -1783,37 +1930,45 @@ bool draw_shared_movie(){
     }
     auto& resident=presentation.resident;
     std::string error;
+    if(!movie_clear_background&&!shared_scene_is_cpu&&!presentation.prepare_shared_scene(renderer,error)){
+        fallback_shared_movie("shared video scene rendering failed: "+error);return false;
+    }
     if(!movie_clear_background&&shared_scene_is_cpu&&shared_scene_revision!=screen_cpu_updates){
-        if(!resident.scene_frame(renderer,screen_width,screen_height,screen_rgba,screen_cpu_updates,error)){
+        if(!resident.scene_frame(renderer,screen_width,screen_height,screen_pixels(),screen_cpu_updates,error)){
             fallback_shared_movie("shared video scene upload failed: "+error);return false;
         }
         shared_scene_revision=screen_cpu_updates;
     }
+    // A forced presentation, a changed scene or a replacement surface must
+    // sample even the last decoded frame. Generation zero never matches a session.
+    const bool same_output=shared_drawn_scene_epoch==shared_scene_epoch;
     majiro::android_host::video_shared::Frame frame;
-    if(!resident.with_context([&]{frame=majiro::android_host::video_shared::acquire_latest(movie_shared_generation);return true;},error)){
+    // Acquire, draw and fence on the same retained presenter context. A
+    // duplicate poll needs no round trip through SDL's EGL context either.
+    if(!resident.with_context([&]{
+        frame=majiro::android_host::video_shared::acquire_latest(movie_shared_generation,
+            same_output?shared_drawn_movie_generation:0,shared_drawn_movie_sequence);
+        return true;
+    },error,true)){
         fallback_shared_movie("shared video context unavailable: "+error);return false;
     }
     // Before the first decoded frame, publish the requested scene/black
     // background once. A present receipt must still refer to an actual swap.
     if(!frame){
-        if(shared_drawn_scene_epoch==shared_scene_epoch)return true;
+        if(same_output)return true;
         if(!resident.draw_shared(renderer,0,1,1,movie_rect,!movie_clear_background,error)){
             fallback_shared_movie("shared video background presentation failed: "+error);return false;
         }
         presentation.external_presented();
         shared_drawn_scene_epoch=shared_scene_epoch;return true;
     }
-    if(frame.generation==shared_drawn_movie_generation&&frame.sequence==shared_drawn_movie_sequence&&
-       shared_scene_epoch==shared_drawn_scene_epoch){
-        const bool released=resident.with_context([&]{return majiro::android_host::video_shared::release(frame.token);},error);
-        if(!released)majiro::android_host::video_shared::retire(frame.token);
-        if(!released)fallback_shared_movie("shared video lease return failed: "+error);
-        return released;
-    }
     const bool ok=resident.draw_shared(renderer,frame.texture,frame.width,frame.height,movie_rect,
         !movie_clear_background,error);
     std::string release_error;
-    const bool released=resident.with_context([&]{return majiro::android_host::video_shared::release(frame.token);},release_error);
+    // On draw failure, return to SDL even if the consumer fence succeeds.
+    const bool released=resident.with_context([&]{
+        return majiro::android_host::video_shared::release(frame.token);
+    },release_error,ok);
     if(!released)majiro::android_host::video_shared::retire(frame.token);
     if(!ok||!released){
         fallback_shared_movie("shared video presentation failed: "+error+release_error);return false;
@@ -1873,7 +2028,7 @@ int movie(lua_State* state) {
 }
 int movies(lua_State* state) {
     auto list = static_cast<jobjectArray>(env->CallStaticObjectMethod(
-        bridge, method("movies", "()[Ljava/lang/String;"))); checked_java();
+        bridge, method("movies", "()[Ljava/lang/String;")));required_java(list,"movie list unavailable");
     lua_newtable(state);
     for (jsize i = 0; i < env->GetArrayLength(list); ++i) {
         auto text = static_cast<jstring>(env->GetObjectArrayElement(list, i));
@@ -1920,7 +2075,7 @@ void host_functions() {
     HOST(decode_bytes);HOST(service);HOST(translation);PRODUCER(text_mode);HOST(patch_configuration);
     HOST(patch_resource_names);HOST(text_resource_names);HOST(text_resource_pinned);HOST(seal_text_resources);
     HOST(pin_text_resource);
-    HOST(encode_text);HOST(decode_text);HOST(set_text_identity);
+    HOST(encode_text);HOST(decode_text);HOST(set_text_identity);HOST(set_image_patches);
     HOST(archive_control);
     HOST(archive_state);
     HOST(script_file_read);HOST(script_file_write);
@@ -1969,7 +2124,7 @@ void initialize_sources() {
     }
     env->DeleteLocalRef(layers);
     auto list = static_cast<jobjectArray>(env->CallStaticObjectMethod(bridge, method("archives", "()[Ljava/lang/String;")));
-    checked_java();
+    required_java(list,"archive list unavailable");
     std::vector<std::string> rows;
     for (jsize i = 0; i < env->GetArrayLength(list); ++i) {
         auto text = static_cast<jstring>(env->GetObjectArrayElement(list, i));
@@ -2010,9 +2165,6 @@ void initialize_sources() {
     need(!sources.empty(), "no game archives found");
 }
 
-majiro::android_host::FrameView screen_frame() {
-    return {screen_width,screen_height,&screen_rgba};
-}
 majiro::android_host::FrameView movie_frame() {
     return {int(movie_rgba.width),int(movie_rgba.height),&movie_rgba.rgba};
 }
@@ -2020,6 +2172,10 @@ void reset_presentation(Uint32 type){
     auto& resident=presentation.resident;
     const auto old_display=resident.shared_display();
     const auto old_context=resident.shared_context();
+    if(force_cpu_backend||!presentation.native_available())backend_restore.reset();
+    else if(gles3_available&&old_context!=EGL_NO_CONTEXT&&old_display!=EGL_NO_DISPLAY)
+        backend_restore=BackendRestore{resident.swaps,gpu_backend};
+    else if(backend_restore)backend_restore->swaps_at_reset=resident.swaps;
     majiro::android_host::video_shared::reset_share();
     std::string ignored;
     resident.with_context([]{majiro::android_host::video_shared::collect_retired();return true;},ignored);
@@ -2029,6 +2185,28 @@ void reset_presentation(Uint32 type){
     if(old_context!=EGL_NO_CONTEXT)
         majiro::android_host::video_shared::retire_destroyed_context(old_display,old_context);
     shared_scene_revision=0;++shared_scene_epoch;
+}
+// Between ticks only. Keep the existing CPU recovery frame and allow the
+// detached decoder to finish in its own share group. No extra GL work here.
+void restore_backend_after_swap(){
+    if(!backend_restore)return;
+    if(force_cpu_backend||!presentation.native_available()){
+        backend_restore.reset();return;
+    }
+    const auto& resident=presentation.resident;
+    if(render_paused||movie_surface_active||movie_texture_mode||psp_display_owned()||
+       frame_presenter.pending()||presentation.needs_redraw()||
+       resident.swaps==backend_restore->swaps_at_reset)return;
+    const auto display=resident.shared_display();
+    const auto context=resident.shared_context();
+    if(display==EGL_NO_DISPLAY||context==EGL_NO_CONTEXT)return;
+    majiro::android_host::video_shared::set_share(display,context);
+    gles3_available=true;
+    if(backend_restore->enable_lists){
+        majiro::pixels::display_lists(true);
+        gpu_backend=true;
+    }
+    backend_restore.reset();
 }
 std::string render_stats(bool detailed=true) {
     int output_width=0,output_height=0;
@@ -2133,6 +2311,7 @@ std::string render_stats(bool detailed=true) {
        <<",\"presenter_staged\":"<<frame_presenter.staged
        <<",\"presenter_drawn\":"<<frame_presenter.drawn
        <<",\"presenter_backpressure\":"<<frame_presenter.backpressure
+       <<",\"presenter_coalesced\":"<<frame_presenter.coalesced
        <<",\"gles3_available\":"<<(gles3_available?"true":"false")
        <<",\"shared_movie_frames\":"<<shared_movie_frames
        <<",\"shared_movie_cpu_bytes_avoided\":"<<shared_movie_cpu_bytes_avoided
@@ -2172,7 +2351,7 @@ std::string frame_timings(bool start) {
     lua_getglobal(lua,"PLAYER_PHASE_TIMING");
     if(lua_isfunction(lua,-1)){
         lua_pushboolean(lua,start);
-        if(lua_pcall(lua,1,0,0))throw std::runtime_error(lua_tostring(lua,-1));
+        check_lua(lua,lua_pcall(lua,1,0,0));
     }else lua_pop(lua,1);
     if(start){
         changed_frames.clear();changed_frames.reserve(frame_timing_limit);
@@ -2277,47 +2456,56 @@ void install_pixels() {
     majiro::pixels::Host callbacks;
     callbacks.load = [](const std::string& name,bool alpha) { return load_image(name,alpha); };
     callbacks.glyphs = [](const std::string& face, int height, const std::vector<int>& steps, const std::string& message, bool boxed) {
+        auto advances=int_array(steps);
         auto family = java_string(face), text = java_string(message);
-        auto advances = env->NewIntArray(steps.size()); env->SetIntArrayRegion(advances, 0, steps.size(), steps.data());
-        auto values = static_cast<jintArray>(env->CallStaticObjectMethod(bridge,
-            method("glyphs", "(Ljava/lang/String;I[ILjava/lang/String;Z)[I"), family, height, advances, text, boxed));
+        auto mask=static_cast<jbyteArray>(env->CallStaticObjectMethod(bridge,
+            method("glyphMask", "(Ljava/lang/String;I[ILjava/lang/String;Z)[B"), family, height, advances, text, boxed));
         env->DeleteLocalRef(family); env->DeleteLocalRef(text); env->DeleteLocalRef(advances); checked_java();
-        std::vector<jint> data(env->GetArrayLength(values));
-        env->GetIntArrayRegion(values, 0, data.size(), data.data()); env->DeleteLocalRef(values); checked_java();
-        need(data.size() >= 2 && size_t(data[0]) * data[1] == data.size() - 2, "glyph host result");
-        majiro::pixels::GlyphRaster result; result.width = data[0]; result.height = data[1];
-        result.alpha.assign(data.begin() + 2, data.end()); return result;
+        if(!mask)throw std::runtime_error("glyph mask unavailable");
+        auto bytes=native_bytes(mask);
+        env->DeleteLocalRef(mask);
+        return majiro::pixels::GlyphRaster::unpack(std::move(bytes));
     };
     auto publish_frame=[](int width,int height,majiro::render::FramePublication::Lease frame,bool comparable) {
-        auto publish=[width,height,frame=std::move(frame),comparable]{
-        std::unique_lock frame_lock(frame->mutex);
-        auto& pixels=frame->pixels;
-        const bool resized=width!=screen_width||height!=screen_height;
-        const bool client_resized=update_client_dimensions(width,height);
-        if(comparable&&!resized&&shared_scene_is_cpu){
-            if(!presentation.screen.changed_frame(width,height,screen_rgba,pixels)&&!client_resized)return;
-        }else presentation.screen.changed();
-        presentation.software();
-        shared_scene_is_cpu=true;++shared_scene_epoch;
-        screen_rgba.swap(pixels);screen_width=width;screen_height=height;++screen_cpu_updates;
-        frame_lock.unlock();
-        if(screen_cpu_updates==1)
-            debug("startup phase=first_frame elapsed_ms="+std::to_string(SDL_GetTicks()-startup_started));
-        const auto started=SDL_GetPerformanceCounter();
-        if(!draw_shared_movie())need(presentation.draw(renderer,screen_frame(),movie_frame(),
-            !movie_surface_active||!movie_clear_background||psp_display_owned(),
-            movie_surface_active&&!psp_display_owned(),movie_rect),presentation.last_error);
-        present_time_us+=elapsed_us(started);
-        if(capture_timings){
-            previous_gpu_sample.reset();
-            if(changed_frames.size()<frame_timing_limit){
-                const auto timestamp=elapsed_us(timing_start);
-                bool black=true;
-                for(size_t i=0;black&&i<screen_rgba.size();i+=4)
-                    black=screen_rgba[i+3]==0||(screen_rgba[i]|screen_rgba[i+1]|screen_rgba[i+2])==0;
-                changed_frames.push_back({timestamp,black});
-            }else ++dropped_frames;
-        }
+        const bool ordinary=presentation_collection&&presentation_collection->ordinary;
+        auto publish=[width,height,frame=std::move(frame),comparable,ordinary]()mutable{
+            majiro::render::FramePublication::Reader next(std::move(frame));
+            const auto& pixels=next.pixels();
+            const bool resized=width!=screen_width||height!=screen_height;
+            const bool client_resized=update_client_dimensions(width,height);
+            bool changed=true;
+            if(comparable&&!resized&&shared_scene_is_cpu)
+                changed=presentation.screen.changed_frame(width,height,screen_pixels(),pixels);
+            else presentation.screen.changed();
+            // Both the displayed client and the last unzoomed view can use this
+            // lease even when another raster produced exactly the same pixels.
+            screen_buffer.emplace(std::move(next));
+            if(!changed&&!client_resized){
+                // A replaced or exposed window must redraw before its receipts.
+                if(!movie_surface_active&&presentation.needs_redraw())
+                    need(presentation.draw(renderer,screen_frame(),movie_frame(),true,false,movie_rect),presentation.last_error);
+                return;
+            }
+            presentation.software();
+            publish_scene_revision(true,ordinary);
+            screen_width=width;screen_height=height;++screen_cpu_updates;
+            if(screen_cpu_updates==1)
+                debug("startup phase=first_frame elapsed_ms="+std::to_string(SDL_GetTicks()-startup_started));
+            const auto started=SDL_GetPerformanceCounter();
+            if(!draw_shared_movie())need(presentation.draw(renderer,screen_frame(),movie_frame(),
+                !movie_surface_active||!movie_clear_background||psp_display_owned(),
+                movie_surface_active&&!psp_display_owned(),movie_rect),presentation.last_error);
+            present_time_us+=elapsed_us(started);
+            if(capture_timings){
+                previous_gpu_sample.reset();
+                if(changed_frames.size()<frame_timing_limit){
+                    const auto timestamp=elapsed_us(timing_start);
+                    bool black=true;
+                    for(size_t i=0;black&&i<pixels.size();i+=4)
+                        black=pixels[i+3]==0||(pixels[i]|pixels[i+1]|pixels[i+2])==0;
+                    changed_frames.push_back({timestamp,black});
+                }else ++dropped_frames;
+            }
         };
         dispatch_presentation(std::move(publish));
         return true;
@@ -2330,6 +2518,15 @@ void install_pixels() {
         majiro::android_host::validate_rgba(width,height,pixels);
         return publish_frame(width,height,frame_publication.transfer(pixels),comparable);
     };
+    callbacks.present_shared_view=[publish_frame](int width,int height,std::vector<uint8_t>& pixels,bool comparable){
+        majiro::android_host::validate_rgba(width,height,pixels);
+        auto frame=frame_publication.transfer(pixels);
+        // Alias the slot so a queued, replaced or already displayed frame
+        // cannot be recycled while screen_view can still read its borders.
+        std::shared_ptr<const std::vector<uint8_t>> snapshot(frame,&frame->pixels);
+        publish_frame(width,height,std::move(frame),comparable);
+        return snapshot;
+    };
     callbacks.display_list=[](const majiro::render::DisplayList& list){
         if(movie_texture_mode||(movie_surface_active&&!movie_shared_surface))return false;
         std::set<uint64_t> textures;size_t bytes=0;
@@ -2339,26 +2536,25 @@ void install_pixels() {
         }
         if(bytes>majiro::android_host::ResidentDisplay::budget)return false;
         const bool reuse=logic_executor&&!logic_executor->is_owner();
-        auto publish=[list,reuse]{
-            update_client_dimensions(list.width,list.height);
+        const bool ordinary=presentation_collection&&presentation_collection->ordinary;
+        auto publish=[snapshot=list,reuse,ordinary]()mutable{
+            update_client_dimensions(snapshot.width,snapshot.height);
             const auto started=SDL_GetPerformanceCounter();
-            shared_scene_is_cpu=false;++shared_scene_epoch;
+            publish_scene_revision(false,ordinary);
             const auto presented_before=presentation.presented;
-            if(movie_surface_active||!gles3_available)presentation.retain_list(list);
-            if(movie_surface_active){
+            const bool movie_active=movie_surface_active;
+            if(movie_active||!gles3_available)presentation.retain_list(std::move(snapshot));
+            if(movie_active){
                 if(capture_timings)previous_gpu_sample.reset();
-                bool drawn=false;
-                if(movie_shared_surface){
-                    std::string error;
-                    if(presentation.resident.prepare_list(renderer,list,error))drawn=draw_shared_movie();
-                    else fallback_shared_movie("shared video scene rendering failed: "+error);
-                }
-                if(!drawn){
+                if(!draw_shared_movie()){
                     // The list was already accepted on the logic thread. Its
                     // immutable textures restore this exact scene even after
                     // an EGL reset, without touching live portable pages.
-                    screen_rgba=majiro::render::materialize(list);
-                    screen_width=list.width;screen_height=list.height;++screen_cpu_updates;
+                    auto recovered=std::make_shared<majiro::render::FramePublication::Frame>();
+                    const auto& scene=presentation.retained_list();
+                    recovered->pixels=majiro::render::materialize(scene);
+                    screen_buffer.emplace(std::move(recovered));
+                    screen_width=scene.width;screen_height=scene.height;++screen_cpu_updates;
                     shared_scene_is_cpu=true;++shared_scene_epoch;
                     presentation.software();presentation.screen.changed();
                     refresh_movie_frame(true);
@@ -2366,12 +2562,16 @@ void install_pixels() {
                         !movie_clear_background||psp_display_owned(),
                         movie_surface_active&&!psp_display_owned(),movie_rect),presentation.last_error);
                 }
-            }else if(!gles3_available||!presentation.submit_list(renderer,list,reuse&&!psp_display_owned())){
+            }else if(!gles3_available||!presentation.submit_list(renderer,std::move(snapshot),reuse&&!psp_display_owned())){
                 presentation.fallback_list();
-                force_cpu_backend=true;
+                // A queued pre-reset list was already demoted by the reset.
+                // Only a real submit failure should cancel a pending restore.
+                if(gles3_available||!backend_restore)force_cpu_backend=true;
                 need(presentation.draw(renderer,screen_frame(),movie_frame(),true,false,movie_rect),presentation.last_error);
                 if(capture_timings)previous_gpu_sample.reset();
-            }else if(presentation.presented!=presented_before)sample_gpu_frame(list);
+            }else if(capture_timings&&presentation.presented!=presented_before){
+                sample_gpu_frame(presentation.retained_list());
+            }
             present_time_us+=elapsed_us(started);
         };
         dispatch_presentation(std::move(publish));
@@ -2382,9 +2582,8 @@ void install_pixels() {
         for (size_t i = 0; i < values.size(); ++i)
             values[i] = jint(uint32_t(pixels[i * 4 + 3]) << 24 | uint32_t(pixels[i * 4]) << 16
                             | uint32_t(pixels[i * 4 + 1]) << 8 | pixels[i * 4 + 2]);
+        auto array=int_array(values);
         auto name = java_string(path);
-        auto array = env->NewIntArray(values.size());
-        env->SetIntArrayRegion(array, 0, values.size(), values.data());
         env->CallStaticVoidMethod(bridge, method("savePng", "(Ljava/lang/String;II[I)V"), name, w, h, array);
         env->DeleteLocalRef(name); env->DeleteLocalRef(array); checked_java();
     };
@@ -2401,20 +2600,28 @@ void install_pixels() {
 }
 void schedule_presentation_with_receipt(std::function<void()> draw,std::function<void()> receipt,bool overlap) {
     if(!logic_executor||logic_executor->is_owner()){
-        frame_presenter.drain();draw();receipt();return;
+        frame_presenter.drain();
+        if(draw)draw();
+        frame_presenter.acknowledge(std::move(receipt));
+        return;
     }
     logic_executor->post([draw=std::move(draw),receipt=std::move(receipt),overlap]()mutable{
-        if(async_presenter){
+        if(!async_presenter){
+            if(draw)draw();
+            receipt();
+            return;
+        }
+        if(draw){
             if(overlap)frame_presenter.submit_latest(std::move(draw));
             else frame_presenter.submit(std::move(draw));
-            frame_presenter.acknowledge(std::move(receipt));
-            if(!overlap)frame_presenter.drain();
-        }else{draw();receipt();}
+        }
+        frame_presenter.acknowledge(std::move(receipt));
+        if(!overlap)frame_presenter.drain();
     });
 }
 void dispatch_presentation(std::function<void()> draw) {
     if(presentation_collection&&logic_executor&&!logic_executor->is_owner()){
-        presentation_collection->push_back(std::move(draw));return;
+        presentation_collection->draws.push_back(std::move(draw));return;
     }
     schedule_presentation(std::move(draw));
 }
@@ -2536,6 +2743,7 @@ void debug_poll(float& x, float& y, int& buttons, std::vector<int>& pressed) {
             response=frame_timings(mode=="start");
         } else if(command=="RENDER_BACKEND"){
             std::string backend;in>>backend;need(backend=="cpu"||backend=="gpu","invalid backend");
+            backend_restore.reset();
             majiro::pixels::display_lists(backend=="gpu");gpu_backend=backend=="gpu";
             response="{\"backend\":"+json_string(backend)+"}";
         } else if(command=="COLLECT"){
@@ -2545,12 +2753,12 @@ void debug_poll(float& x, float& y, int& buttons, std::vector<int>& pressed) {
                 ",\"after_kib\":"+std::to_string(lua_gc(lua,LUA_GCCOUNT,0))+"}";
         } else if (command == "STATUS") {
             lua_getglobal(lua, "PLAYER_STATUS");
-            if (lua_pcall(lua, 0, 1, 0)) throw std::runtime_error(lua_tostring(lua, -1));
+            check_lua(lua,lua_pcall(lua,0,1,0));
             response = json_value(-1); lua_pop(lua, 1);
         } else if(command=="VARIABLE"){
             uint64_t hash;need(bool(in>>hash)&&hash<=0xffffffffu,"invalid variable hash");
             lua_getglobal(lua,"PLAYER_VARIABLE");lua_pushnumber(lua,double(hash));
-            if(lua_pcall(lua,1,1,0))throw std::runtime_error(lua_tostring(lua,-1));
+            check_lua(lua,lua_pcall(lua,1,1,0));
             response=json_value(-1);lua_pop(lua,1);
         } else if(command=="RUNTIME_TRACE"||command=="RUNTIME_JIT"||command=="RUNTIME_PROFILE"||command=="MJO_PROFILE"){
             std::string mode;need(bool(in>>mode),"runtime diagnostic mode missing");
@@ -2562,9 +2770,9 @@ void debug_poll(float& x, float& y, int& buttons, std::vector<int>& pressed) {
             lua_pushlstring(lua,mode.data(),mode.size());
             if(command=="RUNTIME_PROFILE"){
                 logic_executor->run([]{
-                    if(lua_pcall(lua,1,1,0))throw std::runtime_error(lua_tostring(lua,-1));
+                    check_lua(lua,lua_pcall(lua,1,1,0));
                 });
-            }else if(lua_pcall(lua,1,1,0))throw std::runtime_error(lua_tostring(lua,-1));
+            }else check_lua(lua,lua_pcall(lua,1,1,0));
             response=json_value(-1);lua_pop(lua,1);
         } else if (command == "CLICK") {
             int bit; need(bool(in >> x >> y >> bit) && bit >= 1 && bit <= 3, "invalid debug input");
@@ -2609,21 +2817,20 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
     try {
         perf_frequency=SDL_GetPerformanceFrequency();
         env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+        need(env!=nullptr,"SDL owner JNI environment unavailable");
         initialize_jni();
-        auto activity = SDL_GetAndroidActivity();
-        auto activity_class = env->GetObjectClass(static_cast<jobject>(activity));
-        auto package_method=env->GetMethodID(activity_class,"getPackageName","()Ljava/lang/String;");
-        checked_java();
+        auto activity=required_java(SDL_GetAndroidActivity(),"SDL activity unavailable");
+        auto activity_class=required_java(env->GetObjectClass(static_cast<jobject>(activity)),"SDL activity class unavailable");
+        auto package_method=required_java(env->GetMethodID(activity_class,"getPackageName","()Ljava/lang/String;"),"package method unavailable");
         auto package=static_cast<jstring>(env->CallObjectMethod(static_cast<jobject>(activity),package_method));
         checked_java();application_id=native_string(package);env->DeleteLocalRef(package);
         need(!application_id.empty(),"Android application id unavailable");
-        auto loader_method = env->GetMethodID(activity_class, "getClassLoader", "()Ljava/lang/ClassLoader;");
-        auto loader = env->CallObjectMethod(static_cast<jobject>(activity), loader_method);
-        auto loader_class = env->FindClass("java/lang/ClassLoader");
-        auto load_class = env->GetMethodID(loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-        auto class_name = env->NewStringUTF("org.majiro.player.GameBridge");
+        auto loader_method=required_java(env->GetMethodID(activity_class,"getClassLoader","()Ljava/lang/ClassLoader;"),"class loader method unavailable");
+        auto loader=required_java(env->CallObjectMethod(static_cast<jobject>(activity),loader_method),"class loader unavailable");
+        auto loader_class=required_java(env->FindClass("java/lang/ClassLoader"),"ClassLoader unavailable");
+        auto load_class=required_java(env->GetMethodID(loader_class,"loadClass","(Ljava/lang/String;)Ljava/lang/Class;"),"loadClass unavailable");
+        auto class_name=required_java(env->NewStringUTF("org.majiro.player.GameBridge"),"bridge class name unavailable");
         bridge = static_cast<jclass>(global_reference(env->CallObjectMethod(loader, load_class, class_name)));
-        checked_java();
         if(diagnostics_optimized){
             diagnostic_queue=std::make_unique<DiagnosticQueue>();
             diagnostic_queue->start(java_vm,[](const std::string& text){
@@ -2664,7 +2871,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         lua_memory.settled(lua,SDL_GetTicks());
         start_debug_server();
         logic_executor=std::make_unique<majiro::OwnerExecutor>();
-        lua_getglobal(lua, "PLAYER_SIZE"); need(lua_pcall(lua, 0, 2, 0) == 0, "game dimensions");
+        lua_getglobal(lua, "PLAYER_SIZE");check_lua(lua,lua_pcall(lua,0,2,0));
         int logical_w = int(lua_tonumber(lua, -2)), logical_h = int(lua_tonumber(lua, -1)); lua_pop(lua, 2);
         const auto requested_cache=env->CallStaticLongMethod(bridge,
             method("imageCacheBudgetBytes","(II)J"),logical_w,logical_h);checked_java();
@@ -2700,6 +2907,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         Uint64 display_deadline=0;
         majiro::android_host::DirectPointer direct_pointer;
         while (!quit) {
+            const bool was_paused=paused;
             event_wait->before_poll();
             SDL_Event event; int buttons = 0,input_activity=0;
             std::vector<int> pressed;
@@ -2738,16 +2946,17 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
                 }
                 if (event.type == SDL_EVENT_QUIT) quit = true;
                 else if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+                    render_paused=true;
                     if(!paused)logic_executor->run([]{
                         env=static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
                         need(env!=nullptr,"logic thread JNI attachment failed");
                         lua_getglobal(lua,"PLAYER_SUSPEND");
                         if(lua_isfunction(lua,-1)){
-                            if(lua_pcall(lua,0,0,0))throw std::runtime_error(lua_tostring(lua,-1));
+                            check_lua(lua,lua_pcall(lua,0,0,0));
                         }else lua_pop(lua,1);
                     });
                     if (!paused) paused_at = SDL_GetTicks();
-                    paused = true; render_paused=true; held = 0;
+                    paused = true; held = 0;
                     direct_pointer.cancel();
                     key_down.clear();physical_keys.clear();buttons=0;pressed.clear();input_activity=0;
                     psp_input_focused=false;
@@ -2881,12 +3090,17 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             }
             if(cursor_warp_pending){x=cursor_warp_x;y=cursor_warp_y;cursor_warp_pending=false;}
             debug_poll(x, y, buttons, pressed);
-            if (paused) { animating=false;awaiting_display=false;event_wait->wait(20);continue; }
+            if (paused) {
+                if(!was_paused)frame_publication.trim_idle();
+                animating=false;awaiting_display=false;event_wait->wait(20);continue;
+            }
             if(force_cpu_backend){
                 // Provider state belongs to the logic domain. Apply owner
                 // recovery requests only between ticks, after worker join.
+                backend_restore.reset();
                 gpu_backend=false;majiro::pixels::display_lists(false);force_cpu_backend=false;
             }
+            restore_backend_after_swap();
             const auto tick_clock_ms=SDL_GetTicks();
             // The input provider must use the same client units as the SDL
             // pointer conversion, including native-size movie pages.
@@ -2940,11 +3154,11 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             logic_executor->run([]{
                 env=static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
                 need(env!=nullptr,"logic thread JNI attachment failed");
-                if(lua_pcall(lua,2,6,0))throw std::runtime_error(lua_tostring(lua,-1));
+                check_lua(lua,lua_pcall(lua,2,6,0));
                 if(capture_timings){
                     tick_phases.fill(0);lua_getglobal(lua,"PLAYER_TICK_PHASES");
                     if(lua_isfunction(lua,-1)){
-                        if(lua_pcall(lua,0,1,0))throw std::runtime_error(lua_tostring(lua,-1));
+                        check_lua(lua,lua_pcall(lua,0,1,0));
                         if(lua_istable(lua,-1))for(size_t i=0;i<tick_phase_names.size();++i)
                             tick_phases[i]=uint64_t(std::max(0.0,numeric(lua,-1,tick_phase_names[i])));
                         lua_pop(lua,1);
@@ -2955,7 +3169,9 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
                 if(!async_presenter)return;
                 // Immutable frame N is owned here while the worker computes
                 // tick N+1. All SDL/EGL calls stay on this owner thread.
-                if(display_ready)frame_presenter.drain();
+                // A lost or exposed surface needs a draw now. Present the
+                // pending complete scene before replaying the retained one.
+                if(display_ready||presentation.needs_redraw())frame_presenter.drain();
                 const auto started=SDL_GetPerformanceCounter();
                 if(!psp_display_owned()&&!draw_shared_movie())need(presentation.draw(renderer,screen_frame(),movie_frame(),
                     !movie_surface_active||!movie_clear_background,movie_surface_active,movie_rect),presentation.last_error);
@@ -2971,7 +3187,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             const auto active=logic_executor->run_us-std::min(logic_executor->run_us,logic_executor->wait_us);
             logic_time_us+=active;
             vm_time_us+=active-std::min(active,majiro::pixels::compose_us()-compose_before);
-            const char* status=lua_tostring(lua,-6);
+            const char* status=tick_status(lua);
             if(status&&std::strcmp(status,"finished")==0){
                 frame_presenter.drain();
                 debug("game finished; returning to library");
@@ -2980,8 +3196,9 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             const auto diagnostic_interval=diagnostics_optimized?10000:1500;
             if(SDL_GetTicks()-last_debug>diagnostic_interval){
                 std::ostringstream message;
-                message<<"status="<<lua_tostring(lua,-6)<<" steps="<<lua_tonumber(lua,-5)
-                       <<" pages="<<lua_tonumber(lua,-4)<<" script="<<lua_tostring(lua,-3);
+                const char* script=lua_tostring(lua,-3);
+                message<<"status="<<status<<" steps="<<lua_tonumber(lua,-5)
+                       <<" pages="<<lua_tonumber(lua,-4)<<" script="<<(script?script:"?");
                 debug(message.str()+" render="+render_stats(false));last_debug=SDL_GetTicks();
             }
             const int next_wake=int(lua_tonumber(lua,-2));
@@ -2994,8 +3211,10 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
             lua_pop(lua, 6);
             if(window_command){
                 lua_getglobal(lua,"PLAYER_WINDOW_MENU_RESULT");
-                if(lua_pcall(lua,0,1,0))throw std::runtime_error(lua_tostring(lua,-1));
-                auto result=env->NewStringUTF(lua_tostring(lua,-1));
+                check_lua(lua,lua_pcall(lua,0,1,0));
+                const char* reply=lua_tostring(lua,-1);
+                if(!reply){lua_pop(lua,1);throw std::runtime_error("invalid window menu result");}
+                auto result=env->NewStringUTF(reply);
                 env->CallStaticVoidMethod(bridge,method("reportWindowMenuResult","(Ljava/lang/String;)V"),result);
                 env->DeleteLocalRef(result);checked_java();lua_pop(lua,1);
             }
@@ -3053,8 +3272,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         lua_getglobal(lua,"PLAYER_SHUTDOWN");
         if(lua_isfunction(lua,-1)){
             if(lua_pcall(lua,0,0,0)!=0){
-                const char* failure=lua_tostring(lua,-1);
-                try{debug(std::string("exit persistence failed: ")+(failure?failure:"unknown"));}catch(...){}
+                try{debug("exit persistence failed: "+lua_failure_message(lua));}catch(...){}
                 lua_pop(lua,1);
             }
         }else lua_pop(lua,1);
@@ -3100,7 +3318,8 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
     presentation.clear();
     if(retired_context!=EGL_NO_CONTEXT)
         majiro::android_host::video_shared::retire_destroyed_context(retired_display,retired_context);
-    screen_rgba.clear();screen_rgba.shrink_to_fit();frame_publication.clear();
+    backend_restore.reset();
+    screen_buffer.reset();frame_publication.clear();
     gles3_available=false;movie_shared_surface=false;movie_shared_generation=movie_shared_disabled_generation=0;
     shared_movie_frames=shared_movie_cpu_bytes_avoided=shared_scene_revision=0;
     shared_scene_epoch=shared_drawn_scene_epoch=0;shared_scene_is_cpu=true;
@@ -3117,6 +3336,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
     movie_texture_mode=false;movie_surface_active=false;movie_clear_background=false;
     screen_width=screen_height=0;root_uri.clear();
     translation_mode="original";
+    image_patches_enabled=true;
     runtime_text_encoding="cp932";
     patch_layers.clear();
     if(script_cursor)SDL_DestroyCursor(script_cursor);script_cursor=nullptr;

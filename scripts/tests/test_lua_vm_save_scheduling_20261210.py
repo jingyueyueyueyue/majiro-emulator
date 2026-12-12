@@ -172,6 +172,7 @@ def lua_checks(flavor):
     profile_report = profile_checks(lua)
     incremental = incremental_profile_checks(lua)
     assert profile_report["unchanged_hashes"] == 0
+    assert profile_report["retry_hashes"] == 0
     assert profile_report["readmark_commit_hashes"] == 2
     assert profile_report["readmark_commit_writes"] == 3
     return {"checks": checks + store_report.pop("checks") + 3, "store": store_report,
@@ -404,7 +405,7 @@ def profile_checks(lua, source=None, progress_source=None):
     fail = False
     hashes = writes = 0
     store["commit"](store, index)
-    commit_hashes = hashes
+    retry_hashes = hashes
     # The new objects were already written by the interrupted attempt.
     assert writes == 1 and files["index.mjs"] != old_index
     index["profile"]["progress"]["read"]["story.mjo:10002"] = True
@@ -412,14 +413,14 @@ def profile_checks(lua, source=None, progress_source=None):
     started = time.perf_counter()
     store["commit"](store, index)
     elapsed = (time.perf_counter() - started) * 1000
-    assert hashes == commit_hashes
+    commit_hashes = hashes
     commit_writes = writes
     cold = make_store()
     profile = cold["load_index"](cold)["profile"]
     assert profile["progress"]["read"]["story.mjo:10001"] is True
     assert profile["progress"]["read"]["story.mjo:10002"] is True
     assert profile["persistent_globals"][1] == "data" * 50000
-    return {"unchanged_hashes": unchanged, "readmark_commit_hashes": commit_hashes,
+    return {"unchanged_hashes": unchanged, "retry_hashes": retry_hashes, "readmark_commit_hashes": commit_hashes,
             "readmark_commit_writes": commit_writes, "readmark_commit_ms": elapsed,
             "failed_publication_preserved": True}
 
@@ -492,21 +493,47 @@ def persistence_schedule_checks(flavor):
         script=function(name)return{name=name,main=0,functions={},code={{0,0x82c,0}}}end}''')
     lua.execute((ROOT / 'player/runtime/player_boot.lua').read_text('utf8'))
     lua.execute('''
-      BOOT_VM.run=function(self)end;BOOT_VM.host_budget_exhausted=false
-      BOOT_VM.status='waiting';BOOT_SYSTEM.state.persist_dirty=true
+      -- Use the actual scheduler: its return value is 'waiting' while the
+      -- VM lifetime status remains 'running' across a suspended source wait.
+      BOOT_VM.waiting={kind='time',until_ms=200000}
+      assert(BOOT_VM:run(10)=='waiting' and BOOT_VM.status=='running')
+      BOOT_SYSTEM.state.persist_dirty=true
       for now=0,120000,1000 do PLAYER_TICK(now,{buttons=0,held_buttons=0})end
       assert(FLUSHES==0 and GC_STEPS==0,'typing caused persistence or maintenance')
       BOOT_SYSTEM.state.reading_wait=true
+      BOOT_SYSTEM.state.present_requested=1
+      PLAYER_TICK(120000,{buttons=0,held_buttons=0})
+      assert(FLUSHES==0 and GC_STEPS==0,'ran maintenance before present receipt')
+      BOOT_SYSTEM.state.present_completed=1
+      BOOT_VM.external_checker={}
+      PLAYER_TICK(120000,{buttons=0,held_buttons=0})
+      assert(FLUSHES==0 and GC_STEPS==0,'ran maintenance during an external request')
+      BOOT_VM.external_checker=nil
+      BOOT_SYSTEM.state.invalidate=false
+      PLAYER_TICK(120000,{buttons=0,held_buttons=0})
+      assert(FLUSHES==0 and GC_STEPS==0,'ran maintenance inside a drawing transaction')
+      BOOT_SYSTEM.state.invalidate=true
       PLAYER_TICK(120001,{buttons=0,held_buttons=0})
       assert(FLUSHES==1 and GC_STEPS==1 and MIGRATIONS==1)
       BOOT_SYSTEM.state.persist_dirty=true
       for now=120002,149999,1000 do PLAYER_TICK(now,{buttons=0,held_buttons=0})end
       assert(FLUSHES==1,'reintroduced a two-second save')
       PLAYER_TICK(150002,{buttons=0,held_buttons=0});assert(FLUSHES==2)
-      BOOT_SYSTEM.state.persist_dirty=true;PLAYER_SUSPEND();assert(FLUSHES==3)
-      PLAYER_SUSPEND();assert(FLUSHES==3,'clean suspend republished profile')
+      local flush=BOOT_SYSTEM.saves.flush
+      local attempts=0
+      BOOT_SYSTEM.saves.flush=function()attempts=attempts+1;error('injected write failure')end
+      BOOT_SYSTEM.state.persist_dirty=true
+      PLAYER_TICK(180003,{buttons=0,held_buttons=0})
+      assert(BOOT_SYSTEM.state.persist_dirty and attempts==1)
+      PLAYER_TICK(180004,{buttons=0,held_buttons=0})
+      assert(attempts==1,'failed storage retried on every tick')
+      BOOT_SYSTEM.saves.flush=flush
+      PLAYER_TICK(210004,{buttons=0,held_buttons=0})
+      assert(FLUSHES==3 and not BOOT_SYSTEM.state.persist_dirty)
+      BOOT_SYSTEM.state.persist_dirty=true;PLAYER_SUSPEND();assert(FLUSHES==4)
+      PLAYER_SUSPEND();assert(FLUSHES==4,'clean suspend republished profile')
       BOOT_SYSTEM.state.media={channels={}};HOST.movie=function()end
-      PLAYER_SHUTDOWN();assert(FLUSHES==3,'clean shutdown republished profile')
+      PLAYER_SHUTDOWN();assert(FLUSHES==4,'clean shutdown republished profile')
     ''')
     lua.execute('''
       assert(PLAYER_TICK_PHASES()==nil,'phase allocations enabled outside capture')
@@ -516,7 +543,20 @@ def persistence_schedule_checks(flavor):
       for _,value in pairs(phases)do assert(value>=0)end
       PLAYER_PHASE_TIMING(false);assert(PLAYER_TICK_PHASES()==nil)
     ''')
-    return {'typing_flushes': 0, 'minimum_idle_flush_interval_ms': 30000,
+    lua.execute('''HOST.monotonic_seconds=function()return MONOTONIC end
+      MONOTONIC=500;FLUSHES=0''')
+    lua.execute((ROOT / 'player/runtime/player_boot.lua').read_text('utf8'))
+    lua.execute('''
+      BOOT_VM.waiting={kind='time',until_ms=20000000}
+      BOOT_SYSTEM.state.ui_waiting=true;BOOT_SYSTEM.state.persist_dirty=true
+      PLAYER_TICK(9000000,{})
+      MONOTONIC=529;PLAYER_TICK(18000000,{})
+      assert(FLUSHES==0,'loading a future game clock forced an early commit')
+      MONOTONIC=530;PLAYER_TICK(25,{})
+      assert(FLUSHES==1,'loading an older game clock suppressed the scheduled commit')
+    ''')
+    return {'real_scheduler_wait': True, 'failed_write_retried': True, 'clock_restore_safe': True,
+            'typing_flushes': 0, 'minimum_idle_flush_interval_ms': 30000,
             'dirty_suspend_flushes': 1, 'clean_suspend_and_shutdown_flushes': 0}
 
 

@@ -35,10 +35,11 @@ def run():
         report.update(timestamp=timestamp(), device_accessed=False,
                       generated_provider_sha256=sha256(generated),
                       source_sha256={str(path.relative_to(ROOT)): sha256(path) for path in (
-                          source, ROOT / "player/core/screen_present.hpp", ROOT / "player/native/majiro_pixels.cpp")},
+                          source, ROOT / "player/core/screen_present.hpp", ROOT / "player/core/screen_view.hpp",
+                          ROOT / "player/native/majiro_pixels.cpp")},
                       evidence=str(folder.relative_to(ROOT)),
                       scope="Windows x64 MSVC /O2; original scalar algorithms and current production kernels; zoom median of 9 warmed samples, opaque copy median of 29; 2400 randomized full RGBA comparisons plus production dispatch across 3 viewport profiles",
-                      limits="CPU screen-zoom kernel only; excludes MJO VM, SDL, GPU driver and VSync; no device accessed")
+                      limits="Timing covers CPU zoom and opaque-copy kernels. Deferred GPU clients use counted callbacks in the border checks. Excludes MJO VM, SDL, GPU driver and VSync.")
         write_json(folder / "report.json", report)
         write_json(ROOT / "reports/screen_present_tests.json", report)
         print(json.dumps(report, ensure_ascii=False))

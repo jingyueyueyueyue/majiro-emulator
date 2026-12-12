@@ -74,9 +74,11 @@ function M.new(options)
     -- The main context can be waiting for input while a source background
     -- context animates or has a much earlier timer. Sleep for all contexts.
     if vm.next_deadline then
-      local deadline=vm:next_deadline(idle and vm.thread_id or nil)
+      local deadline,scheduled=vm:next_deadline(idle and vm.thread_id or nil,delay)
       if deadline then delay=math.min(delay,math.max(1,deadline-wall_now()))end
+      if scheduled then return math.min(delay,scheduled),not not state.animation_active end
     end
+    -- Older embedded VMs expose only the timer query.
     local active=vm.active_thread_ids and vm:active_thread_ids()
     for key,value in pairs(active or vm.threads or{})do
       local id=active and value or key
@@ -170,7 +172,7 @@ function M.new(options)
     assert(#args==2 and type(args[1])=='string' and type(args[2])=='number','event hook signature')
     local hash=args[2]%4294967296
     local fn=vm:resolve(hash)
-    if not fn then vm:fail('event function missing')end
+    if not fn then vm:fail('event function missing',after and 'event_hook_after'or'event_hook',hash,args)end
     local hook={hash=hash,after=after,script=fn.script.name,offset=fn.offset,owner=vm.thread_id}
     local key=event_key(args[1])
     local list=state.events[key] or {};state.events[key]=list
@@ -199,7 +201,7 @@ function M.new(options)
     if wants then vm:push(0)end
     local hooks=state.events[event_key(name)]or{}
     local function inject(hook,owner)
-      vm:inject_event(owner,{{script=hook.script,offset=hook.offset,args=args}})
+      vm:inject_event(owner,{{script=hook.script,offset=hook.offset,args=args}},hook.hash)
     end
     if target then
       for i=#hooks,1,-1 do inject(hooks[i],target)end
@@ -307,7 +309,7 @@ function M.new(options)
       return register_hook(vm,args,false)
     end
     local fn=vm:resolve(args[2]%4294967296)
-    if not fn then vm:fail('event function missing')end
+    if not fn then vm:fail('event function missing','event_release',args[2],args)end
     local key=event_key(args[1])
     local hooks=state.events[key]
     if hooks and not state.event_release_locked then
@@ -1133,116 +1135,7 @@ function M.new(options)
     end
     return 0
   end)
-  state.progress=options.progress or{pictures={},read={}}
-  state.progress.lines=state.progress.lines or{}
-  -- Keep the on-disk readmark keys unchanged. Loaded script objects own a
-  -- transient integer-line lookup so repeated line opcodes do not rebuild a
-  -- SHA-256-prefixed string. Weak keys release this cache with trimmed scripts.
-  local line_keys=setmetatable({},{__mode='k'})
-  local function line_changed(vm,frame)
-    -- Original line handlers update read marks only for context ID zero.
-    -- Portable context IDs start at one; independent and child threads alike
-    -- must not overwrite the main story's current-read state.
-    if vm.thread_id~=1 then return end
-    local script=frame.script
-    local count=script.line_count or 0
-    if count==0 then
-      if #vm.frames<=1 then state.current_line_read=false end
-      return
-    end
-    local keys=line_keys[script]
-    if not keys then keys={};line_keys[script]=keys end
-    local key=keys[frame.line]
-    if not key then
-      key=(script.source_sha256 or script.name)..':'..frame.line
-      keys[frame.line]=key
-    end
-    -- Always consult the current persisted table: loading a checkpoint can
-    -- replace progress and merge readmarks while the script remains loaded.
-    local was_read=state.progress.lines[key]or false
-    frame.native_line_read=was_read
-    state.current_line_read=was_read
-    if not was_read then state.progress_changed('lines',key,true)end
-  end
-  define(0xf6416e87,function(vm,args)assert(#args==0);return state.current_line_read and 1 or 0 end)
-  state.progress.scripts=state.progress.scripts or{}
-  local function script_key(name)
-    local base=name:gsub('\\','/'):match('[^/]+$')or''
-    return base:gsub('%.[^%.]*$',''):lower()..'.mjo'
-  end
-  local legacy_text_marks={}
-  for position,flag in pairs(state.progress.read)do
-    local name,offset=position:match('^(.-):(%d+)$')
-    if name then
-      name=script_key(name);state.progress.scripts[name]=true
-      if flag==true then
-        legacy_text_marks[name]=legacy_text_marks[name]or{}
-        legacy_text_marks[name][position]=tonumber(offset)
-      end
-    end
-  end
-  local function migrate_text_marks(name,script,pause)
-    local legacy=legacy_text_marks[script_key(name)]
-    if not legacy or not script or(script.line_count or 0)<=0 or not script.source_sha256 then return end
-    local offsets,maximum={},0
-    for position,offset in pairs(legacy)do offsets[offset]=position;maximum=math.max(maximum,offset)end
-    local line
-    for i=1,#script.code do
-      local row=script.code[i]
-      if row[1]>maximum then break end
-      if row[2]==0x83a then line=row[3]>=32768 and row[3]-65536 or row[3]end
-      local position=offsets[row[1]]
-      if position and row[2]==0x840 and line~=nil and
-          state.progress.lines[script.source_sha256..':'..line]then
-        state.progress_changed('read',position,nil)
-      end
-      if pause and i%128==0 then pause()end
-    end
-    legacy_text_marks[script_key(name)]=nil
-  end
-  local progress_worker,progress_migrated,progress_error
-  local function progress_maintenance(vm)
-    if progress_migrated or progress_error or not options.readmark_script then return end
-    progress_worker=progress_worker or coroutine.create(function()
-      local names={};for name in pairs(legacy_text_marks)do names[#names+1]=name end
-      for _,name in ipairs(names)do
-        if legacy_text_marks[name]then
-          local ok,script=pcall(options.readmark_script,name)
-          if ok then migrate_text_marks(name,script,coroutine.yield)end
-          legacy_text_marks[name]=nil
-          coroutine.yield()
-        end
-      end
-      progress_migrated=true
-    end)
-    local ok,why=coroutine.resume(progress_worker)
-    if not ok then progress_error=tostring(why)end
-  end
-  define('$is_read',function(vm,args)
-    -- 0x441AF0 checks the read-record list, created at script load by
-    -- 0x440EB4 -> 0x43A370, even before its first text instruction.
-    assert(#args==1 and type(args[1])=='string')
-    return state.progress.scripts[script_key(args[1])]and 1 or 0
-  end)
-  define(0x99a5de25,function(vm,args)
-    -- Original 0x450CA0 looks up the same normalized ID as 0x451330.
-    assert(#args==1 and type(args[1])=='string')
-    local key=args[1]:match('^[^.]*'):lower()
-    return(state.progress.pictures[key]or
-      (state.progress.native_pictures or{})[strings.hash(key)])and 1 or 0
-  end)
-  define(0xeb5cc468,function(vm,args)
-    -- Original handler 0x451330 records normalized picture IDs in a bounded
-    -- global viewed-picture table. It does not create or display the picture.
-    assert(#args==1 and type(args[1])=='string')
-    local key=args[1]:match('^[^.]*'):lower()
-    if not state.progress.pictures[key] then
-      local count=0;for _ in pairs(state.progress.pictures)do count=count+1 end
-      if count>=10000 then return -1 end
-      state.progress_changed('pictures',key,true)
-    end
-    return 0
-  end)
+  local readmarks=options.modules('runtime/majiro_progress.lua').install_readmarks(define,state,options,strings)
   define('$wait',function(vm,args)
     assert(#args>=1 and #args<=2)
     local reader=state.reading_context
@@ -1435,14 +1328,15 @@ function M.new(options)
     end
     local provider=providers[hash] or(call.name and providers[call.name])
     if not provider then
-      vm:fail(string.format('unimplemented syscall %08x %s argc=%d',hash,call.name or '?',#args))
+      vm:fail(string.format('unimplemented syscall %08x %s argc=%d',hash,call.name or '?',#args),
+        wants_result and 'syscall'or'syscallp',hash,args)
     end
     local name=call.label
     if state.stats_enabled then state.calls[name]=(state.calls[name] or 0)+1 end
     local ok,value,deferred=pcall(provider,vm,args,wants_result)
     if not ok then
       if vm.status=='blocked' then error(value,0) end
-      vm:fail('syscall '..name..': '..tostring(value))
+      vm:fail('syscall '..name..': '..tostring(value),wants_result and 'syscall'or'syscallp',hash,args)
     end
     return value,deferred==true or nil,call.result_type or nil
   end
@@ -1481,17 +1375,10 @@ function M.new(options)
       end
     end,
     strings=strings,
-    line_changed=line_changed,
+    line_changed=readmarks.line_changed,
     persistent_changed=function()state.persist_changed('persistent_globals')end,
-    script_loaded=function(name,script)
-      local key=script_key(name)
-      -- Retire only old offsets covered by this exact source's native bitmap.
-      if not options.readmark_script then migrate_text_marks(name,script)end
-      if not state.progress.scripts[key]then
-        state.progress_changed('scripts',key,true)
-      end
-    end,
-    progress_maintenance=progress_maintenance,
+    script_loaded=readmarks.script_loaded,
+    progress_maintenance=readmarks.maintenance,
     text=text,screen=screen,
     input=input,
     poll=poll,

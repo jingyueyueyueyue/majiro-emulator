@@ -15,7 +15,9 @@ def main():
     folder=archive_dir("host_movie_detach")
     production=ROOT/"player/android/game_host.cpp"
     production_hash=sha256(production)
-    body=method(production.read_text("utf8"),"int movie(lua_State* state)")
+    host=production.read_text("utf8")
+    body="\n".join(method(host,signature) for signature in (
+        "int movie(lua_State* state)", "void publish_scene_revision(", "bool update_client_dimensions("))
     source=r"""
 #include <atomic>
 #include <cstdint>
@@ -41,6 +43,15 @@ bool movie_texture_mode=false,movie_surface_active=false,movie_clear_background=
 std::atomic<bool> movie_shared_surface{false};
 int movie_shared_generation=0,movie_status_result=1;
 uint64_t shared_scene_epoch=0;
+bool shared_scene_is_cpu=false;
+bool psp_display_owned(){return false;}
+enum SDL_RendererLogicalPresentation{SDL_LOGICAL_PRESENTATION_DISABLED,SDL_LOGICAL_PRESENTATION_LETTERBOX};
+int renderer=0;
+const char* SDL_GetError(){return "logical size";}
+bool SDL_GetRenderLogicalPresentation(int,int* w,int* h,SDL_RendererLogicalPresentation* mode){
+ *w=800;*h=600;*mode=SDL_LOGICAL_PRESENTATION_LETTERBOX;return true;
+}
+bool SDL_SetRenderLogicalPresentation(int,int,int,SDL_RendererLogicalPresentation){return true;}
 struct{unsigned width=0,height=0;std::vector<int>rgba;}movie_rgba;
 struct{
  struct{int invalidations=0;void invalidate(){++invalidations;}}movie;
@@ -142,6 +153,20 @@ int main(){try{
  check(state.result==0&&calls==std::vector<std::string>{"java:status"}&&refreshes.empty(),"inactive texture query returns no page without refresh");
  check(presentation.redraws==0&&presentation.movie.invalidations==0,"texture query does not request layout invalidation");
  cases.push_back("texture_lookup");
+ active(state);state.action="play";movie(&state);movie_shared_surface=true;
+ const auto started=shared_scene_epoch;
+ publish_scene_revision(false,true);
+ check(started==100&&shared_scene_epoch==started,"first movie redraw lost");
+ publish_scene_revision(true,true);
+ check(shared_scene_is_cpu&&shared_scene_epoch==started,"hidden CPU update forced a swap");
+ publish_scene_revision(false,false);
+ check(!shared_scene_is_cpu&&shared_scene_epoch==started+1,"explicit hidden draw lost its boundary");
+ check(update_client_dimensions(1024,576),"resize should invalidate the movie output");
+ publish_scene_revision(false,true);
+ check(shared_scene_epoch==started+2,"hidden scene suppressed a resize");
+ movie_clear_background=false;publish_scene_revision(false,true);
+ check(shared_scene_epoch==started+3,"visible overlay ignored the new background");
+ cases.push_back("shared_movie_background_boundaries");
  std::cout<<"{\"status\":\"passed\",\"checks\":"<<checks<<",\"cases\":[";
  for(size_t i=0;i<cases.size();++i){if(i)std::cout<<",";std::cout<<"\""<<cases[i]<<"\"";}
  std::cout<<"]}";

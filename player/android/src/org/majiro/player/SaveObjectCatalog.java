@@ -11,12 +11,14 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.HashSet;
+import java.util.regex.Pattern;
 
 /** Bounded enumeration of ONE app-owned save directory. Lua validates reachability. */
 final class SaveObjectCatalog {
-    private static final String INDEX="index(?:_[0-9a-f]{64})?\\.mjs";
-    private static final String OBJECT="(?:[0-9a-f]{64}\\.mjb|thumb_[0-9a-f]{64}\\.png)";
-    private static final String PENDING="(?:"+OBJECT+"|"+INDEX+")\\.writing";
+    private static final Pattern INDEX=Pattern.compile("index(?:_[0-9a-f]{64})?\\.mjs");
+    private static final Pattern CHUNK=Pattern.compile("[0-9a-f]{64}\\.mjb");
+    private static final Pattern OBJECT=Pattern.compile("(?:"+CHUNK+"|thumb_[0-9a-f]{64}\\.png)");
+    private static final Pattern PENDING=Pattern.compile("(?:"+OBJECT+"|"+INDEX+")\\.writing");
     private final Path root;
     private final HashMap<String,String> indexes=new HashMap<>();
     private final HashSet<String> listed=new HashSet<>();
@@ -50,7 +52,7 @@ final class SaveObjectCatalog {
         while(examined<128&&System.nanoTime()<deadline&&iterator.hasNext()){
             Path file=iterator.next();examined++;String name=file.getFileName().toString();
             if(name.startsWith("index")&&name.endsWith(".mjs")){
-                if(!name.matches(INDEX))throw new IOException("unknown save index format");
+                if(!INDEX.matcher(name).matches())throw new IOException("unknown save index format");
                 indexes.put(name,stamp(file));
                 if(indexes.size()>256)throw new IOException("too many save indexes");
                 if(listed.add(name))reply.append(name).append('\n');
@@ -74,7 +76,7 @@ final class SaveObjectCatalog {
     }
     /** Called only after the owner has published/deleted an index on the VM thread. */
     synchronized void changed(String name)throws IOException {
-        if(token==null||!name.matches(INDEX))return;
+        if(token==null||!INDEX.matcher(name).matches())return;
         Path file=root.resolve(name);
         if(Files.exists(file,LinkOption.NOFOLLOW_LINKS)){
             if(!indexes.containsKey(name)&&!discovering){close();return;}
@@ -93,7 +95,7 @@ final class SaveObjectCatalog {
             if(name.startsWith("index")&&name.endsWith(".mjs")&&!indexes.containsKey(name)){
                 close();throw new IOException("unexpected save index during sweep");
             }
-            if((name.matches(OBJECT)||stalePending(file,name))&&Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))reply.append(name).append('\n');
+            if((OBJECT.matcher(name).matches()||stalePending(file,name))&&Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))reply.append(name).append('\n');
         }
         boolean done=!iterator.hasNext();
         if(done){directory.close();directory=null;iterator=null;}
@@ -101,11 +103,12 @@ final class SaveObjectCatalog {
     }
     synchronized String delete(String requested,String body)throws IOException {
         verify(requested);long bytes=0;int count=0,entries=0;
-        for(String name:body.split("\n")){
+        String[] names=body.split("\n");
+        for(String name:names){
             if(name.isEmpty())continue;
-            if(++entries>128||!(name.matches(OBJECT)||stalePending(root.resolve(name),name)))throw new IOException("invalid save maintenance deletion");
+            if(++entries>128||!(OBJECT.matcher(name).matches()||stalePending(root.resolve(name),name)))throw new IOException("invalid save maintenance deletion");
         }
-        for(String name:body.split("\n")){
+        for(String name:names){
             if(name.isEmpty())continue;
             Path file=root.resolve(name);
             if(!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))continue;
@@ -115,16 +118,16 @@ final class SaveObjectCatalog {
         return "OK "+count+" "+bytes;
     }
     private boolean stalePending(Path file,String name)throws IOException {
-        if(!name.matches(PENDING)||!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS)
+        if(!PENDING.matcher(name).matches()||!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS)
             ||Files.getLastModifiedTime(file,LinkOption.NOFOLLOW_LINKS).toMillis()>=started)return false;
         String base=name.substring(0,name.length()-8);
-        return !base.matches(INDEX)||indexes.containsKey(base);
+        return !INDEX.matcher(base).matches()||indexes.containsKey(base);
     }
     synchronized String pack(String requested,String name)throws Exception {
         verify(requested);
-        if(!name.matches("[0-9a-f]{64}\\.mjb"))throw new IOException("invalid save compaction object");
+        if(!CHUNK.matcher(name).matches())throw new IOException("invalid save compaction object");
         Path file=root.resolve(name);
         if(!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))throw new IOException("compaction object missing");
-        return "OK "+SaveChunkIO.compact(file.toFile());
+        return "OK "+SaveChunkIO.compact(file.toFile(),true);
     }
 }

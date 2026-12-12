@@ -46,6 +46,7 @@ def source_contracts():
     batched = batched[:batched.index("void dispatch_presentation")]
     assert batched.count("logic_executor->post") == 1
     assert "frame_presenter.acknowledge" in batched
+    assert "schedule_presentation_with_receipt({},complete,overlap)" in host
     for counter in ("image_cache_moved_insertion_bytes", "image_cache_output_copy_bytes",
                     "image_dependency_shared_loads", "image_cache_eviction_scan_entries",
                     "jni_method_hits", "diagnostic_queue_dropped", "present_receipt_batches"):
@@ -73,17 +74,48 @@ int main(){
     majiro::OwnerExecutor worker;logic_executor=&worker;
     int draws=0,receipts=0;
     for(int i=0;i<500;++i)worker.run([&]{
-        schedule_presentation_with_receipt([&]{++draws;},[&]{++receipts;});
+        schedule_presentation_with_receipt([&]{++draws;},[&]{check(draws==receipts+1);++receipts;},false);
     },[&]{frame_presenter.drain();});
     frame_presenter.drain();check(draws==500&&receipts==500);
+    int order=0;
+    worker.run([&]{
+        schedule_presentation_with_receipt([&]{check(order++==0);},[&]{check(order++==1);},true);
+    });
+    check(order==0&&frame_presenter.pending());
+    worker.run([&]{
+        schedule_presentation_with_receipt([&]{check(order++==2);},[&]{check(order++==3);},false);
+    });
+    check(order==4&&!frame_presenter.pending());
+    // A repeated CPU request can return OK unchanged without supplying a
+    // second draw. Only the explicit request releases the pending boundary.
+    const auto before=frame_presenter.drawn;
+    worker.run([&]{
+        schedule_presentation_with_receipt([&]{check(order++==4);},[&]{check(order++==5);},true);
+        schedule_presentation_with_receipt({},[&]{check(order++==6);},true);
+    });
+    check(order==4&&frame_presenter.pending());
+    worker.run([&]{schedule_presentation_with_receipt({},[&]{check(order++==7);},false);});
+    check(order==8&&!frame_presenter.pending()&&frame_presenter.drawn==before+1);
+    schedule_presentation_with_receipt({},[&]{check(order++==8);},false);
+    check(order==9&&frame_presenter.drawn==before+1);
     bool failed=false;
+    worker.run([&]{
+        schedule_presentation_with_receipt([]{throw std::runtime_error("staged failure");},[&]{++receipts;},true);
+    });
     try{worker.run([&]{
-        schedule_presentation_with_receipt([]{throw std::runtime_error("injected");},[&]{++receipts;});
+        schedule_presentation_with_receipt({},[&]{++receipts;},false);
+    });}catch(...){failed=true;}
+    check(failed&&receipts==500&&!frame_presenter.pending());frame_presenter.clear();
+    failed=false;
+    try{worker.run([&]{
+        schedule_presentation_with_receipt([]{throw std::runtime_error("injected");},[&]{++receipts;},false);
     },[&]{frame_presenter.drain();});}catch(...){failed=true;}
     check(failed&&receipts==500);frame_presenter.clear();
     async_presenter=false;
+    worker.run([&]{schedule_presentation_with_receipt({},[&]{check(order++==9);},false);});
+    check(order==10);
     for(int i=0;i<500;++i)worker.run([&]{
-        schedule_presentation_with_receipt([&]{++draws;},[&]{++receipts;});
+        schedule_presentation_with_receipt([&]{++draws;},[&]{++receipts;},false);
     });
     check(draws==1000&&receipts==1000);logic_executor=nullptr;
     std::cout<<"{\"status\":\"passed\",\"draws\":1000,\"receipts\":1000,\"failure_receipts\":0}";

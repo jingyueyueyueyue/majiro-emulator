@@ -6,12 +6,13 @@ sys.path[:0]=[str(Path(__file__).resolve().parents[1]/"convert")]
 from lua_bridge import create_lua
 from native_pixels import Pixels
 from port_common import ROOT,archive_dir,write_json,timestamp
+from test_transaction_publication import production_tick
 
 
 def main():
     folder=archive_dir("first_frame_publication")
     source=(ROOT/"player/runtime/player_boot.lua").read_text(encoding="utf8")
-    tick=source[source.index("function PLAYER_TICK("):source.index("\nfunction PLAYER_SHUTDOWN")]
+    tick=production_tick(source)
     helpers=source[source.index("local tick_serial=0"):source.index("options.native_present=function()")]
     lua=create_lua();native=Pixels(initialize_font=False);calls=[]
     lua.globals()["SPRITE_MODULE"]=lua.execute((ROOT/"player/runtime/majiro_sprites.lua").read_text(encoding="utf-8"))
@@ -30,10 +31,7 @@ def main():
           local configuration={environment={}}
           local clock,last_font_quality,last_present_reply=0,nil,nil
           local budget_clock=function()return 0 end
-          local tick_budget_seconds=0.010
-          local tick_hard_budget_seconds=0.032
-          local submitted_frames,last_flush=0,0
-          local section_cache_limit=12
+          local submitted_frames=0
           local online=nil
           local save_maintenance={step=function()end}
           local update_online=function()end

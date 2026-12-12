@@ -79,6 +79,13 @@ def run_case(game, files, mode, chapter, folder, input_source=None):
             assert resumed == entered, (entered, resumed)
             row["resumed"] = resumed
             returned = click_id(session, 99)
+            # The original scripts ask for confirmation after the title
+            # button. The localized chapter scripts return immediately.
+            if mode == "original":
+                assert returned["root"] == chapter and returned["active"] == "message_box.mjo", returned
+                assert sorted(returned["area_ids"]) == [0, 1] and not returned["chapter_menu"], returned
+                row["confirmation"] = returned
+                returned = click_id(session, 1)
         else:
             returned = right
         assert returned["root"] == "start.mjo" and not returned["chapter_menu"], returned

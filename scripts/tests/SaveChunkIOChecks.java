@@ -11,6 +11,12 @@ public final class SaveChunkIOChecks {
         try{SaveChunkIO.decode(bytes);throw new AssertionError("damaged chunk accepted");}
         catch(java.io.IOException expected){}
     }
+    static void transport(File file,byte[] raw,boolean packed)throws Exception {
+        byte[] tagged=SaveChunkIO.read(file,true);
+        check(tagged.length==raw.length+1&&tagged[raw.length]==(packed?1:0),"incorrect storage flag");
+        check(Arrays.equals(Arrays.copyOf(tagged,raw.length),raw),"storage altered logical bytes");
+        check(Arrays.equals(SaveChunkIO.read(file),raw),"legacy reader exposed the transport flag");
+    }
     public static void main(String[] args)throws Exception {
         if(args.length==2 && args[0].equals("--compact-directory")) {
             long before=0,after=0;int count=0;
@@ -28,6 +34,20 @@ public final class SaveChunkIOChecks {
         check(Arrays.equals(raw,SaveChunkIO.decode(raw)),"legacy bytes changed");
         byte[] random=new byte[60000];new java.util.Random(42).nextBytes(random);
         check(Arrays.equals(random,SaveChunkIO.decode(SaveChunkIO.encode(random))),"raw fallback changed");
+        File binary=new File(root,"binary.mjb");
+        for(byte[] bytes:new byte[][]{new byte[0],new byte[]{0,-1,-128,10,0},random}){
+            SaveChunkIO.replace(binary,SaveChunkIO.encode(bytes));
+            transport(binary,bytes,false);
+        }
+        byte[] reserved="MJBZ0001".getBytes(StandardCharsets.US_ASCII);
+        SaveChunkIO.replace(binary,SaveChunkIO.encode(reserved));
+        transport(binary,reserved,true);
+        for(byte[] bad:new byte[][]{Arrays.copyOf(packed,11),Arrays.copyOf(packed,packed.length-1),
+                                    Arrays.copyOf(packed,packed.length+1),new byte[60001]}){
+            Files.write(binary.toPath(),bad);
+            try{SaveChunkIO.read(binary,true);throw new AssertionError("invalid tagged read accepted");}
+            catch(java.io.IOException expected){}
+        }
         for(int cut:new int[]{8,11,packed.length-1})invalid(Arrays.copyOf(packed,cut));
         byte[] changed=packed.clone();changed[changed.length-1]^=1;invalid(changed);
         invalid(Arrays.copyOf(packed,packed.length+1));
@@ -35,9 +55,16 @@ public final class SaveChunkIOChecks {
         StringBuilder key=new StringBuilder();
         for(byte b:MessageDigest.getInstance("SHA-256").digest(raw))key.append(String.format("%02x",b&255));
         File file=new File(root,key+".mjb");Files.write(file.toPath(),raw);
+        transport(file,raw,false);
         check(SaveChunkIO.compact(file)==raw.length-packed.length,"wrong migration size");
+        transport(file,raw,true);
         check(Arrays.equals(SaveChunkIO.read(file),raw),"cold migrated read changed");
         check(SaveChunkIO.compact(file)==0,"compaction is not idempotent");
+        check(SaveChunkIO.compact(file,true)==0&&Arrays.equals(Files.readAllBytes(file.toPath()),packed),
+              "a verified compressed chunk was rewritten during the sweep");
+        Files.write(file.toPath(),random);
+        try{SaveChunkIO.compact(file,true);throw new AssertionError("unverified raw replacement accepted");}
+        catch(java.io.IOException expected){}
         SaveChunkIO.replace(file,SaveChunkIO.encode(random));
         check(Arrays.equals(SaveChunkIO.read(file),random),"atomic replacement changed");
         try{SaveChunkIO.compact(file);throw new AssertionError("hash mismatch accepted");}catch(java.io.IOException expected){}

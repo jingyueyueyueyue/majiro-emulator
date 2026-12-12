@@ -5,6 +5,7 @@
 #include <chrono>
 #include <functional>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -44,9 +45,114 @@ static double benchmark(int width,int height,int mode){
     }
     return 0;
 }
+static void shared_view_checks(){
+    using Pool=majiro::render::FramePublication;
+    Pool pool;
+    std::optional<Pool::Reader> displayed;
+    Pool::Lease pending;
+    std::weak_ptr<const Buffer> last_view;
+    int shared=0;
+    majiro::pixels::Host host;
+    host.present_shared_view=[&](int w,int h,Buffer& rgba,bool comparable){
+        check(w==4&&h==3&&rgba.size()==48,"shared client dimensions");
+        check(comparable==(shared!=0),"shared client comparability");
+        const auto* original=rgba.data();
+        pending=pool.transfer(rgba);
+        std::shared_ptr<const Buffer> view(pending,&pending->pixels);
+        check(view->data()==original,"shared client copied scratch");
+        last_view=view;
+        ++shared;
+        return view;
+    };
+    host.present_frame=[&](int,int,const Buffer& rgba,bool){
+        displayed.emplace(pool.copy(rgba));return true;
+    };
+    host.present_owned_frame=[&](int,int,Buffer& rgba,bool){
+        displayed.emplace(pool.transfer(rgba));return true;
+    };
+    majiro::pixels::install(std::move(host));
+    auto command=[](const std::string& text){
+        const auto result=majiro::pixels::command(text);
+        check(result.rfind("OK",0)==0,"shared view command failed");
+        return result;
+    };
+    command("create 1 4 3 0");command("fill 1 0 0 4 3 255");
+    command("presentview 1 0 0 0 screen");
+    check(pending&&shared==1,"modern bootstrap missing");
+    displayed.emplace(std::move(pending));
+    const auto red=displayed->pixels();
+    check(command("presentview 1 0 0 0 screen")=="OK unchanged"&&shared==1,"duplicate was published");
+    command("fill 1 0 0 4 3 65280");command("presentview 1 1 0 0 screen");
+    check(shared==2&&pool.owned_frames==2&&pool.copied_bytes==0,"ordinary views require ownership transfer");
+    check(displayed->pixels()==red&&pending->pixels[1]==255,"pending fixed view overwrote displayed client");
+    // Drop the pending draw and recycle other slots. The unzoomed client
+    // still supplies the right-hand border for a later legacy translation.
+    pending.reset();
+    for(int i=0;i<12;++i){
+        command("fill 1 0 0 4 3 "+std::to_string(16711680+i));
+        command("present 1 screen");
+        check(last_view.use_count()>1&&last_view.lock()->at(1)==255,"retained border slot recycled");
+    }
+    command("presentview 1 2 1 0 screen");
+    check(pool.copied_frames==1,"legacy client did not consume retained bytes");
+    for(size_t i=0;i<12;++i){
+        const auto& bytes=displayed->pixels();
+        const bool border=i%4==3;
+        check(bytes[4*i]==(border?0:11)&&bytes[4*i+1]==(border?255:0)&&
+              bytes[4*i+2]==(border?0:255)&&bytes[4*i+3]==255,"legacy translated RGBA");
+    }
+    command("presentview 1 0 1 0 screen");command("presentview 1 2 0 0 screen");
+    check(shared==3&&pending&&pool.copied_frames==2,"zero-home legacy view copied the raster");
+    const auto legacy=*last_view.lock();
+    pending.reset();
+    // Recreating pages invalidates the request cache, but the visible
+    // client's legacy border still belongs to the preceding screen.
+    command("reset_pages");command("create 1 4 3 0");command("fill 1 0 0 4 3 255");
+    command("presentview 1 2 1 0 screen");
+    auto translated=red;
+    for(size_t row=0;row<3;++row){
+        const size_t offset=(row*4+3)*4;
+        std::copy_n(legacy.data()+offset,4,translated.data()+offset);
+    }
+    check(displayed->pixels()==translated,"legacy border lost when recreating pages");
+    check(majiro::pixels::command("presentview 1 3 0 0 screen").rfind("ERR",0)==0,
+          "invalid screen kind bypassed validation");
+    command("fill 1 0 0 4 3 16711691");
+    command("presentzoom 1 1 0 0 2 screen");
+    check(shared==3&&pool.copied_frames==3,"offset or zoom used ordinary path");
+    command("presentview 1 0 0 0 screen");pending.reset();
+    check(last_view.use_count()==2,"new retained view missing");
+    // Regenerate exactly the same client under a new page revision. Rebind
+    // the displayed lease while the client snapshot still pins that slot.
+    const auto same_image=*last_view.lock();
+    auto old_view=last_view;
+    command("fill 1 0 0 4 3 16711691");command("presentview 1 0 0 0 screen");
+    check(pending&&pending->pixels==same_image,"duplicate raster changed bytes");
+    displayed.emplace(std::move(pending));
+    check(&displayed->pixels()==last_view.lock().get()&&old_view.use_count()==1,
+          "old and new CPU views retained separate displayed slots");
+    // Leave a different non-view client on screen during suspension.
+    command("fill 1 0 0 4 3 255");command("present 1 screen");
+    const auto visible=displayed->pixels();
+    const auto retained=*last_view.lock();
+    auto staged=pool.copy(red);
+    std::weak_ptr<Pool::Frame> idle=pool.copy(red);
+    const auto copies=pool.copied_frames,owned=pool.owned_frames;
+    pool.trim_idle();
+    check(idle.expired()&&staged->pixels==red&&displayed->pixels()==visible,
+          "suspension did not isolate idle buffers");
+    check(last_view.use_count()==2&&*last_view.lock()==retained,"suspension lost legacy client");
+    check(pool.owned_frames==owned&&pool.copied_frames==copies,"suspension reset publication counters");
+    command("reset");
+    check(last_view.use_count()==1,"reset left a client reference outside the pool");
+    pool.trim_idle();
+    check(last_view.expired(),"released client remained in a trimmed pool");
+    majiro::pixels::install({});
+}
 int main(){try{
+    shared_view_checks();
     majiro::render::FramePublication pool;
-    Buffer source(32,7),screen;
+    Buffer source(32,7);
     auto address=source.data();auto lease=pool.transfer(source);
     check(lease->pixels.data()==address,"owned publication copied pixels");
     source.assign(32,9);check(lease->pixels[0]==7,"published frame mutated");
@@ -54,16 +160,18 @@ int main(){try{
     lease.reset();copied.reset();
     majiro::OwnerExecutor executor;
     std::vector<uint64_t> seen;
+    std::optional<majiro::render::FramePublication::Reader> front;
     executor.run([&]{for(int index=0;index<1000;++index){
         Buffer next(4096,uint8_t(index));auto expected=hash(next);auto frame=pool.transfer(next);
         executor.post([&,frame,expected,index]{
-            std::lock_guard lock(frame->mutex);
-            check(frame->pixels.size()==4096&&hash(frame->pixels)==expected,"queued frame corrupted");
+            if(front)check(hash(front->pixels())==seen.back(),"displayed slot recycled early");
+            front.emplace(frame);
+            check(front->pixels().size()==4096&&hash(front->pixels())==expected,"queued frame corrupted");
             check(seen.size()==size_t(index),"frame reordered");
-            seen.push_back(expected);screen.swap(frame->pixels);
+            seen.push_back(expected);
         });
     }});
-    check(seen.size()==1000,"frames dropped");
+    check(seen.size()==1000,"frames dropped");front.reset();
     int retained_count=0,owned_count=0;
     Buffer current;std::string status;
     majiro::pixels::Host host;

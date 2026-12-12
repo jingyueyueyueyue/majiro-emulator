@@ -70,6 +70,18 @@ def run(assets=None):
                             "asset_requests": len(reads), "production_modules_loaded": len(set(reads) - set(stubs)),
                             "boot_and_player_tick": "passed"})
         report["runtimes"][kind] = records
+        for manifest, expected in (({}, True), ({"image_directory": ""}, False),
+                                   ({"image_directory": "patches/images"}, True)):
+            lua.globals().MANIFEST = json.dumps(manifest)
+            lua.execute("""
+              IMAGE_PATCHES=nil
+              HOST.text_mode=function()return 'local'end
+              HOST.patch_configuration=function()return MANIFEST end
+              HOST.set_image_patches=function(enabled)IMAGE_PATCHES=enabled end
+            """)
+            lua.execute(boot.read_text(encoding="utf8"))
+            assert lua.globals().IMAGE_PATCHES is expected
+    report["image_patch_directory_cases"] = 6
     folder = archive_dir("shiori_runtime_boot")
     report["evidence"] = str(folder.relative_to(ROOT))
     write_json(folder / "report.json", report)

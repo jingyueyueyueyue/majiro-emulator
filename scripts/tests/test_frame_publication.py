@@ -36,10 +36,11 @@ def run():
         report.update(timestamp=timestamp(), device_accessed=False,
                       source_sha256={str(path.relative_to(ROOT)): sha256(path) for path in (
                           source, ROOT / "player/core/frame_publication.hpp",
+                          ROOT / "player/core/screen_view.hpp",
                           ROOT / "player/core/portable_pixels.hpp", ROOT / "player/core/portable_pixels_wrapper.inc",
                           ROOT / "player/native/majiro_pixels.cpp")},
-                      scope="Windows x64 MSVC /O2; median of 9 measurements of 200 publications; baseline is original value capture+move; production generated pixel provider and owner queue checked",
-                      limits="Publication microbenchmark excludes raster work, SDL upload and VSync; retained screen_view uses recycled copying; disposable scratch uses ownership transfer")
+                      scope="Windows x64 MSVC /O2, median of 9 measurements of 200 buffer publications. Functional checks cover the generated provider, retained owner slot, dropped draw and legacy borders.",
+                      limits="Timings cover buffer handoff only and exclude raster work, SDL/GLES uploads and VSync. With a sharing sink, zero-home presentview transfers scratch in all three profiles. The immutable client supplies later legacy borders. Offset and non-sharing views use the retained copy path. Zoom keeps the unzoomed client and can transfer separate output scratch.")
         write_json(folder / "20261203_report.json", report)
         write_json(ROOT / "reports/frame_publication_tests.json", report)
         print(json.dumps(report, ensure_ascii=False))

@@ -120,17 +120,19 @@ function M.install(state,options,emit,providers)
         emit(vm,'CONSOLE_CLS',{},nil)
         return
       end
-      local part,steps,consumed='',{},0
+      local chars,steps,consumed={},{},0
+      local half=font[3]or 12
       for char in state.text_buffer:gmatch('[%z\1-\127\194-\244][\128-\191]*')do
-        local advance=(font[3]or 12)*char_width(char)
-        local area=console.configuration
-        if area and console.x>area[2]and console.x+advance>area[2]+area[4]then
+        local advance=half*char_width(char)
+        if console.x>area[2]and console.x+advance>area[2]+area[4]then
           break
         end
-        part=part..char
-        steps[#steps+1]=tostring(advance);consumed=consumed+#char
+        chars[#chars+1]=char
+        steps[#steps+1]=advance
+        consumed=consumed+#char
         console.x=console.x+advance
       end
+      local part=table.concat(chars)
       console.text=console.text..part
       console.page=console.page or {}
       console.page[#console.page+1]={text=part,x=startx,y=starty,font_spec=font,color=console.color,

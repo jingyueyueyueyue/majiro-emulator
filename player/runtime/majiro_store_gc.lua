@@ -15,11 +15,12 @@ function M.new(store,host,notify)
   local gc={phase='waiting',deleted_files=0,deleted_bytes=0,validated_objects=0,
     scanned_files=0,compacted_bytes=0,foreign={},current={},pins={},queue={},queued={}}
   local token,worker
+  local verified_packed={}
   local function request(text)
-    local reply=host(text);assert(type(reply)=='string'and reply:sub(1,2)=='OK','save maintenance host failed')
-    return reply
+    local reply,packed=host(text);assert(type(reply)=='string'and reply:sub(1,2)=='OK','save maintenance host failed')
+    return reply,packed
   end
-  local function refs(index,descriptor)
+  local function refs(index,descriptor,unchanged_slots)
     assert(type(index)=='table'and index.schema==1 and type(index.slots)=='table'
       and type(index.identity)=='string'and #index.identity==64,'invalid save index')
     local used={}
@@ -36,6 +37,9 @@ function M.new(store,host,notify)
     end
     add(descriptor)
     for _,object in pairs(index.profile_objects or{})do add(object)end
+    if unchanged_slots then return used,unchanged_slots end
+    local profile_refs=used
+    used={}
     for _,slot in pairs(index.slots)do
       assert(type(slot)=='table'and type(slot.graphics)=='table','invalid save slot')
       add(slot.snapshot)
@@ -50,30 +54,45 @@ function M.new(store,host,notify)
         used[slot.thumbnail]=true
       end
     end
-    return used,add
+    return profile_refs,used
   end
   local function enqueue(name)
     if (object_name(name)or pending_name(name))and not gc.queued[name]then gc.queued[name]=true;gc.queue[#gc.queue+1]=name end
   end
   local function stop(why)
-    gc.phase='blocked';gc.error=tostring(why);worker=nil
+    gc.phase='blocked';gc.error=tostring(why);worker=nil;verified_packed=nil
     pcall(host,'save_gc_close')
     if notify then pcall(notify,'Save maintenance stopped: '..gc.error)end
   end
-  function gc:protect(name)self.pins[name]=true end
-  function gc:committed(index,descriptor)
+  function gc:protect(name)
+    self.pins[name]=true
+    -- The owner may replace this chunk while the mark coroutine is suspended.
+    if verified_packed then verified_packed[name]=nil end
+  end
+  local slot_refs
+  local function retire_refs(previous,current)
+    for name in pairs(previous)do if not current[name]then enqueue(name)end end
+  end
+  function gc:committed(index,descriptor,profile_only)
     local ok,why=pcall(function()
-      local next_refs=refs(index,descriptor)
-      for name in pairs(self.current)do if not next_refs[name]then enqueue(name)end end
-      self.current=next_refs
-      for name in pairs(next_refs)do self.pins[name]=nil end
+      -- A system progress write shares the exact published slot graph.
+      -- Keep both sets live, including chunks shared by a slot and profile.
+      local profile,slots=refs(index,descriptor,profile_only and slot_refs)
+      retire_refs(self.current,profile)
+      if slots~=slot_refs then retire_refs(slot_refs or{},slots)end
+      -- A failed write can leave a pin on an existing slot object. Scan the
+      -- temporary pins, including on profile-only commits, not every slot.
+      for name in pairs(self.pins)do
+        if profile[name]or slots[name]then self.pins[name]=nil end
+      end
+      self.current,slot_refs=profile,slots
     end)
     if not ok then stop(why)end
   end
   local function read(name)
-    local reply=request('save_read '..name)
+    local reply,packed=request('save_read '..name)
     assert(reply:sub(1,8)=='OK data\n','save maintenance object missing')
-    return reply:sub(9)
+    return reply:sub(9),packed
   end
   local function mark()
     local response=request('save_gc_begin')
@@ -96,8 +115,11 @@ function M.new(store,host,notify)
         assert(type(key)=='string'and #key==64 and not key:find('[^0-9a-f]'),'invalid save digest')
         local name=key..'.mjb';local bytes=verified[name];local data
         if not bytes or collect then
-          data=read(name)
+          local packed
+          data,packed=read(name)
           assert(#data<=60000 and store.digest(data)==key,'save maintenance integrity failure: '..name)
+          -- Only an explicit flag from this verified read can skip compaction.
+          verified_packed[name]=packed==true or nil
           bytes=#data;verified[name]=bytes;gc.validated_objects=gc.validated_objects+1
           coroutine.yield()
         end
@@ -108,9 +130,10 @@ function M.new(store,host,notify)
       if collect then return table.concat(pieces)end
     end
     for _,name in ipairs(names)do
-      local descriptor=codec.decode(read(name))
-      local index=codec.decode(validate(descriptor,true))
-      local used=refs(index,descriptor)
+      local descriptor=codec.decode((read(name)))
+      local encoded=validate(descriptor,true)
+      local index=store:decode_for_maintenance(encoded)
+      local profile,slots=refs(index,descriptor)
       for _,object in pairs(index.profile_objects or{})do validate(object,false)end
       if name~='index.mjs'then assert(name=='index_'..index.identity..'.mjs','save partition identity mismatch')end
       for _,slot in pairs(index.slots)do
@@ -118,7 +141,10 @@ function M.new(store,host,notify)
         for _,object in ipairs(slot.graphics)do validate(object,false)end
         if slot.thumbnail then assert(store.exists(slot.thumbnail),'save thumbnail missing');coroutine.yield()end
       end
-      if name~=store:index_name()then for file in pairs(used)do gc.foreign[file]=true end end
+      if name~=store:index_name()then
+        for file in pairs(profile)do gc.foreign[file]=true end
+        for file in pairs(slots)do gc.foreign[file]=true end
+      end
       coroutine.yield()
     end
     request('save_gc_check '..token)
@@ -142,8 +168,9 @@ function M.new(store,host,notify)
       local name=table.remove(gc.queue)
       if not name then break end
       gc.queued[name]=nil
-      if not gc.foreign[name]and not gc.current[name]and not gc.pins[name]then batch[#batch+1]=name
-      elseif (gc.foreign[name]or gc.current[name])and name:sub(-4)=='.mjb'then
+      local referenced=gc.foreign[name]or gc.current[name]or slot_refs[name]
+      if not referenced and not gc.pins[name]then batch[#batch+1]=name
+      elseif referenced and name:sub(-4)=='.mjb'and not(verified_packed and verified_packed[name])then
         local reply=request('save_gc_pack '..token..'\n'..name)
         local bytes=reply:match('^OK (%d+)$');assert(bytes,'invalid save compaction receipt')
         gc.compacted_bytes=gc.compacted_bytes+tonumber(bytes);packed=packed+1
@@ -168,6 +195,7 @@ function M.new(store,host,notify)
         if coroutine.status(worker)=='dead'then worker=nil end
       end
       drain()
+      if self.phase=='ready'and #self.queue==0 then verified_packed=nil end
     end)
     if not ok then stop(why)end
   end

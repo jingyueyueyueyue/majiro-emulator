@@ -60,17 +60,20 @@ std::vector<uint8_t> repair_script_jumps(const std::vector<uint8_t>& data,
     std::vector<uint8_t> code(data.begin() + size_t(code_at), data.end());
     if (encrypted) crypt(code);
     std::set<uint32_t> boundaries;
-    size_t cursor=0;
+    size_t cursor=0,instruction=0;
     auto skip=[&](size_t count){
-        require(cursor<=code.size()&&count<=code.size()-cursor,"truncated patch MJO instruction");
+        if(cursor>code.size()||count>code.size()-cursor)
+            throw std::runtime_error("truncated patch MJO instruction at offset "+std::to_string(instruction));
         cursor+=count;
     };
     auto word=[&](){skip(2);return u16(code.data()+cursor-2);};
     while(cursor<code.size()){
+        instruction=cursor;
         boundaries.insert(uint32_t(cursor));
         uint16_t opcode=word();
         auto definition=opcode_definition(opcode);
-        require(definition!=kOpcodes.end(),"unknown patch MJO opcode");
+        if(definition==kOpcodes.end())
+            throw std::runtime_error("unknown patch MJO opcode "+std::to_string(opcode)+" at offset "+std::to_string(instruction));
         for(const char* field=definition->encoding;*field;++field){
             if(*field=='s'||*field=='t'){auto count=word();skip(count);}
             else if(*field=='c'){auto count=word();skip(size_t(count)*4);}
@@ -112,7 +115,27 @@ struct ParsedCode {
     ScriptSummary checked;
     std::vector<uint8_t> bytes;
     std::vector<uint32_t> offsets;
+    std::string function_directory;
+    size_t retained_bytes() const {
+        return bytes.capacity()+offsets.capacity()*sizeof(uint32_t)+function_directory.capacity();
+    }
 };
+std::string sorted_functions(const uint8_t* data,uint32_t count) {
+    constexpr size_t width=8;
+    uint32_t i=1;
+    while(i<count&&u32(data+size_t(i-1)*width)<=u32(data+size_t(i)*width))++i;
+    if(i>=count)return std::string(reinterpret_cast<const char*>(data),size_t(count)*width);
+    std::vector<uint32_t> order(count);
+    for(i=0;i<count;++i)order[i]=i;
+    // Preserve the first on-disk definition for equal function hashes.
+    std::stable_sort(order.begin(),order.end(),[&](uint32_t left,uint32_t right){
+        return u32(data+size_t(left)*width)<u32(data+size_t(right)*width);
+    });
+    std::string directory;
+    directory.reserve(order.size()*width);
+    for(const auto index:order)directory.append(reinterpret_cast<const char*>(data+size_t(index)*width),width);
+    return directory;
+}
 struct CompactCode {
     std::shared_ptr<const ParsedCode> parsed;
     std::function<std::string(const std::vector<uint8_t>&)> decode;
@@ -152,6 +175,76 @@ int compact_position(lua_State* lua) {
     lua_pushvalue(lua,2);lua_pushinteger(lua,found-data.parsed->offsets.begin()+1);
     lua_rawset(lua,1);
     lua_pushinteger(lua,found-data.parsed->offsets.begin()+1);return 1;
+}
+// Migration only needs the last line opcode before each legacy text offset.
+// Walk the checked instruction boundaries without decoding text or filling
+// the VM's two-way execution cache. The caller yields between slices.
+int compact_readmark_slice(lua_State* lua) {
+    const auto& code=*static_cast<CompactCode*>(luaL_checkudata(lua,1,"majiro.compact_code"))->parsed;
+    const auto first=luaL_checkinteger(lua,2);
+    const auto maximum=luaL_checknumber(lua,3);
+    luaL_checktype(lua,4,LUA_TTABLE);
+    bool have_line=!lua_isnoneornil(lua,5);
+    int line=have_line?int(luaL_checkinteger(lua,5)):0;
+    if(first<1||size_t(first)>code.offsets.size()+1)return luaL_error(lua,"invalid readmark cursor");
+    size_t row=size_t(first)-1;
+    const size_t end=std::min(row+128,code.offsets.size());
+    lua_newtable(lua);
+    for(;row<end&&code.offsets[row]<=maximum;++row){
+        const auto offset=code.offsets[row];
+        const auto* bytes=code.bytes.data()+offset;
+        const auto opcode=u16(bytes);
+        if(opcode==0x83a){
+            line=int16_t(u16(bytes+2));
+            have_line=true;
+        }else if(opcode==0x840&&have_line){
+            lua_pushnumber(lua,offset);
+            lua_rawget(lua,4);
+            if(lua_isnil(lua,-1)){lua_pop(lua,1);continue;}
+            lua_pushinteger(lua,line);
+            lua_rawset(lua,-3);
+        }
+    }
+    if(have_line)lua_pushinteger(lua,line);else lua_pushnil(lua);
+    if(row<code.offsets.size()&&code.offsets[row]<=maximum)lua_pushinteger(lua,row+1);
+    else lua_pushnil(lua);
+    return 3;
+}
+// PC restore needs the first persistent st.i for a few resource globals.
+// Walk validated instruction boundaries without decoding unrelated dialogue.
+int compact_global_assignments(lua_State* lua) {
+    const auto& code=*static_cast<CompactCode*>(luaL_checkudata(lua,1,"majiro.compact_code"))->parsed;
+    luaL_checktype(lua,2,LUA_TTABLE);
+    lua_newtable(lua);
+    for(auto it=code.offsets.rbegin();it!=code.offsets.rend();++it){
+        const auto* op=code.bytes.data()+*it;
+        if(u16(op)!=0x1b0 || (u16(op+2)&0xe0)!=0)continue;
+        const auto hash=u32(op+4);
+        lua_pushnumber(lua,hash);lua_rawget(lua,2);
+        const bool wanted=lua_toboolean(lua,-1);
+        lua_pop(lua,1);
+        if(wanted){
+            lua_pushnumber(lua,hash);lua_pushnumber(lua,*it);lua_rawset(lua,-3);
+        }
+    }
+    return 1;
+}
+int compact_pc_type_hints(lua_State* lua) {
+    const auto& code=*static_cast<CompactCode*>(luaL_checkudata(lua,1,"majiro.compact_code"))->parsed;
+    luaL_checktype(lua,2,LUA_TTABLE);
+    for(auto offset:code.offsets){
+        const auto* op=code.bytes.data()+offset;
+        const auto opcode=u16(op);
+        if(opcode!=0x802 && (opcode<0x1b0 || opcode>0x1cf))continue;
+        const auto flags=u16(op+2);
+        const int scope=(flags>>5)&7;
+        if(scope>2)continue;
+        lua_rawgeti(lua,2,scope);
+        luaL_checktype(lua,-1,LUA_TTABLE);
+        lua_pushnumber(lua,u32(op+4));lua_pushinteger(lua,(flags>>8)&7);
+        lua_rawset(lua,-3);lua_pop(lua,1);
+    }
+    return 0;
 }
 void compact_row(lua_State* lua,CompactCode& data,size_t index) {
     const auto& code=data.parsed->bytes;
@@ -237,11 +330,15 @@ int compact_materialize(lua_State* lua) {
         lua_pushnil(lua);lua_setfield(lua,1,"execution_ways");
         lua_pushnil(lua);lua_setfield(lua,1,"execution_sets");
         lua_pushnil(lua);lua_setfield(lua,1,"execution_mask");
+        lua_pushnil(lua);lua_setfield(lua,1,"readmark_slice");
+        lua_pushnil(lua);lua_setfield(lua,1,"global_assignments");
+        lua_pushnil(lua);lua_setfield(lua,1,"pc_type_hints");
         lua_pushnil(lua);lua_setfield(lua,1,"positions");return 0;
     }catch(const std::exception& error){return luaL_error(lua,"materialize bytecode: %s",error.what());}
 }
 std::pair<std::shared_ptr<const ParsedCode>,bool> parsed_script(
-        const std::string& name,const std::string& sha256,const std::vector<uint8_t>& data) {
+        const std::string& name,const std::string& sha256,const std::vector<uint8_t>& data,
+        const std::vector<ScriptRelocation>& repairs) {
     const char* cache_policy=std::getenv("MAJIRO_SCRIPT_PARSE_CACHE");
     const bool cacheable=sha256.size()==64&&std::all_of(sha256.begin(),sha256.end(),[](char value){
         return(value>='0'&&value<='9')||(value>='a'&&value<='f');
@@ -250,7 +347,15 @@ std::pair<std::shared_ptr<const ParsedCode>,bool> parsed_script(
     static std::mutex mutex;
     static std::unordered_map<std::string,Entry> cache;
     static size_t cache_bytes=0;
-    const std::string key=name+'\n'+sha256;
+    // The source digest names the original file. Different verified repair
+    // plans for those same bytes must not share decoded jumps.
+    std::string key=name+'\n'+sha256;
+    for(const auto& repair:repairs){
+        key+=':';
+        key+=std::to_string(repair.offset);
+        key+='=';
+        key+=std::to_string(repair.new_target);
+    }
     auto purge=[&]{
         for(auto it=cache.begin();it!=cache.end();) {
             if(!it->second.code.expired()) { ++it;continue; }
@@ -266,9 +371,14 @@ std::pair<std::shared_ptr<const ParsedCode>,bool> parsed_script(
         }
     }
     auto parsed=std::make_shared<ParsedCode>();
-    parsed->checked=read_script(data,&parsed->offsets,&parsed->bytes);
+    try{
+        parsed->checked=read_script(data,&parsed->offsets,&parsed->bytes);
+    }catch(const std::runtime_error& error){
+        throw std::runtime_error(name+": "+error.what());
+    }
+    parsed->function_directory=sorted_functions(data.data()+28,parsed->checked.functions);
     if(cacheable) {
-        const size_t bytes=parsed->bytes.size()+parsed->offsets.size()*sizeof(uint32_t);
+        const size_t bytes=parsed->retained_bytes();
         std::lock_guard<std::mutex> lock(mutex);purge();
         auto found=cache.find(key);
         if(found!=cache.end()) {
@@ -287,7 +397,13 @@ int native_vm_run(lua_State* lua) { return compact_vm_run(lua); }
 void push_script(lua_State* lua, const std::string& name, const std::vector<uint8_t>& data,
                  const std::string& sha256,
                  const std::function<std::string(const std::vector<uint8_t>&)>& decode) {
-    auto parsed_result=parsed_script(name,sha256,data);
+    push_script(lua,name,data,sha256,decode,{});
+}
+void push_script(lua_State* lua, const std::string& name, const std::vector<uint8_t>& data,
+                 const std::string& sha256,
+                 const std::function<std::string(const std::vector<uint8_t>&)>& decode,
+                 const std::vector<ScriptRelocation>& repairs) {
+    auto parsed_result=parsed_script(name,sha256,data,repairs);
     auto& parsed=parsed_result.first;
     const auto& checked=parsed->checked;
     lua_newtable(lua);
@@ -295,23 +411,10 @@ void push_script(lua_State* lua, const std::string& name, const std::vector<uint
     number(lua, "main", checked.main); number(lua, "line_count", u32(data.data() + 20));
     number(lua, "code_size", parsed->bytes.size());
     number(lua,"compact_parse_cached",parsed_result.second?1:0);
-    constexpr size_t entry_size = 8;
-    const auto* function_bytes = data.data()+28;
-    std::vector<uint32_t> order(checked.functions);
-    for (uint32_t i = 0; i < checked.functions; ++i) {
-        order[i] = i;
-    }
-    std::stable_sort(order.begin(), order.end(), [&](uint32_t left, uint32_t right) {
-        return u32(function_bytes+size_t(left)*entry_size) < u32(function_bytes+size_t(right)*entry_size);
-    });
-    std::string directory;
-    directory.reserve(order.size()*entry_size);
-    for (const auto i : order)
-        directory.append(reinterpret_cast<const char*>(function_bytes+size_t(i)*entry_size), entry_size);
-    text(lua, "function_directory", directory);
+    text(lua, "function_directory", parsed->function_directory);
     // Legacy callers that enumerate rows still receive the original on-disk order.
     lua_newtable(lua);
-    lua_pushlstring(lua, reinterpret_cast<const char*>(function_bytes), order.size()*entry_size);
+    lua_pushlstring(lua, reinterpret_cast<const char*>(data.data()+28), size_t(checked.functions)*8);
     lua_pushcclosure(lua, script_field, 1); lua_setfield(lua, -2, "__index");
     lua_setmetatable(lua, -2);
     // Normal scripts use the compact representation. Patch adapters explicitly
@@ -349,7 +452,10 @@ void push_script(lua_State* lua, const std::string& name, const std::vector<uint
     lua_setmetatable(lua,-2);lua_setfield(lua,-3,"positions");
     lua_setfield(lua,-2,"code");
     number(lua,"compact_native_bytes",compact->cached_indices.capacity()*sizeof(uint32_t)+compact->next_way.capacity());
-    number(lua,"compact_shared_bytes",parsed->bytes.capacity()+parsed->offsets.capacity()*sizeof(uint32_t));
+    number(lua,"compact_shared_bytes",parsed->retained_bytes());
+    lua_pushcfunction(lua,compact_readmark_slice);lua_setfield(lua,-2,"readmark_slice");
+    lua_pushcfunction(lua,compact_global_assignments);lua_setfield(lua,-2,"global_assignments");
+    lua_pushcfunction(lua,compact_pc_type_hints);lua_setfield(lua,-2,"pc_type_hints");
     lua_pushcfunction(lua,compact_materialize);lua_setfield(lua,-2,"materialize");
 }
 }
