@@ -95,7 +95,30 @@ def main():
                 for i,item in enumerate(row["value"]["values"]):
                     assert encoded_hex(options["cp932"],value["values"][i])==item["bytes_hex"]
                     native_strings+=1
-        system["saves"]["import_native"](vm, plan)
+        # Exercise the directory adapter with the same bytes presented by the
+        # Android host. Validate the original data again inside the Lua VM.
+        pc = lua.execute((ROOT/"player/runtime/majiro_pc_save.lua").read_text("utf8"))
+        storage = options["storage"]
+        files = lua.table_from({path.name: path.read_bytes().hex() for path in (source, system_source, marks_source)})
+        hashes = lua.table_from({path.name: sha256(path) for path in (source, system_source, marks_source)})
+        pc_storage = lua.eval(r"""function(files,hashes,exe)
+            return function(request)
+                if request=='pc_exe MajiroSavV1.104'then return exe end
+                local name=request:match('^pc_read (.+)$')
+                if name then return files[name]and hashes[name]..'\n'..files[name]or'missing'end
+                if request:sub(1,7)=='sha256\n' then
+                    local raw=request:sub(8):gsub('.',function(c)return string.format('%02x',c:byte())end)
+                    for file,bytes in pairs(files)do if bytes==raw then return 'OK '..hashes[file]end end
+                end
+                error('unexpected PC access')
+            end
+        end""")(files,hashes,sample["exe_sha256"])
+        options["storage"] = pc_storage
+        try:
+            assert pc["open"](options,system,vm,60000) == "pc-progress"
+            assert pc["open"](options,system,vm,50101) == "pc-story"
+        finally:
+            options["storage"] = storage
         assert system["providers"][0x99a5de25](vm,lua.table_from(["title_off_wo_omake"]))==1
         session.last_present_request=None;session.last_signature=None
         initial = system["state"]["reading_generation"] or 0
@@ -123,7 +146,29 @@ def main():
               "ui":system["state"]["ui_waiting"],
               "frames":[(f["script"]["name"],f["script"]["code"][f["index"]][1])for f in vm["frames"].values()]})
         session.capture("native_continued")
+        # The writer consumes the actual checkpoint, not the menu thread.
+        lua.globals()["PC_OUTPUT"] = lua.table()
+        options["pc_save_slot"] = lua.eval(r"""function(opts, writer, pc)
+            local function ashex(s)return(s:gsub('.',function(c)return string.format('%02x',c:byte())end))end
+            return function(owner,point,progress,slot)
+                local story,sys,marks=writer.files(opts,owner,point,progress,'MajiroSavV1.104')
+                pc.story(story);pc.system(sys);pc.marks(marks)
+                PC_OUTPUT.story=ashex(story);PC_OUTPUT.sys=ashex(sys);PC_OUTPUT.marks=ashex(marks)
+            end
+        end""")(options,lua.execute((ROOT/"player/runtime/majiro_pc_writer.lua").read_text("utf8")),pc)
         system["providers"]["$do_save"](vm, lua.table_from([777]))
+        output = lua.globals()["PC_OUTPUT"]
+        pc_story = bytes.fromhex(output["story"])
+        pc_system = bytes.fromhex(output["sys"])
+        pc_marks = bytes.fromhex(output["marks"])
+        exported = parse_story_save(pc_story)
+        assert len(exported["frames"]) > 0 and exported["format"] == native["format"]
+        assert set(native_system["picture_basename_hashes"]) <= set(parse_system(pc_system)["picture_basename_hashes"])
+        assert len(parse_readmarks(pc_marks)["records"]) > 0
+        (folder/"majiro_0777.sav").write_bytes(pc_story)
+        (folder/"majiro_system.mss").write_bytes(pc_system)
+        (folder/"majiro_readmark.mss").write_bytes(pc_marks)
+        report["written_native_frames"] = len(exported["frames"])
         system["providers"]["$do_load"](vm, lua.table_from([777]))
         assert sha256(source) == native["source_sha256"]
         assert sha256(system_source)==native_system["source_sha256"]
@@ -133,6 +178,16 @@ def main():
             script=vm["load"](vm,bytes.fromhex(record["script_bytes_hex"]).decode("cp932"))
             for line in record["marked_line_ids"]:
                 assert system["state"]["progress"]["lines"][script["source_sha256"]+":"+str(line)]
+        for name, data in (("majiro_0777.sav", pc_story), ("majiro_system.mss", pc_system),
+                           ("majiro_readmark.mss", pc_marks)):
+            files[name] = data.hex()
+            hashes[name] = hashlib.sha256(data).hexdigest()
+        options["storage"] = pc_storage
+        try:
+            assert pc["open"](options, system, vm, 50777) == "pc-story"
+        finally:
+            options["storage"] = storage
+        report["reopened_native_slot"] = True
         report.update(status="passed", native_format=native["format"], frames=len(native["frames"]),
                       native_stack_values=len(native["groups"][2]["common_value_view"]["variables"]),
                       continued_pages=pages, screenshots=session.snapshots,

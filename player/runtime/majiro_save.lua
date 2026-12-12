@@ -457,6 +457,7 @@ function M.install(define,state,options,providers,graphics)
     candidate.profile=system_profile
     publish(candidate);store:collect(old,index)
     progress_tracker.reset();state.last_saved_slot=slot
+    if options.pc_save_slot then options.pc_save_slot(vm,checkpoint,state.progress,args[1])end
     return 0
   end
   define('$do_save',save)

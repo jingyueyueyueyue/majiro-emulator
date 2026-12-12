@@ -125,6 +125,31 @@ def run_case(sample, legacy, folder, fault, compact=False):
         assert codec["encode"](vm["export_state"](vm)) == before
     system["saves"]["import_native"](vm, plan)
     assert len(vm["frames"]) == 2 and vm["frame"](vm)["args"][1] == 10
+    if not legacy and not fault and not compact:
+        writer = module("runtime/majiro_pc_writer.lua")
+        project = lua.eval(r"""function(writer,options,vm)
+            local saved=options.modules('runtime/majiro_codec.lua').clone(vm:export_state())
+            local function hex(bytes)return(bytes:gsub('.',function(c)return string.format('%02x',c:byte())end))end
+            local array={kind='array',element_type=0,dims={2,1,1},values={[0]=-2147483648,[1]=7}}
+            saved.globals[1]={[1]=-2,[2]='story-byte'}
+            saved.threads[1].globals={[3]=0.25,[4]=array}
+            local point={vm=saved,state={savepoint={label='test'},media={channels={}}}}
+            local env={cp932=function(s)return s end,modules=options.modules}
+            return hex(writer.story(env,vm,point,'MajiroSavV1.105'))
+        end""")
+        produced = bytes.fromhex(project(writer, options, vm))
+        decoded = parse_story_save(produced)
+        assert [row["fields"][:3] for row in decoded["frames"]] == [[16, 0, 0], [11, 3, 5]]
+        original_reader = StorySaveOracle(sample)
+        original_reader.fixture(1, False)
+        actual = original_reader.load(produced)
+        assert [row["value"] for row in actual["global_values"]] == [0xfffffffe, b"story-byte".hex()]
+        assert [row["scope"] for row in actual["global_values"]] == [1, 1]
+        assert actual["local_values"][0]["value"] == 0x3e800000
+        assert actual["local_values"][1]["value"] == [0x80000000, 7]
+        assert [row["value"] for row in actual["stack_values"]] == [20, 10]
+        assert actual["frames"][1]["04"] == 3 and actual["frames"][1]["08"] == 5
+        (folder/"player_to_original.sav").write_bytes(produced)
     for _ in range(20):
         if vm["status"] == "finished":
             break

@@ -52,6 +52,9 @@ public final class PcFontPatchChecks {
             byte[] units=Files.readAllBytes(folder.resolve(label+".units"));
             Files.writeString(folder.resolve(label+".identity"),codec.decode(units),StandardCharsets.UTF_8);
             String text=new String(hook,StandardCharsets.UTF_8);
+            String quoted=text.replace(patch.file,"\""+patch.file+"\"");
+            check(PcFontPatch.parse(quoted.getBytes(StandardCharsets.UTF_16)).file.equals(patch.file),"UTF16 INI");
+            check(PcFontPatch.parse(("\ufeff"+quoted).getBytes(StandardCharsets.UTF_16LE)).file.equals(patch.file),"UTF16 LE INI");
             rejects(()->PcFontPatch.parse(text.replace("CHARSET=128","CHARSET=134").getBytes(StandardCharsets.UTF_8)));
             rejects(()->PcFontPatch.parse(text.replace("WIDTHSCALEFACTOR=100","WIDTHSCALEFACTOR=120").getBytes(StandardCharsets.UTF_8)));
             rejects(()->PcFontPatch.parse(text.replace(patch.file,"../escape.ttf").getBytes(StandardCharsets.UTF_8)));

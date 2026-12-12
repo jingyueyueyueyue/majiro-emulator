@@ -24,6 +24,10 @@ final class PcFontPatch {
         return out.toString();
     }
     private static String decode(byte[] bytes)throws Exception{
+        if(bytes.length>=2&&((bytes[0]==(byte)0xff&&bytes[1]==(byte)0xfe)
+                ||(bytes[0]==(byte)0xfe&&bytes[1]==(byte)0xff)))
+            return StandardCharsets.UTF_16.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
         for(String name:new String[]{"UTF-8","windows-31j","GBK"})try{
             return Charset.forName(name).newDecoder().onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
@@ -58,6 +62,8 @@ final class PcFontPatch {
             if(split<1)continue;
             String key=section+"."+line.substring(0,split).trim().toLowerCase(Locale.ROOT);
             String value=line.substring(split+1).trim();
+            if(value.length()>=2&&value.startsWith("\"")&&value.endsWith("\""))
+                value=value.substring(1,value.length()-1);
             if(values.put(key,value)!=null)duplicates=true;
         }
         String dll=values.get("global.loaddll");

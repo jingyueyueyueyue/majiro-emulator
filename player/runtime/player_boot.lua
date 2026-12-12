@@ -355,6 +355,27 @@ function PLAYER_TICK(now,event)
   clock=now
   update_online()
   update_instruction_hook()
+  local pc_command=event and event.window_command
+  if pc_command and pc_command>=50000 and pc_command<=60001 then
+    event.window_command=0
+    if pc_command==60001 and HOST.storage('pc_enabled')=='yes'then
+      options.pc_save_slot=function(owner,point,progress,slot)
+        local ok,why=pcall(function()
+          module('runtime/majiro_pc_save.lua').save(options,owner,point,progress,slot)
+        end)
+        if not ok then
+          if HOST.debug_output then pcall(HOST.debug_output,'PC write: '..tostring(why),'',0)end
+          pcall(HOST.storage,'pc_write_failed')
+        end
+      end
+    end
+    local ok,result=pcall(function()
+      return module('runtime/majiro_pc_save.lua').open(options,system,vm,pc_command)
+    end)
+    if not ok and pc_command==60001 then options.pc_save_slot=nil end
+    system.state.window_menu_result=ok and result or 'pc-failed'
+    if not ok and HOST.debug_output then pcall(HOST.debug_output,'PC save: '..tostring(result),'',0)end
+  end
   system.poll(vm,event)
   sprite_update_serial=tick_serial;sprite_update_clock=clock
   local requested=system.state.settings.font_quality

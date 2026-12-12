@@ -91,6 +91,17 @@ function M.new(options)
     return header
   end
   local api={}
+  function api.persistent(profile)
+    assert(profile.format=='MajiroSysV1.100','unsupported PC system profile')
+    local globals={}
+    objects={}
+    for _,row in ipairs(profile.variables)do
+      local id=assert(tonumber(row.hash,16))
+      assert(globals[id]==nil,'duplicate PC system variable')
+      globals[id]=value(row)
+    end
+    return globals
+  end
   function api.plan(native,manifest,baseline,live_vm,system_native,readmarks_native)
     assert(type(manifest)=='table'and manifest.schema==1 and manifest.source_identity==options.source_identity,
       'native import requires an explicit matching source-version manifest')

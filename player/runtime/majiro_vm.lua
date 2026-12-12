@@ -1463,4 +1463,5 @@ function VM:run(budget,deadline,clock,hard_deadline)
   return self.status
 end
 M.signed=signed;M.unsigned=unsigned;M.f32=f32
+M.float_bits=float_bits;M.value_type=value_type
 return M

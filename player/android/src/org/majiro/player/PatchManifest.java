@@ -62,6 +62,7 @@ final class PatchManifest {
             return result;
         }
         if(json.length()>65536)throw new IllegalArgumentException("patch manifest byte limit");
+        if(json.startsWith("\ufeff"))json=json.substring(1);
         JSONObject data=new JSONObject(json);
         for(String key:new String[]{"archives","image_archives","shared_image_archives","script_layers"})
             if(data.has(key)&&!(data.get(key) instanceof JSONArray))
@@ -136,7 +137,8 @@ final class PatchManifest {
                 if(!seen.add(directory.toLowerCase(Locale.ROOT)))throw new IllegalArgumentException("duplicate patch layer");
                 String codec=kind.equals("encoded_text")?encoding(layer.getString("encoding")):
                     kind.equals("source_mjo")?"cp932":"cp932-tunnel";
-                if(layer.has("encoding")&&!codec.equals(layer.getString("encoding")))
+                if(layer.has("encoding")&&!kind.equals("encoded_text")&&!codec.equals(layer.getString("encoding"))
+                        && !(kind.equals("source_mjo")&&codec.equals(encoding(layer.getString("encoding")))))
                     throw new IllegalArgumentException("script kind and encoding disagree");
                 result.layers.add(new Layer(directory,kind,codec));pinned|=kind.equals("pinned_raw_patch");
             }
@@ -173,6 +175,10 @@ final class PatchManifest {
         return result;
     }
     private static String encoding(String value){
+        value=value.trim().toLowerCase(Locale.ROOT);
+        if(value.equals("utf8"))return "utf-8";
+        if(value.equals("gbk")||value.equals("windows-936"))return "cp936";
+        if(value.equals("windows-31j")||value.equals("ms932"))return "cp932";
         if(!value.equals("cp932")&&!value.equals("cp936")&&!value.equals("utf-8"))
             throw new IllegalArgumentException("unsupported declared text encoding");
         return value;
