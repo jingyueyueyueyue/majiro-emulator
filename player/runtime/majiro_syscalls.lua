@@ -536,7 +536,7 @@ function M.new(options)
   define('$timer',function(vm,args)
     assert(#args==0,'timer signature');return math.floor(options.now())
   end)
-  local function create_page(vm,args,alpha)
+  local function create_page(vm,args,alpha,temporary)
     assert(#args==1 and type(args[1])=='string','page_create_file signature')
     if not options.asset then vm:fail('image resource provider missing') end
     local asset=options.asset(args[1],alpha)
@@ -545,7 +545,10 @@ function M.new(options)
     local depth=asset.source_depth or 32
     graphics(vm,string.format('%s %d %d %s',depth==8 and 'load8' or 'load',id,alpha and 1 or 0,asset.file))
     state.pages[id]={asset=asset,width=asset.width,height=asset.height,alpha=alpha,depth=depth}
-    if alpha and depth==32 then
+    -- A private pic_unpack source is blitted exactly once. extcopy reads its
+    -- embedded RGBA alpha directly. Only script-visible pages need a separate
+    -- addressable inverse mask for get_alfapage and subsequent edits.
+    if alpha and depth==32 and not temporary then
       local mask=state.next_page;state.next_page=mask+1
       graphics(vm,string.format('alpha %d %d 1',id,mask))
       state.pages[id].antidata=mask;state.pages[id].owns_alpha=true
@@ -809,6 +812,55 @@ function M.new(options)
     if page.owns_alpha then state.pages[page.antidata]=nil end
     state.pages[id]=nil;return 0
   end
+  -- RURINOKASANE's chapter selectors leave their "off" sheet in a local
+  -- discarded by $exec. Older slots can hold one orphan per visit. Limit
+  -- collection to these known assets: page handles are untyped integers.
+  local chapter_sheets={['sub_ruri_akarui_off.rct']=true,['sub_ruri_sibetu_off.rct']=true,
+    ['sub_iichiko_off.rct']=true,['sub_yura_off.rct']=true}
+  local function release_chapter_sheets(vm)
+    local candidates={}
+    for id,page in pairs(state.pages)do
+      local asset=page.asset
+      if page.owns_alpha and asset and (chapter_sheets[asset.name]or chapter_sheets[asset.file])then
+        candidates[#candidates+1]=id
+      end
+    end
+    if #candidates==0 then return end
+    local live,seen={},{}
+    local function mark(value)
+      if type(value)=='number'then live[value]=true
+      elseif type(value)=='table'and not seen[value]then
+        seen[value]=true
+        for _,child in pairs(value)do mark(child)end
+      end
+    end
+    mark(vm.globals);mark(vm.hooks);mark(vm.waiting)
+    for _,tid in ipairs(vm:active_thread_ids())do
+      local thread=vm.threads[tid]
+      mark(thread.globals);mark(thread.stack);mark(thread.waiting);mark(thread.fontout)
+      mark(thread.areas);mark(thread.area_defaults)
+      for _,frame in ipairs(thread.frames)do
+        mark(frame.locals);mark(frame.args);mark(frame.system);mark(frame.on_return)
+      end
+    end
+    mark(state.frontbuffer);mark(state.screen_snapshot);mark(state.current_thumbnail)
+    mark(state.media.movie_texture);mark(state.modal_stack)
+    for _,sprite in pairs(state.sprites)do
+      mark(sprite.page);mark(sprite.destination);mark(sprite.smooth_page);mark(sprite.animation_source)
+    end
+    for _,page in pairs(state.pages)do
+      if not page.owns_alpha then mark(page.antidata)end
+    end
+    for _,id in ipairs(candidates)do
+      if not live[id]and not live[state.pages[id].antidata]then
+        dispose_page(vm,id)
+        -- Restore suppresses normal journal recording. Keep the replacement
+        -- checkpoint consistent with the pages in the staging transaction.
+        if state.restoring then state.graphics_journal[#state.graphics_journal+1]='release '..id end
+      end
+    end
+  end
+  options.release_chapter_sheets=release_chapter_sheets
   define('$page_release',function(vm,args)
     assert(#args==1,'page_release signature')
     -- Original 0x44B510 -> 0x46F260 refuses deletion while a sprite
@@ -887,7 +939,7 @@ function M.new(options)
     -- Original 0x44BA32 attaches filename_.rc8 and uses the masked blitter.
     -- UI overlays contain black RGB outside their mask; raw copying erases
     -- the background already present on the destination page.
-    local temporary=create_page(vm,{args[2]},true)
+    local temporary=create_page(vm,{args[2]},true,true)
     local page=state.pages[temporary]
     providers['$grp_extcopy'](vm,{temporary,0,0,page.width,page.height,args[1],args[3] or 0,args[4] or 0,0})
     providers['$page_release'](vm,{temporary})
@@ -1005,12 +1057,14 @@ function M.new(options)
     local script=vm:load(args[1])
     local parameters=vm:argument_slice(args,2)
     vm:exec(script,parameters)
+    release_chapter_sheets(vm)
     state.ui_waiting=false;state.reading_wait=false;state.reading_context=nil
     return nil,true
   end)
   define('$exec_func',function(vm,args)
     assert(#args>=1 and type(args[1])=='number'and args[1]%1==0,'exec_func signature')
     vm:exec_function(args[1],vm:argument_slice(args,2))
+    release_chapter_sheets(vm)
     state.ui_waiting=false;state.reading_wait=false;state.reading_context=nil
     return nil,true
   end)
@@ -1386,6 +1440,7 @@ function M.new(options)
       if reason~=nil then
         sprites.reset()
         release_screen_snapshot(vm)
+        release_chapter_sheets(vm)
         state.ui_waiting=false;state.ui_areas={};state.active_ui_script=nil
         state.reading_wait=false;state.reading_context=nil;state.fast_page=nil
         state.modal_stack={}

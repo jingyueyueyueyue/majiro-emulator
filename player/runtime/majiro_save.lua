@@ -637,6 +637,7 @@ function M.install(define,state,options,providers,graphics)
       end
     end
     state.dirty=true;state.load_generation=(state.load_generation or 0)+1
+    if options.release_chapter_sheets then options.release_chapter_sheets(vm)end
     state.persist_changed()
     -- The saved frames replace the caller; a value must not enter their stack.
     checkpoint=snapshot(vm,compacted)

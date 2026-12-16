@@ -119,6 +119,54 @@ def check_page_lifetime(graphics):
     assert captured()==[] and stream(graphics)[0]==[]
 
 
+def check_chapter_pages(kind,native,asset):
+    # Repeated $exec discards the local holding each chapter selector's sheet.
+    files={}
+    name='sub_ruri_akarui_off.rct'
+    asset=dict(asset,name=name)
+    native('reset')
+    lua,system,vm,call,_=fixture(kind,native,files,asset)
+    state=system['state'];state['next_page']=1001
+    dest=call('$page_create',64,64)
+    for _ in range(40):
+        old=call('$page_create_file_withalfa',name)
+        vm['frames'][1]['locals'][6]=old
+        call('$exec','large-scene.mjo')
+        assert state['pages'][old] is None and native('stats')=='OK 1 16384'
+    # Preserve the sheet if either handle is still accessible.
+    live=call('$page_create_file_withalfa',name)
+    mask=call('$get_alfapage',live)
+    call('$exec','large-scene.mjo',live)
+    assert state['pages'][live] is not None
+    vm['globals'][1][45]=lua.table_from([mask])
+    call('$exec','large-scene.mjo')
+    assert native('stats')=='OK 3 49152'
+    # Simulate a legacy slot with unreachable sheets and a referenced mask.
+    for _ in range(5):call('$page_create_file_withalfa',name)
+    call('$save_point');assert call('$do_save',1)==0
+    native('reset')
+    _,loaded,restored,load,_=fixture(kind,native,files,asset)
+    load('$do_load',1)
+    assert native('stats')=='OK 3 49152' and load('$get_alfapage',live)==mask
+    assert load('$do_save',2)==0
+    load('$do_load',2)
+    assert native('stats')=='OK 3 49152'
+    restored['globals'][1][45]=None
+    load('$exec','large-scene.mjo')
+    assert native('stats')=='OK 1 16384'
+    # The temporary RGBA source must blend exactly like the separate mask.
+    load('$pic_unpack',dest,name)
+    actual=stream(native)[0]
+    assert native('stats')=='OK 1 16384'
+    assert native('reset')=='OK'
+    assert native(f'create {dest} 64 64 0 32')=='OK'
+    page=load('$page_create_file_withalfa',name)
+    load('$grp_extcopy',page,0,0,64,64,dest,0,0,0)
+    load('$page_release',page)
+    assert stream(native)[0]==actual
+    native('reset')
+
+
 def run():
     folder=archive_dir('pixel_checkpoint_stream')
     rng=random.Random(20261207);w,h=1280,720
@@ -181,6 +229,8 @@ def run():
         resource_image=folder/'resource.png'
         Image.frombytes('RGBA',(64,64),rng.randbytes(64*64*4)).save(resource_image)
         asset={'name':'scene','file':str(resource_image),'width':64,'height':64,'source_depth':32}
+        for kind in ('lua51','luajit21'):
+            check_chapter_pages(kind,native,asset)
         def resource_roundtrip(kind,migrate=False,mutate=False,single_replay=True,after_capture=False,deferred=False):
             native=Pixels(initialize_font=False);files={}
             lua,system,vm,call,store=fixture(kind,native,files,asset,deferred=deferred)
