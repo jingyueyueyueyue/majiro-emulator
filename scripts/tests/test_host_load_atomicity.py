@@ -27,6 +27,75 @@ def captured_options(lua,provider):
     end""")(provider)
 
 
+def slot_recovery():
+    """Only player slot loads may resume after a complete rollback."""
+    results=[]
+    for fault,stage,slot in (("missing","snapshot",101),("truncated","snapshot",-1),
+                             ("graphics","graphics",10001),("invalid","validate",101),
+                             ("script","vm",101),("replay","replay",-1),
+                             ("commit","commit",101),("rollback",None,101)):
+        lua,module,system,vm,store,transport,script=base.fixture()
+        p,state=system["providers"],system["state"]
+        opts=captured_options(lua,p["$do_load"])
+        events=[]
+        def notify(number,where,why):
+            events.append((number,where))
+            if fault=="missing":raise RuntimeError("reporter unavailable")
+        opts["on_slot_load_error"]=notify
+        hash_load=next(h for h,name in state["names"].items() if name=="$do_load")
+        def load(number):
+            return system["invoke"](vm,hash_load,lua.table_from([number]),True)
+        assert load(9)[0]==-1 and not events
+        state["pages"][55]=lua.table_from({"width":2,"height":2,"depth":32})
+        state["graphics_journal"]=lua.table_from(["create 55 2 2 0 32"])
+        vm["globals"][1][123]=123
+        p["$save_point"](vm,lua.table())
+        assert p["$do_save"](vm,lua.table_from([slot]))==0
+        vm["globals"][1][123]=777
+        unchanged=lua.eval("""function(v,s)
+            local f,g,c,cat=v:frame(),v.globals,s.console,s.save_catalog
+            return function()return v:frame()==f and v.globals==g and g[1][123]==777
+              and s.console==c and s.save_catalog==cat and v.status~='blocked' end
+        end""")(vm,state)
+        record=state["save_catalog"]["quick" if slot!=101 else "slot_00101"]
+        objects=store["objects"]
+        snapshot,chunk=record["snapshot"],record["graphics"][1]
+        before,graphic=objects[snapshot],objects[chunk]
+        assert before and graphic
+        original=opts["graphics"]
+        def graphics(request):
+            if request=="checkpoint_commit" and fault=="commit":return "ERR commit"
+            if request=="checkpoint_rollback" and fault=="rollback":return "ERR rollback"
+            return original(request)
+        opts["graphics"]=graphics
+        if fault=="missing":objects[snapshot]=None
+        if fault=="truncated":objects[snapshot]=before[:5]
+        if fault=="graphics":objects[chunk]="invalid"
+        if fault=="invalid":
+            codec=module("runtime/majiro_codec.lua")
+            packet=codec["decode"](before)
+            packet["state"]["media"]=None
+            objects[snapshot]=codec["encode"](packet)
+        if fault=="script":script["source_sha256"]="c"*64
+        if fault in ("replay","rollback"):transport["fail_graphics"]=True
+        if fault=="rollback":
+            ok,why=lua.eval("function(p,v,n)return pcall(p,v,{n})end")(p["$do_load"],vm,slot)
+            assert not ok and "rollback failed" in str(why) and not events
+        else:
+            result=load(slot)
+            assert result[0]==-1 and not result[1] and events==[(slot,stage)],(fault,result,events)
+            assert unchanged() and not transport["staged"] and record["snapshot"]==snapshot
+            objects[snapshot],objects[chunk]=before,graphic
+            transport["fail_graphics"]=False
+            opts["graphics"]=original
+            script["source_sha256"]="b"*64
+            result=load(slot)
+            assert result[0] is None and result[1] and vm["globals"][1][123]==123
+            assert not transport["staged"] and len(events)==1
+        results.append({"fault":fault,"stage":stage,"slot":slot,"retry_passed":stage is not None})
+    return results
+
+
 def run(candidate=None):
     folder=archive_dir("host_load_atomicity")
     source=(candidate/"player/runtime/majiro_save.lua")if candidate else ROOT/"player/runtime/majiro_save.lua"
@@ -158,14 +227,18 @@ def run(candidate=None):
             "exact_state_vm_pixels_restored":True,"aliases_retained":True,"media_recovered":True,
             "transaction_closed":True,"next_valid_load_passed":True,
             "texture_page_alias_preserved":True,"trace":trace})
-    report={"status":"passed","timestamp":timestamp(),"cases":cases,
+    if candidate:
+        base.player_path=lambda name:source if name=="runtime/majiro_save.lua"else original_path(name)
+    try:slots=slot_recovery()
+    finally:base.player_path=original_path
+    report={"status":"passed","timestamp":timestamp(),"cases":cases,"slot_faults":slots,
         "source":str(source),"sha256":hashlib.sha256(source.read_bytes()).hexdigest(),
         "candidate":bool(candidate),"native_pixels":"independent Windows provider, real page transaction and PNG bytes",
         "media_boundary":"deterministic failure after side effect; real native release vs checkpoint_detach convention",
         "device_accessed":False,"user_saves_accessed":False}
     write_json(folder/"20261111_atomicity.json",report)
     if not candidate:write_json(ROOT/"reports/host_load_atomicity_tests.json",report)
-    print("Load atomicity:",len(cases),"fault/alias/retry cases passed;",folder)
+    print("Load atomicity:",len(cases),"+",len(slots),"fault/alias/retry cases passed;",folder)
     return report
 
 

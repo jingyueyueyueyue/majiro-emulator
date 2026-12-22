@@ -180,6 +180,20 @@ local options={
   screen_fit=HOST.screen_fit,
   file_read=HOST.script_file_read,file_write=HOST.script_file_write,
   external_save=HOST.external_save,
+  on_slot_load_error=function(slot,stage,why)
+    -- Only emit known failure classes. A loader error can include paths or text.
+    local reason='other'
+    for _,label in ipairs{'save object missing','save object integrity failure','truncated save object',
+        'save object size mismatch','save source identity changed','checkpoint script changed',
+        'invalid graphics checkpoint','truncated graphics command','load graphics staging failed',
+        'load graphics commit failed','memory'}do
+      if tostring(why):find(label,1,true)then reason=label;break end
+    end
+    if HOST.debug_output then
+      pcall(HOST.debug_output,'slot load failed: slot='..slot..' stage='..stage..' reason='..reason,'',0)
+    end
+    pcall(HOST.storage,'slot_load_failed')
+  end,
   capture_syscall=configuration.environment.MAJIRO_SYSCALL_DIAGNOSTICS=='1',
   text_width_cache=configuration.environment.MAJIRO_TEXT_WIDTH_CACHE~='0',
   history_layout_cache=configuration.environment.MAJIRO_HISTORY_LAYOUT_CACHE~='0',

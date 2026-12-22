@@ -1,8 +1,8 @@
 # Majiro 模拟器
 
-Android ARM64 视觉小说播放器。选择本地游戏目录后，播放器按需读取 Majiro 脚本、图片、音频和影片。请自行准备游戏资源。
+在 Android 手机和平板上运行 Majiro 视觉小说。选择自备的游戏目录即可开始，支持本地汉化、在线翻译、触屏操作和兼容的 PC 存档。适用于 ARM64 设备。
 
-[独立版下载](https://github.com/jingyueyueyueyue/majiro-emulator/releases) · [Shiori 双引擎启动器](https://github.com/jingyueyueyueyue/Shiori) · [运行时接口](player/README.md)
+[独立版下载](https://github.com/jingyueyueyueyue/majiro-emulator/releases) · [Shiori 三引擎启动器](https://github.com/jingyueyueyueyue/Shiori) · [运行时接口](player/README.md)
 
 ## 游玩与兼容
 
@@ -12,7 +12,15 @@ Android ARM64 视觉小说播放器。选择本地游戏目录后，播放器按
 - 支持 Majiro V1、V2、V3 封包。原版存档导入会校验脚本版本和资源身份。切换语种或补丁前请留意各自的存档分区。
 - 支持作为 TyranorNext 的第三方运行时模块启动，包名为 `com.tyranor.runtime.majiro`。
 
-## 当前源码 · 2026-12-12
+## Shiori 1.6.0 中的读档改进
+
+读取《琉璃交错》等作品的存档时，先检查数据是否完整、脚本版本是否匹配。遇到可恢复的错误，会保留原存档并提示玩家尝试其他槽位。恢复画面前会释放用完的临时数据，降低读档时的内存占用。
+
+## 致谢
+
+感谢 [LuaJIT](https://github.com/LuaJIT/LuaJIT)、[Lua](https://github.com/lua/lua) 和 [SDL](https://github.com/libsdl-org/SDL) 为脚本执行、画面和输入提供支持。[ijkplayer](https://github.com/bilibili/ijkplayer) 提供 Java 接口，ARM64 媒体库取自 [Tyranor-Next](https://github.com/SIRENA-Core/Tyranor-Next/tree/42c4fc80ee3d8b94e1a1e60752a882371698ef43/engine/src/main/jniLibs/arm64-v8a)。感谢 [FFmpeg](https://github.com/FFmpeg/FFmpeg)、[vgmstream](https://github.com/vgmstream/vgmstream) 和 [mpg123](https://www.mpg123.de/) 的音视频支持，也感谢 [majiro-py](https://github.com/trigger-segfault/majiro-py) 整理的指令和标志资料。
+
+## 当前源码 · 2026-12-22
 
 独立版发布标签为 `v0.5.1`。当前源码支持 `storage_format=4`，由系统档维护系统变量、注册表和已读标记。旧格式逐槽迁移，保存保留剧情恢复所需的回看和动态像素。系统档在稳定等待边界按变化增量提交，显式保存、切后台和正常退出时及时写盘。
 
@@ -23,7 +31,7 @@ Android ARM64 视觉小说播放器。选择本地游戏目录后，播放器按
 ### Shiori 1.5.9 中的 Majiro 修复
 
 - 《琉璃交错》的选章脚本通过 `$exec` 切换剧情时，局部变量随调用栈消失，底图及其蒙版仍占用约 7.03 MiB。切换脚本和读档时会检查这四种选章底图的引用，回收闲置页面，保留活跃线程、精灵及其他页面仍在使用的资源。
-- `$pic_unpack` 的临时源图直接使用 RGBA 透明度，减少一张临时蒙版。图像页总预算维持 256 MiB。回归测试 `scripts/tests/test_pixel_checkpoint_stream.py` 覆盖反复选章、旧存档回读、蒙版引用和混合结果。
+- `$pic_unpack` 的临时源图直接使用 RGBA 透明度，减少一张临时蒙版。图像页总预算维持 256 MiB。
 
 ### Shiori 1.5.8 中的 Majiro 优化
 

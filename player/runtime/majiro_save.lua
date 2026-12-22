@@ -705,7 +705,7 @@ function M.install(define,state,options,providers,graphics)
     end
     assert(completed and #vm.frames==depth,'native scene reconstruction budget exhausted')
   end
-  local function staged_restore(vm,packet,commands,persistent,native_rebuild)
+  local function staged_restore(vm,packet,commands,persistent,native_rebuild,attempt)
     assert(not vm.modal_dialog and not vm.external_checker,'load owner request is pending')
     assert(options.set_clock,'checkpoint clock restore is unavailable')
     -- Slot, external and native callers all pass freshly decoded packets.
@@ -734,6 +734,9 @@ function M.install(define,state,options,providers,graphics)
     local previous_clock=(options.wall_now or options.now)()
     local transaction={stopped={},restarted={}}
     local begun=false
+    -- A slot may return the normal load-failed result only before side effects
+    -- or after every owner has restored its previous state.
+    if attempt then attempt.recoverable=false;attempt.stage='resources' end
     local ok,problem=pcall(function()
       if packet.archives~=nil then
         assert(options.archive_state,'checkpoint resource-state provider unavailable')
@@ -746,8 +749,13 @@ function M.install(define,state,options,providers,graphics)
         transaction.key_changed=true
         options.picture_key(packet.state.picture_key)
       end
+      if attempt then attempt.stage='vm' end
       staging:import_state(codec.clone(packet.vm))
-      staging.script_aliases=script_aliases
+      -- Only the checked scripts are used at commit. Let the temporary frames
+      -- and globals be collected before replay allocates the new scene.
+      local validated={scripts=staging.scripts,script_aliases=script_aliases}
+      staging=nil
+      if attempt then attempt.stage='replay' end
       local previous=state.media.movie_texture or state.media.movie
       if previous and options.movie then
         transaction.movie=previous
@@ -763,13 +771,15 @@ function M.install(define,state,options,providers,graphics)
       command_batches(commands,function(batch)
         assert(options.graphics(batch)=='OK','load graphics staging failed')
       end)
-      restore(vm,packet,compacted,staging,transaction,persistent,true)
+      if attempt then attempt.stage='restore' end
+      restore(vm,packet,compacted,validated,transaction,persistent,true)
       if native_rebuild then
         rebuild_native(vm,native_rebuild,transaction)
         state.pixel_checkpoint=true
         local restoring=state.restoring;state.restoring=false
         checkpoint=snapshot(vm,nil,true);state.restoring=restoring
       end
+      if attempt then attempt.stage='commit' end
       -- Commit only after every fallible state/VM/clock/media operation.
       assert(options.graphics('checkpoint_commit')=='OK','load graphics commit failed')
       begun=false;state.restoring=false
@@ -819,6 +829,7 @@ function M.install(define,state,options,providers,graphics)
         assert(options.graphics('checkpoint_rollback')=='OK','rejected')
       end)end
       undo();checkpoint=previous_checkpoint
+      if attempt then attempt.recoverable=#failures==0 end
       if #failures>0 then problem=tostring(problem)..'; rollback failed: '..table.concat(failures,'; ')end
       error(problem,0)
     end
@@ -828,9 +839,19 @@ function M.install(define,state,options,providers,graphics)
     local saved=record(args)
     if not saved then return -1 end
     if not store then vm:fail('persistent load storage is unavailable')end
-    local packet=codec.decode(store:get(saved.snapshot))
-    assert(packet.schema==1 and store:accepts_identity(packet.identity),'save source identity changed')
-    return staged_restore(vm,packet,read_graphics(saved.graphics))
+    local attempt={stage='snapshot',recoverable=true}
+    local ok,value,deferred=pcall(function()
+      local packet=codec.decode(store:get(saved.snapshot))
+      assert(packet.schema==1 and store:accepts_identity(packet.identity),'save source identity changed')
+      attempt.stage='graphics'
+      local commands=read_graphics(saved.graphics)
+      attempt.stage='validate'
+      return staged_restore(vm,packet,commands,nil,nil,attempt)
+    end)
+    if ok then return value,deferred end
+    if not options.on_slot_load_error or not attempt.recoverable then error(value,0) end
+    pcall(options.on_slot_load_error,args[1],attempt.stage,value)
+    return -1
   end)
   local function external(vm,action,data)
     if not options.external_save then vm:fail('external save document provider unavailable')end

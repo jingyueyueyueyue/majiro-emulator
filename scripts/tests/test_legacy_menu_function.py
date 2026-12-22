@@ -191,7 +191,10 @@ CASES = {
 def main():
     folder = archive_dir("legacy_menu_function")
     manifest = read_json(WORKSPACE / "localization/katahane/classic/manifest.json")
-    archive = Archive(Path(manifest["game"]) / "scenario.arc")
+    game = Path(manifest["game"])
+    if not (game / "scenario.arc").is_file():
+        game = WORKSPACE / "games/MajiroGames" / game.name
+    archive = Archive(game / "scenario.arc")
     member = next(row for row in archive.members if row.name.casefold() == "menu.mjo")
     script = Script("menu.mjo", member.read())
     assert script.sha256 == MENU_SHA256, "legacy source changed; re-audit the portable policy"
