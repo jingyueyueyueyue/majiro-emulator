@@ -611,7 +611,7 @@ function M.install(define,state,options,providers,graphics)
       if owner and value.generation==owner.before then value.generation=owner.after end
       for _,child in pairs(value)do rebind_audio(child)end
     end
-    rebind_audio(restored_vm)
+    if next(audio_generations)~=nil or movie_generation then rebind_audio(restored_vm)end
     -- Reinstall state entries which are process-wide rather than per-slot.
     state.registry=saved_registry;state.save_catalog=index.slots
     for name,value in pairs(saved_settings)do state.settings[name]=value end

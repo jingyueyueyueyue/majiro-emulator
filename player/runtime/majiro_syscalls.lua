@@ -49,16 +49,18 @@ function M.new(options)
   end
   local function next_wake(vm)
     local wait=vm.waiting
-    local delay
+    local delay,now
     local idle=idle_console(vm,wait)
     if idle then
-      if idle_wait~=wait then idle_wait,idle_until=wait,wall_now()+50 end
-      delay=math.max(1,idle_until-wall_now())
+      now=wall_now()
+      if idle_wait~=wait then idle_wait,idle_until=wait,now+50 end
+      delay=math.max(1,idle_until-now)
     elseif wait then
       if wait.until_ms then
         local deadline=wait.until_ms
         if wait.kind=='time'then deadline=wall_deadline(deadline)end
-        delay=deadline and math.max(1,math.min(250,deadline-wall_now()))or 100
+        now=wall_now()
+        delay=deadline and math.max(1,math.min(250,deadline-now))or 100
       elseif wait.kind=='yield'then
         -- The VM has already yielded to its other source threads. Let the
         -- host poll events and resume within its bounded scheduler slice.
@@ -75,7 +77,7 @@ function M.new(options)
     -- context animates or has a much earlier timer. Sleep for all contexts.
     if vm.next_deadline then
       local deadline,scheduled=vm:next_deadline(idle and vm.thread_id or nil,delay)
-      if deadline then delay=math.min(delay,math.max(1,deadline-wall_now()))end
+      if deadline then delay=math.min(delay,math.max(1,deadline-(now or wall_now())))end
       if scheduled then return math.min(delay,scheduled),not not state.animation_active end
     end
     -- Older embedded VMs expose only the timer query.
@@ -1295,7 +1297,8 @@ function M.new(options)
       state.window_menu_result=window_menus.request(vm,event.window_command)
     end
     if external.poll(vm)then return false end
-    state.last_poll_wall=(options.wall_now or options.now)()
+    local poll_wall=(options.wall_now or options.now)()
+    state.last_poll_wall=poll_wall
     if dialogs.poll(vm)then return not dialogs.active()end
     window_menus.poll(vm)
     input.sample(event or {})
@@ -1308,11 +1311,13 @@ function M.new(options)
       -- otherwise unwinding an ancestor hook can skip half of a picture
       -- transaction, including its matching invalidate_enable.
       local input_boundary=vm.waiting~=nil
+      local fast_mode
       -- Original scheduler 0x439277 -> 0x439286 activates a forward
       -- left-selection handler in the main context while fast mode is on.
       -- This also releases a PAUSE entered before CTRL/the skip button.
-      if input_boundary and vm.thread_id==1 and providers['$is_fast_mode'](vm,empty_args or{})~=0 then
-        vm:signal('left',true)
+      if input_boundary and vm.thread_id==1 then
+        fast_mode=providers['$is_fast_mode'](vm,empty_args or{})
+        if fast_mode~=0 then vm:signal('left',true)end
       end
       -- An active source button area owns the left click. A stale text
       -- advance handler must not consume the same tap before areaevent_check.
@@ -1327,15 +1332,19 @@ function M.new(options)
       if not wait then return end
       -- Original 0x4424F8 cancels the main context's existing $wait as
       -- soon as source fast mode is active; background timers keep running.
-      if wait.fast_interrupt and vm.thread_id==1 and providers['$is_fast_mode'](vm,empty_args or{})~=0 then
-        vm.waiting=nil
-        if wait.wants_result then vm:push(wait.resume_value or 0)end
-        return
+      if wait.fast_interrupt and vm.thread_id==1 then
+        local skipping=fast_mode
+        if skipping==nil then skipping=providers['$is_fast_mode'](vm,empty_args or{})end
+        if skipping~=0 then
+          vm.waiting=nil
+          if wait.wants_result then vm:push(wait.resume_value or 0)end
+          return
+        end
       end
       if wait.kind=='movie'and(not state.media.movie or
          options.movie('status',state.media.movie)==0)then vm.waiting=nil;return end
       local console_idle=rawequal(wait,idle_wait) and idle_console(vm,wait)
-      if console_idle and not polled_event and wall_now()<idle_until then return end
+      if console_idle and not polled_event and poll_wall<idle_until then return end
       if wait.kind=='time' and (options.now()>=wait.until_ms or console_idle and polled_event) then
         vm.waiting=nil
         if wait.wants_result then vm:push(wait.resume_value or 0)end
