@@ -13,6 +13,12 @@ M.script_function_fallbacks={
 local VM = {}; VM.__index = VM
 local U32 = 4294967296
 local COMPARISONS = {cle=true,clt=true,cge=true,cgt=true,ceq=true,cne=true}
+local CASE_OPERATIONS = {['bne.case']='cne',['bge.case']='cge',['ble.case']='cle',
+  ['blt.case']='clt',['bgt.case']='cgt'}
+local KIND_TAGS = {'i','r','s'}
+local BSEL_KINDS = {['bsel.1']='left',['bsel.2']='right',['bsel.3']='middle',
+  ['bsel.x']='any',['bsel.5']='destructor'}
+local BSEL_ANY_BUTTONS = {'left','middle','right'}
 local NIBBLE_OPS={['and']={},['or']={},xor={}}
 for left=0,15 do
   for right=0,15 do
@@ -208,6 +214,7 @@ function M.new(options)
     loader=options.loader,opcodes=options.opcodes,syscall=options.syscall,
     native_run=options.native_run,
     native_line=options.native_line,
+    native_readmarks=options.native_readmarks,
     capture_syscall=options.capture_syscall==true,
     transaction_active=options.transaction_active,
     after_init=options.after_init,
@@ -1255,8 +1262,7 @@ function VM:step()
     if a==nil then self:fail('case selector missing') end
     if value==nil then self:fail('case comparison operand missing')end
     local kind=self.stack_types[#self.stack]or value_type(value)
-    local operation=({['bne.case']='cne',['bge.case']='cge',['ble.case']='cle',
-      ['blt.case']='clt',['bgt.case']='cgt'})[name]
+    local operation=CASE_OPERATIONS[name]
     local selector_type=self.threads[self.thread_id].case_type or value_type(a)
     if kind<=1 and selector_type<=1 then a=raw_number(a,selector_type,kind)end
     if kind==2 and operation~='cne'and not self.case_string_relations then
@@ -1265,7 +1271,7 @@ function VM:step()
     local yes
     if kind==1 and(a~=a or value~=value)then
       yes=self.numeric_profile=='sse32'or name=='bge.case'or name=='bgt.case'
-    else yes=self:binary(operation,a,value,({'i','r','s'})[kind+1])~=0 end
+    else yes=self:binary(operation,a,value,KIND_TAGS[kind+1])~=0 end
     if yes then self:jump(row[3]) end
   elseif name=='ld' or name=='ldelem' then
     local flags=self:flags(row[3])
@@ -1307,7 +1313,7 @@ function VM:step()
         value=f32(bank[key]*f32(raw_number(source_value,source_type,0)))
       elseif operation=='div'and t==1 and operand==0 then
         value=f32(bank[key]*10000)
-      elseif operation then value=self:binary(operation,bank[key],operand,({'i','r','s'})[t+1])
+      elseif operation then value=self:binary(operation,bank[key],operand,KIND_TAGS[t+1])
       else value=operand end
       -- Most array compound handlers leave the RHS slot untouched. Integer
       -- multiplication is the exception: it publishes its computed value.
@@ -1318,7 +1324,7 @@ function VM:step()
       local operand=t<=1 and raw_number(value,source_type,t)or value
       if operation=='rem'and operand==0 then value=bank[key];expression=0
       else
-        value=self:binary(operation,bank[key],operand,({'i','r','s'})[t+1])
+        value=self:binary(operation,bank[key],operand,KIND_TAGS[t+1])
         expression=t<=1 and raw_number(value,t,source_type)or value
       end
     else
@@ -1369,11 +1375,10 @@ function VM:step()
       -- The independent return-cleanup slot must survive this instruction.
       clear_click_handlers(frame)
     else
-      local kind=({['bsel.1']='left',['bsel.2']='right',['bsel.3']='middle',
-        ['bsel.x']='any',['bsel.5']='destructor'})[name]
+      local kind=BSEL_KINDS[name]
       if not kind then self:fail('unimplemented event opcode '..name) end
       if kind=='any' then
-        for _,button in ipairs{'left','middle','right'}do
+        for _,button in ipairs(BSEL_ANY_BUTTONS)do
           set_handler(frame,button,row[3],#self.stack)
         end
       else set_handler(frame,kind,row[3],#self.stack)end

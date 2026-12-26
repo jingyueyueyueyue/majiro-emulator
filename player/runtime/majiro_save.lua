@@ -51,7 +51,21 @@ function M.install(define,state,options,providers,graphics)
   local progress_tracker=progress.track(state)
   local graphics_checkpoint=options.modules('runtime/majiro_graphics_checkpoint.lua')
   state.compact_graphics_journal=function()
-    state.graphics_journal=graphics_checkpoint.compact(state.graphics_journal,state.pages)
+    if state.pixel_checkpoint then
+      state.graphics_journal=graphics_checkpoint.compact(state.graphics_journal,state.pages,true)
+    else
+      state.graphics_journal=graphics_checkpoint.compact(state.graphics_journal,state.pages)
+    end
+  end
+  -- Compact only after the producer has finished updating the page map.
+  state.maybe_compact_graphics_journal=function()
+    if state.restoring or state.checking_recipe then return false end
+    if not state.graphics_journal_needs_compact and
+        #state.graphics_journal<(state.graphics_journal_limit or 20000)then return false end
+    state.compact_graphics_journal()
+    state.graphics_journal_needs_compact=nil
+    state.graphics_journal_limit=#state.graphics_journal+20000
+    return true
   end
   -- Installed immediately after the media, console, input and platform
   -- providers; these are their canonical empty-scene defaults.
@@ -136,7 +150,8 @@ function M.install(define,state,options,providers,graphics)
     providers['$grp_copy'](vm,{id,0,0,page.width,page.height,args[1],args[2],args[3]})
     return 0
   end)
-  local excluded={names=true,calls=true,graphics_journal=true,save_catalog=true,restoring=true,
+  local excluded={names=true,calls=true,graphics_journal=true,graphics_journal_needs_compact=true,
+    save_catalog=true,restoring=true,
     media_providers=true,tiles_actions=true,tiles_analysis=true,checking_recipe=true,save_recipe_stats=true,
     missing_picture_queries=true}
   -- Exactly the replayable mutations recorded by the independent syscall
@@ -302,16 +317,26 @@ function M.install(define,state,options,providers,graphics)
   end
   local function snapshot(vm,compacted,defer_pixels,memo)
     local journal_started=options.phase_begin and options.phase_begin()
+    local pre_compacted=not compacted and state.maybe_compact_graphics_journal and
+      state.maybe_compact_graphics_journal()
     local exported,save_native
     if state.pixel_checkpoint and not state.restoring then
-      state.graphics_journal=resource_recipe(graphics_checkpoint.compact(state.graphics_journal,state.pages,true),state.pages)
+      local commands=pre_compacted and state.graphics_journal or
+        graphics_checkpoint.compact(state.graphics_journal,state.pages,true)
+      state.graphics_journal=resource_recipe(commands,state.pages)
+      state.graphics_journal_needs_compact=nil
+      state.graphics_journal_limit=#state.graphics_journal+20000
       save_native=defer_pixels and options.deferred_save_pixels
       if not save_native then
         exported={}
         export_graphics(function(command)exported[#exported+1]=command end)
       end
     elseif not state.pixel_checkpoint and not compacted then
-      state.graphics_journal=graphics_checkpoint.compact(state.graphics_journal,state.pages)
+      if not pre_compacted then
+        state.graphics_journal=graphics_checkpoint.compact(state.graphics_journal,state.pages)
+        state.graphics_journal_needs_compact=nil
+        state.graphics_journal_limit=#state.graphics_journal+20000
+      end
     end
     if options.phase_end then options.phase_end('journal_us',journal_started)end
     local saved={}
@@ -599,6 +624,8 @@ function M.install(define,state,options,providers,graphics)
     state.progress.scripts=state.progress.scripts or{}
     for name,value in pairs(saved_progress.scripts or{})do state.progress.scripts[name]=value end
     state.graphics_journal=commands
+    state.graphics_journal_needs_compact=nil
+    state.graphics_journal_limit=#commands+20000
     if validated then
       -- Consume the exact private script copies which passed staging. Do not
       -- reload a resource after the live state/graphics have been committed.

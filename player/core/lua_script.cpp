@@ -8,6 +8,7 @@ extern "C" {
 }
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
@@ -111,15 +112,62 @@ namespace {
 // scripts retain at most their row count; large scripts use a bounded two-way
 // cache so distant compositor functions do not repeatedly evict one another.
 constexpr int row_cache_size=16384;
+constexpr uint32_t invalid_branch_target=std::numeric_limits<uint32_t>::max();
 struct ParsedCode {
     ScriptSummary checked;
     std::vector<uint8_t> bytes;
     std::vector<uint32_t> offsets;
+    std::vector<uint32_t> branch_targets;
+    std::vector<uint32_t> switch_targets;
     std::string function_directory;
     size_t retained_bytes() const {
-        return bytes.capacity()+offsets.capacity()*sizeof(uint32_t)+function_directory.capacity();
+        return bytes.capacity()
+            +offsets.capacity()*sizeof(uint32_t)
+            +branch_targets.capacity()*sizeof(uint32_t)
+            +switch_targets.capacity()*sizeof(uint32_t)
+            +function_directory.capacity();
     }
 };
+void build_branch_tables(ParsedCode& parsed) {
+    const size_t count=parsed.offsets.size();
+    parsed.branch_targets.assign(count,invalid_branch_target);
+    parsed.switch_targets.clear();
+    const auto resolve=[&](int64_t target)->uint32_t {
+        if(target<0||target>4294967295ll)return invalid_branch_target;
+        const auto found=std::lower_bound(parsed.offsets.begin(),parsed.offsets.end(),uint32_t(target));
+        if(found==parsed.offsets.end()||*found!=uint32_t(target))return invalid_branch_target;
+        const size_t idx=size_t(found-parsed.offsets.begin());
+        if(idx>=invalid_branch_target)return invalid_branch_target;
+        return uint32_t(idx);
+    };
+    const uint8_t* base=parsed.bytes.data();
+    const size_t code_size=parsed.bytes.size();
+    for(size_t i=0;i<count;++i){
+        const uint32_t offset=parsed.offsets[i];
+        if(offset>code_size||code_size-offset<2)continue;
+        const uint8_t* bytes=base+offset;
+        const uint16_t opcode=u16(bytes);
+        const auto definition=opcode_definition(opcode);
+        if(definition==kOpcodes.end())continue;
+        if(definition->encoding[0]=='j'&&definition->encoding[1]=='\0'){
+            if(code_size-offset<6)continue;
+            const int64_t target=int64_t(offset)+6+int32_t(u32(bytes+2));
+            parsed.branch_targets[i]=resolve(target);
+        }else if(opcode==0x850){
+            if(code_size-offset<4)continue;
+            const uint16_t choices=u16(bytes+2);
+            if(!choices||size_t(choices)*4>code_size-offset-4)continue;
+            if(parsed.switch_targets.size()>=invalid_branch_target)continue;
+            parsed.branch_targets[i]=uint32_t(parsed.switch_targets.size());
+            for(unsigned c=0;c<choices;++c){
+                const unsigned relative_at=4+4*c;
+                const int64_t target=int64_t(offset)+relative_at+4+int32_t(u32(bytes+relative_at));
+                parsed.switch_targets.push_back(resolve(target));
+            }
+        }
+    }
+    parsed.switch_targets.shrink_to_fit();
+}
 std::string sorted_functions(const uint8_t* data,uint32_t count) {
     constexpr size_t width=8;
     uint32_t i=1;
@@ -376,6 +424,7 @@ std::pair<std::shared_ptr<const ParsedCode>,bool> parsed_script(
     }catch(const std::runtime_error& error){
         throw std::runtime_error(name+": "+error.what());
     }
+    build_branch_tables(*parsed);
     parsed->function_directory=sorted_functions(data.data()+28,parsed->checked.functions);
     if(cacheable) {
         const size_t bytes=parsed->retained_bytes();

@@ -36,6 +36,17 @@ extern "C" __declspec(dllexport) void bench_reset_counters() {
     majiro::pixels::gpu_scaled_modify_draws=0;majiro::pixels::gpu_deferred_source_forwards=0;
     majiro::pixels::gpu_replay_page_history.fill(0);
 }
+extern "C" __declspec(dllexport) int bench_snapshot_lifetime(int id) {
+    using namespace majiro::pixels;
+    auto original=gpu_texture(id);
+    const auto weak=std::weak_ptr<const std::vector<uint8_t>>(original.rgba);
+    gpu_clear_sources();
+    auto reused=gpu_texture(id);
+    if(reused.rgba!=original.rgba)return 0;
+    gpu_clear_sources();
+    original.rgba.reset();reused.rgba.reset();
+    return weak.expired()?1:0;
+}
 extern "C" __declspec(dllexport) uint64_t bench_pending() { return majiro::pixels::gpu_pages.size(); }
 extern "C" __declspec(dllexport) uint64_t bench_materializations() { return majiro::pixels::gpu_materializations; }
 extern "C" __declspec(dllexport) uint64_t bench_cpu_barriers() { return majiro::pixels::gpu_cpu_barriers; }
@@ -181,19 +192,46 @@ def deferred_forward(reference, current):
 
 def saved_point_uses_deferred_pixels(api):
     setup_pages(api, 24, 16)
+    assert api.api.bench_snapshot_lifetime(1) == 1
     api("fill 1 0 0 24 16 324508639")
     api("copy 1 0 0 24 16 2 0 0")
     assert counter(api, "bench_pending") > 0
     assert api("checkpoint_capture") == "OK"
-    assert counter(api, "bench_pending") == 0
+    assert counter(api, "bench_pending") > 0
+    assert api("checkpoint_compare_saved") == "OK 1"
+    assert counter(api, "bench_pending") > 0
     saved = api("checkpoint_export_saved 2 0")
+    assert counter(api, "bench_pending") > 0
     assert saved == api("checkpoint_export 2 0")
     api("fill 2 0 0 24 16 4444")
     assert counter(api, "bench_pending") > 0
     assert api("checkpoint_export_saved 2 0") == saved
     assert counter(api, "bench_pending") > 0
     assert api("checkpoint_compare_saved") == "OK 0"
+    assert counter(api, "bench_pending") > 0
     assert api("checkpoint_export 2 0") != saved
+    # An invalid trailing run can fail after writing the first pixel.
+    before = pages(api)
+    assert api("checkpoint_begin") == "OK"
+    assert api.api.bench_command(b"page_pixels 2 0 R1:ffffffffX").startswith(b"ERR")
+    assert api("checkpoint_rollback") == "OK"
+    assert pages(api) == before, "partially restored pixels escaped rollback"
+    # Failed loading must leave both the live frame and the previous save intact.
+    assert api("checkpoint_begin") == "OK"
+    api("fill 2 0 0 24 16 999")
+    assert api("checkpoint_capture") == "OK"
+    replacement = api("checkpoint_export_saved 2 0")
+    assert replacement != saved
+    api("release 2")
+    api("create 2 24 16 0")
+    assert api("checkpoint_compare_saved") == "OK 0"
+    assert api("checkpoint_rollback") == "OK"
+    assert pages(api) == before and api("checkpoint_export_saved 2 0") == saved
+    assert api("checkpoint_begin") == "OK"
+    api("fill 2 0 0 24 16 999")
+    assert api("checkpoint_capture") == "OK"
+    assert api("checkpoint_commit") == "OK"
+    assert api("checkpoint_export_saved 2 0") == replacement
     return True
 
 
@@ -258,6 +296,13 @@ def fuzz(reference, current, sequences=64, commands=40):
             assert replies[0] == replies[1], (sequence, step, request, replies)
             total += 1
             if step % 10 == 9:
+                # Compare delayed export with the original CPU replay path,
+                # including raw alpha and masks after arbitrary commands.
+                assert current("checkpoint_capture") == "OK"
+                for handle in range(1, 7):
+                    actual_chunk = current(f"checkpoint_export_saved {handle} 0")
+                    expected_chunk = reference(f"checkpoint_export {handle} 0")
+                    assert actual_chunk == expected_chunk, (sequence, step, handle, history)
                 expected, actual = pages(reference), pages(current)
                 assert expected == actual, (sequence, step, page_difference(expected, actual), history)
         expected, actual = pages(reference), pages(current)

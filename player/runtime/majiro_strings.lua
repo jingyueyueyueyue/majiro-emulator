@@ -54,7 +54,24 @@ function M.native_decoder(decode,encode)
     return table.concat(out)
   end
 end
+local has_bit,bit=pcall(require,'bit')
+local bit_bxor,bit_band,bit_rshift
 local crc_table,nibble_xor
+if has_bit and type(bit)=='table'and bit.bxor and bit.band and bit.rshift then
+  bit_bxor,bit_band,bit_rshift=bit.bxor,bit.band,bit.rshift
+  crc_table={}
+  for index=0,255 do
+    local value=index
+    for _=1,8 do
+      if bit_band(value,1)~=0 then
+        value=bit_bxor(bit_rshift(value,1),0xedb88320)
+      else
+        value=bit_rshift(value,1)
+      end
+    end
+    crc_table[index]=value
+  end
+end
 local function xor32(a,b)
   local out,power=0,1
   while a>0 or b>0 do
@@ -129,14 +146,24 @@ function M.install(define,state,options)
     -- a hash of different source data. Always run the strict encoder first.
     local cached=hash_cache[bytes]
     if cached~=nil then return cached end
-    prepare_crc()
-    local value=0xffffffff
-    for i=1,#bytes do
-      value=xor32(math.floor(value/256),crc_table[xor32(value%256,bytes:byte(i))])
+    local value
+    if bit_bxor then
+      value=-1
+      for i=1,#bytes do
+        value=bit_bxor(bit_rshift(value,8),crc_table[bit_bxor(bit_band(value,0xff),bytes:byte(i))])
+      end
+      value=bit_bxor(value,-1)
+      if value<0 then value=value+4294967296 end
+    else
+      prepare_crc()
+      value=0xffffffff
+      for i=1,#bytes do
+        value=xor32(math.floor(value/256),crc_table[xor32(value%256,bytes:byte(i))])
+      end
+      value=0xffffffff-value
     end
-    value=0xffffffff-value
     if #bytes<=256 then
-      if hash_count>=256 then hash_cache={};hash_count=0 end
+      if hash_count>=2048 then hash_cache={};hash_count=0 end
       hash_cache[bytes]=value;hash_count=hash_count+1
     end
     return value

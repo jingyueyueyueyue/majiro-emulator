@@ -21,6 +21,8 @@ void push_script(lua_State* lua, const std::string& name, const std::vector<uint
                  const std::vector<ScriptRelocation>& repairs);
 // Producer-thread Lua binding: (vm, maximum_instructions) -> consumed.
 // Stops before unsupported instructions, callbacks and mutable patch bytecode.
-// A native line instruction may publish its state, run line_changed, then end the batch.
+// A native line instruction may stay in C++ when opt-in native_readmarks is
+// active and the line is already read (or on a non-main thread); otherwise it
+// publishes state, runs line_changed, then ends the batch.
 int native_vm_run(lua_State* lua);
 }

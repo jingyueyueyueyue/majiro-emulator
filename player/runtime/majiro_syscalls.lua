@@ -103,14 +103,12 @@ function M.new(options)
     page_state=true,page_pixels=true,blitmod=true,glyph9=true,fadetablecopy=true}
   local function remember_graphics(request,reply)
     if not state.restoring and not state.checking_recipe and type(reply)=='string'and reply:sub(1,2)=='OK'and
-       pixel_mutations[request:match('^(%w+)')]then
-      state.graphics_journal[#state.graphics_journal+1]=request
+       pixel_mutations[request:match('^([%w_]+)')]then
+      local journal=state.graphics_journal
+      journal[#journal+1]=request
       local journal_limit=state.graphics_journal_limit or 20000
       state.graphics_journal_limit=journal_limit
-      if not state.pixel_checkpoint and #state.graphics_journal>=journal_limit and state.compact_graphics_journal then
-        state.compact_graphics_journal()
-        state.graphics_journal_limit=#state.graphics_journal+20000
-      end
+      if #journal>=journal_limit then state.graphics_journal_needs_compact=true end
     end
   end
   if raw_graphics then options.graphics=function(request)
@@ -1189,7 +1187,7 @@ function M.new(options)
     end
     return 0
   end)
-  local readmarks=options.modules('runtime/majiro_progress.lua').install_readmarks(define,state,options,strings)
+  local readmarks,native_readmarks=options.modules('runtime/majiro_progress.lua').install_readmarks(define,state,options,strings)
   define('$wait',function(vm,args)
     assert(#args>=1 and #args<=2)
     local reader=state.reading_context
@@ -1430,6 +1428,8 @@ function M.new(options)
     end,
     strings=strings,
     line_changed=readmarks.line_changed,
+    native_readmarks=native_readmarks,
+    maybe_compact_graphics_journal=state.maybe_compact_graphics_journal,
     persistent_changed=function()state.persist_changed('persistent_globals')end,
     script_loaded=readmarks.script_loaded,
     progress_maintenance=readmarks.maintenance,

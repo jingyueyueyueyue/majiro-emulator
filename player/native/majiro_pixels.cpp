@@ -49,10 +49,24 @@ struct Page {
     bool alpha=false;
     std::array<uint32_t,256> palette{};
     std::vector<uint8_t> rgba;
+    uint64_t version=0;
+    // A page can reuse bytes held by a live draw, but must not pin the
+    // allocation once its LRU entry and all draws have been released.
+    mutable std::weak_ptr<const std::vector<uint8_t>> immutable_snapshot;
 };
+static uint64_t next_page_version=1;
+static void touch_page(Page& page) {
+    page.version=next_page_version++;
+    page.immutable_snapshot.reset();
+}
+static std::shared_ptr<const Page> snapshot_page(const Page& page) {
+    auto copy=std::make_shared<Page>(page);
+    copy->immutable_snapshot.reset();
+    return copy;
+}
 static std::map<int,Page> pages;
-static std::map<int,Page> checkpoint_pages;
 using SavedPages = std::map<int,std::shared_ptr<const Page>>;
+static SavedPages checkpoint_pages;
 static SavedPages saved_pages;
 static std::optional<SavedPages> staged_saved_pages;
 static std::map<int,size_t> mask_refs;
@@ -74,21 +88,28 @@ template<class Map> static bool same_pages(const Map& expected) {
     if(pages.size()!=expected.size())return false;
     auto live=pages.begin();
     for(const auto& [id,page]:expected){
-        if(live->first!=id||!same_page(live->second,majiro::checkpoint::page_value(page)))return false;
+        if(live->first!=id)return false;
+        const auto& expected_page=majiro::checkpoint::page_value(page);
+        if(live->second.version!=0&&live->second.version==expected_page.version){
+            ++live;continue;
+        }
+        if(!same_page(live->second,expected_page))return false;
         ++live;
     }
     return true;
 }
 static void capture_saved_pages() {
     // Only the current save point and a pending transactional replacement can
-    // retain pages. Share unchanged bytes with the previous point, even when
-    // the scene spans many graphics batches. Live pages always remain writable.
+    // retain pages. Share unchanged bytes with the previous point in O(1) via
+    // globally monotonic page versions. Live pages always remain writable.
     const auto& previous=active_saved_pages();
     SavedPages captured;
     for(const auto& [id,page]:pages){
         const auto old=previous.find(id);
-        if(old!=previous.end()&&same_page(*old->second,page))captured.emplace(id,old->second);
-        else captured.emplace(id,std::make_shared<const Page>(page));
+        if(old!=previous.end()&&page.version!=0&&old->second->version==page.version)
+            captured.emplace(id,old->second);
+        else
+            captured.emplace(id,snapshot_page(page));
     }
     if(checkpoint_active)staged_saved_pages.emplace(std::move(captured));
     else saved_pages.swap(captured);
@@ -187,6 +208,7 @@ static Page allocate(int w,int h,bool alpha) {
     // Alpha pages share allocation and can later become visible source pages.
     for(unsigned i=0;i<256;++i)p.palette[i]=0xff000000u|i*0x010101u;
     if(!alpha)for(size_t i=3;i<bytes;i+=4)p.rgba[i]=255;
+    touch_page(p);
     return p;
 }
 static Page& get(int id) {
@@ -216,7 +238,10 @@ static void collect_released() {
         if(page.antidata){
             auto alpha=pages.find(page.antidata);
             if(alpha!=pages.end()){
-                if(page.owns_alpha)alpha->second.release_requested=true;
+                if(page.owns_alpha&&!alpha->second.release_requested){
+                    alpha->second.release_requested=true;
+                    touch_page(alpha->second);
+                }
                 // A released mask may have been visited before its final
                 // owner. Revisit when that reference disappears, regardless
                 // of handle order or whether the owner allocated the mask.
@@ -254,6 +279,7 @@ static Page* loop_mask(Page& p) {
 }
 static void put(int id,Page&& value) {
     require(id>0 && pages.find(id)==pages.end(),"duplicate/invalid page handle");
+    touch_page(value);
     pages.emplace(id,std::move(value));
 }
 static void track_graphics_revision(const std::string& op,const std::string& request,
@@ -339,6 +365,7 @@ static Page load(const std::string& path,bool alpha,bool indexed=false) {
         WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom),"RGBA conversion");
     checked(converter->CopyPixels(nullptr,w*4,UINT(page.rgba.size()),page.rgba.data()),"PNG pixels");
     if(!alpha)for(size_t i=3;i<page.rgba.size();i+=4)page.rgba[i]=255;
+    touch_page(page);
     return page;
 }
 static void png(const Page& p,const std::string& path) {
@@ -501,6 +528,8 @@ static void composite(Page& destination,const Page& source,int sx,int sy,int w,i
         const int64_t bottom=std::min({int64_t(h),int64_t(source.h)-sy,
             int64_t(destination.h)-dy0,int64_t(clipy)+cliph-dy0});
         if(right<=left||bottom<=top)return;
+        touch_page(destination);
+        if(raw&&destination.antidata)touch_page(destination_mask?*destination_mask:get(destination.antidata));
         for(int64_t yy=top;yy<bottom;++yy){
             size_t from=(size_t(sy+yy)*source.w+sx+left)*4;
             size_t to=(size_t(dy0+yy)*destination.w+dx0+left)*4;
@@ -560,6 +589,8 @@ static void composite(Page& destination,const Page& source,int sx,int sy,int w,i
     left=std::max(left,clipx);right=int(std::min(int64_t(right),int64_t(clipx)+clipw));
     top=std::max(top,clipy);bottom=int(std::min(int64_t(bottom),int64_t(clipy)+cliph));
     if(right<=left||bottom<=top)return;
+    touch_page(destination);
+    if(raw&&destination.antidata)touch_page(destination_mask?*destination_mask:get(destination.antidata));
 #ifndef MAJIRO_PIXELS_DISABLE_C4
     std::vector<int32_t> axis_pixels;
     if(axis_aligned&&allow_fast){
@@ -769,6 +800,8 @@ static void raster_triangle(Page& d,Page* mask,int scale,uint32_t color,bool add
     const int top=int(std::clamp(std::min({v[0].y,v[1].y,v[2].y}),0.f,float(height)));
     const int bottom=std::min(height,int(std::clamp(std::max({v[0].y,v[1].y,v[2].y}),0.f,float(height)))+1);
     if(left>=right||top>=bottom)return;
+    touch_page(d);
+    if(mask)touch_page(*mask);
     struct TriangleEdge {float x,y,dx,dy;};
     TriangleEdge edges[3];
     bool tops[3];
@@ -841,6 +874,8 @@ static void raster_glyph9(int dest,int white,int black,int slot,int dx,int dy,ui
         constexpr int offsets[9][2]={{-1,-1},{0,-1},{1,-1},{-1,0},{1,0},{-1,1},{0,1},{1,1},{0,0}};
         const CachedGlyph& cached=cached_glyph(white,black,slot,color,alpha,scale);
         Page* mask=d.antidata?&get(d.antidata):nullptr;
+        touch_page(d);
+        if(mask)touch_page(*mask);
         for(int pass=0;pass<9;++pass){
             const int64_t x0=int64_t(dx)+offsets[pass][0]*scale,y0=int64_t(dy)+offsets[pass][1]*scale;
             const auto& pixels=pass==8?cached.foreground:cached.outline;
@@ -978,7 +1013,7 @@ static std::string run(const std::string& request) {
         int id,mode;require(bool(in>>id>>mode),"drawmode arguments");
         auto& page=get(id);require(page.depth==32,"drawmode requires 32-bit page");
         require(mode>=0&&mode<=4,"unsupported drawmode");
-        page.drawmode=mode;return "OK";
+        page.drawmode=mode;touch_page(page);return "OK";
     }
     if(op=="session"){
         // Only our reserved, flat frame-cache filenames are considered.
@@ -1045,18 +1080,31 @@ static std::string run(const std::string& request) {
         p.alpha=alpha!=0;p.depth=depth;p.drawmode=mode;p.antidata=mask;
         p.owns_alpha=owned!=0;p.release_requested=released!=0;
         size_t at=0;for(auto& color:p.palette)color=majiro::checkpoint::unhex(palette,at);
+        touch_page(p);
         if(op=="page_meta")pages.at(id)=std::move(p);else put(id,std::move(p));return "OK";
     }
     if(op=="page_pixels"){
         int id;size_t offset;std::string data;
         require(bool(in>>id>>offset>>data),"checkpoint pixel arguments");
-        majiro::checkpoint::restore_pixels(get(id),offset,data);return "OK";
+        auto& page=get(id);
+        // A malformed later run can throw after earlier pixels were written.
+        // Invalidate first so rollback will never reuse that partial buffer.
+        touch_page(page);
+        majiro::checkpoint::restore_pixels(page,offset,data);
+        return "OK";
     }
     if(op=="checkpoint_begin"){
         require(!checkpoint_active,"nested graphics checkpoint transaction");
-        // Page vectors, palettes, alpha associations and pending releases
-        // all have value semantics. Keep a full independent transaction.
-        checkpoint_pages=pages;checkpoint_active=true;return "OK";
+        const auto& saved=active_saved_pages();
+        checkpoint_pages.clear();
+        for(const auto& [id,page]:pages){
+            const auto found=saved.find(id);
+            if(found!=saved.end()&&page.version!=0&&found->second->version==page.version)
+                checkpoint_pages.emplace(id,found->second);
+            else
+                checkpoint_pages.emplace(id,snapshot_page(page));
+        }
+        checkpoint_active=true;return "OK";
     }
     if(op=="checkpoint_compare"){
         require(checkpoint_active,"graphics checkpoint transaction missing");
@@ -1064,7 +1112,16 @@ static std::string run(const std::string& request) {
     }
     if(op=="checkpoint_rollback"){
         require(checkpoint_active,"graphics checkpoint transaction missing");
-        pages=std::move(checkpoint_pages);checkpoint_pages.clear();mask_refs.clear();
+        std::map<int,Page> restored;
+        for(const auto& [id,snap]:checkpoint_pages){
+            auto live=pages.find(id);
+            if(live!=pages.end()&&snap->version!=0&&live->second.version==snap->version)
+                restored.emplace(id,std::move(live->second));
+            else
+                restored.emplace(id,*snap);
+        }
+        pages.swap(restored);
+        checkpoint_pages.clear();mask_refs.clear();
         staged_saved_pages.reset();
         checkpoint_active=false;return "OK";
     }
@@ -1089,6 +1146,7 @@ static std::string run(const std::string& request) {
             p.owns_alpha=found->second.owns_alpha;
             if(p.antidata){const auto& mask=get(p.antidata);
                 require(mask.w==p.w&&mask.h==p.h,"movie frame alpha dimensions changed");}
+            touch_page(p);
             found->second=std::move(p);
         }else put(id,std::move(p));
         return "OK";
@@ -1096,7 +1154,8 @@ static std::string run(const std::string& request) {
     if(op=="load"||op=="load8"){int id,a;require(bool(in>>id>>a),"load arguments");
         put(id,load(path_arg(in),a!=0,op=="load8"));return "OK";}
     if(op=="release"){int id;require(bool(in>>id),"release arguments");
-        get(id).release_requested=true;collect_released();return "OK";}
+        auto& p=get(id);if(!p.release_requested){p.release_requested=true;touch_page(p);}
+        collect_released();return "OK";}
     if(op=="alpha"){int id,mask,extract;require(bool(in>>id>>mask>>extract),"alpha arguments");
         Page& p=get(id);require(p.depth==32 && !p.antidata,"alpha owner invalid");
         Page m=allocate(p.w,p.h,false);m.depth=8;
@@ -1104,13 +1163,13 @@ static std::string run(const std::string& request) {
             auto value=uint8_t(extract?255-p.rgba[i+3]:0);
             m.rgba[i]=m.rgba[i+1]=m.rgba[i+2]=value;m.rgba[i+3]=255;
         }
-        put(mask,std::move(m));p.antidata=mask;p.owns_alpha=true;return "OK";}
+        put(mask,std::move(m));p.antidata=mask;p.owns_alpha=true;touch_page(p);return "OK";}
     if(op=="antidata"){int id,mask;require(bool(in>>id>>mask),"antidata arguments");
         Page& p=get(id);require(p.depth==32,"alpha owner must be 32-bit");
         if(mask){Page& m=get(mask);require(m.depth==8,"alpha page must be indexed");
             require(p.w==m.w && p.h==m.h,"alpha dimensions mismatch");}
-        if(p.owns_alpha)get(p.antidata).release_requested=true;
-        p.antidata=mask;p.owns_alpha=false;collect_released();return "OK";}
+        if(p.owns_alpha){auto& owned=get(p.antidata);owned.release_requested=true;touch_page(owned);}
+        p.antidata=mask;p.owns_alpha=false;touch_page(p);collect_released();return "OK";}
     if(op=="swap"){
         int source,sx,sy,w,h,dest,dx,dy;
         require(bool(in>>source>>sx>>sy>>w>>h>>dest>>dx>>dy),"swap arguments");
@@ -1125,6 +1184,7 @@ static std::string run(const std::string& request) {
         const size_t bytes=size_t(right-left)*4;
         std::vector<uint8_t> row(bytes);
         auto exchange=[&](Page& a,Page& b){
+            touch_page(a);touch_page(b);
             // Original 0x47DC30 walks upward when source y < target y;
             // same-row overlap uses one saved target row and memmove.
             for(int64_t i=0;i<bottom-top;++i){
@@ -1145,6 +1205,7 @@ static std::string run(const std::string& request) {
         int id,x,y,w,h;require(bool(in>>id>>x>>y>>w>>h),"reverse arguments");
         auto& p=get(id);
         if(p.depth!=32||w<=0||h<=0)return "OK";
+        touch_page(p);
         for(int64_t yy=std::max(y,0);yy<std::min(int64_t(p.h),int64_t(y)+h);++yy)
             for(int64_t xx=std::max(x,0);xx<std::min(int64_t(p.w),int64_t(x)+w);++xx){
                 const auto at=(size_t(yy)*p.w+xx)*4;
@@ -1156,6 +1217,7 @@ static std::string run(const std::string& request) {
         int id,x,y,w,h;uint32_t color;
         require(bool(in>>id>>x>>y>>w>>h>>color),"overlay fill arguments");
         auto& p=get(id);if(p.depth!=32||w<=0||h<=0)return "OK";
+        touch_page(p);
         for(int64_t yy=std::max(y,0);yy<std::min(int64_t(p.h),int64_t(y)+h);++yy)
             for(int64_t xx=std::max(x,0);xx<std::min(int64_t(p.w),int64_t(x)+w);++xx){
                 const size_t at=(size_t(yy)*p.w+xx)*4;
@@ -1178,6 +1240,7 @@ static std::string run(const std::string& request) {
         const int64_t right=std::min({int64_t(w),int64_t(s.w)-sx,int64_t(d.w)-dx});
         const int64_t bottom=std::min({int64_t(h),int64_t(s.h)-sy,int64_t(d.h)-dy});
         if(right<=left||bottom<=top)return "OK "+std::to_string(seed);
+        touch_page(d);
         sx+=int(left);sy+=int(top);dx+=int(left);dy+=int(top);
         w=int(right-left);h=int(bottom-top);
         auto random=[&](){seed=seed*214013u+2531011u;return(seed>>16)&32767u;};
@@ -1210,6 +1273,7 @@ static std::string run(const std::string& request) {
         const int64_t top=std::max({int64_t(0),-int64_t(sy),-int64_t(dy)});
         const int64_t right=std::min({int64_t(w),int64_t(s.w)-sx,int64_t(d.w)-dx});
         const int64_t bottom=std::min({int64_t(h),int64_t(s.h)-sy,int64_t(d.h)-dy});
+        if(left<right&&top<bottom)touch_page(d);
         // Original 0x47D090 walks live source/destination bytes in row order.
         for(int64_t y=top;y<bottom;++y)for(int64_t x=left;x<right;++x){
             const size_t from=(size_t(sy+y)*s.w+sx+x)*4,to=(size_t(dy+y)*d.w+dx+x)*4;
@@ -1246,6 +1310,7 @@ static std::string run(const std::string& request) {
             // Extended RGB -> indexed is rejected by the original wrapper.
             if(s.depth!=d.depth){
                 if(!copying&&d.depth==8)return "OK";
+                touch_page(d);
                 for(int64_t yy=top;yy<bottom;++yy)for(int64_t xx=left;xx<right;++xx){
                     const size_t from=(size_t(sy+yy)*s.w+size_t(sx+xx))*4;
                     const size_t to=(size_t(dy+yy)*d.w+size_t(dx+xx))*4;
@@ -1266,6 +1331,8 @@ static std::string run(const std::string& request) {
                 return "OK";
             }
             const bool masked=s.alpha||s.antidata;
+            touch_page(d);
+            if(masked&&d.antidata)touch_page(get(d.antidata));
             if(!copying){
                 const int64_t span=right-left,rows=bottom-top;
                 if(masked){
@@ -1274,6 +1341,18 @@ static std::string run(const std::string& request) {
                     // Masked RGB kernels walk live pixels left-to-right,
                     // top-to-bottom. The reverse-alpha union is a separate
                     // pass after every color row, even for overlapping pages.
+#ifndef MAJIRO_PIXELS_DISABLE_C3
+                    if(color_bytes==4&&source!=dest&&s.antidata!=dest&&
+                       d.antidata!=source&&s.antidata!=0&&source_mask){
+                        for(int64_t yy=top;yy<bottom;++yy){
+                            const size_t from=(size_t(sy+yy)*s.w+size_t(sx+left))*4;
+                            const size_t to=(size_t(dy+yy)*d.w+size_t(dx+left))*4;
+                            majiro::raster::blend_extcopy_masked_4ch(
+                                d.rgba.data()+to,s.rgba.data()+from,
+                                source_mask->rgba.data()+from,size_t(span),unsigned(anti));
+                        }
+                    }else
+#endif
                     for(int64_t yy=top;yy<bottom;++yy)for(int64_t xx=left;xx<right;++xx){
                         const size_t from=(size_t(sy+yy)*s.w+size_t(sx+xx))*4;
                         const size_t to=(size_t(dy+yy)*d.w+size_t(dx+xx))*4;
@@ -1420,12 +1499,14 @@ static std::string run(const std::string& request) {
         if(op=="fill"){
             const int64_t left=std::max(x,0),top=std::max(y,0);
             if(left>=right||top>=bottom)return "OK";
+            touch_page(p);
             uint32_t packed;std::memcpy(&packed,value,4);
             for(int64_t yy=top;yy<bottom;++yy)
                 std::fill_n(reinterpret_cast<uint32_t*>(p.rgba.data())+size_t(yy)*p.w+left,
                     size_t(right-left),packed);
             return "OK";
         }
+        if(std::max(y,0)<bottom&&std::max(x,0)<right)touch_page(p);
         for(int64_t yy=std::max(y,0);yy<bottom;++yy)
             for(int64_t xx=std::max(x,0);xx<right;++xx){
                 auto at=(size_t(yy)*p.w+size_t(xx))*4;
@@ -1457,6 +1538,7 @@ static std::string run(const std::string& request) {
             uint32_t(p.rgba[at])+(uint32_t(p.rgba[at+1])<<8)+(uint32_t(p.rgba[at+2])<<16));
         p.rgba[at]=uint8_t(color);p.rgba[at+1]=p.depth==8?uint8_t(color):uint8_t(color>>8);
         p.rgba[at+2]=p.depth==8?uint8_t(color):uint8_t(color>>16);p.rgba[at+3]=255;
+        touch_page(p);
         return "OK";
     }
     if(op=="projquad"){
@@ -1470,6 +1552,7 @@ static std::string run(const std::string& request) {
         const Page* source_mask=loop_mask(s);
         for(int y=0;y<h;++y)for(int x=0;x<w;++x){const auto at=(size_t(y)*s.w+x)*4;
             texture[size_t(y)*w+x]=s.rgba[at]|uint32_t(s.rgba[at+1])<<8|uint32_t(s.rgba[at+2])<<16|uint32_t(alpha_at(s,source_mask,at/4))<<24;}
+        touch_page(d);
         majiro::psp::projected_quad(d.rgba,d.w,d.h,texture,w,h,points,color,left,top,right,bottom,scale);
         return "OK";
     }
@@ -1533,6 +1616,8 @@ static std::string run(const std::string& request) {
         if(left>=right||top>=bottom)return "OK";
         const Page* source_mask=s.antidata?&get(s.antidata):nullptr;
         Page* mask=d.antidata?&get(d.antidata):nullptr;
+        touch_page(d);
+        if(mask)touch_page(*mask);
         if(!mask&&source_mask!=&d){
             for(int64_t y=top;y<bottom;++y){
                 const size_t from=(size_t(y)*s.w+left)*4,to=(size_t(y+dy)*d.w+left+dx)*4;
@@ -1577,6 +1662,8 @@ static std::string run(const std::string& request) {
             int64_t(sy)+h<=s.h&&int64_t(ny)+h<=s.h,"smooth animation frame outside page");
         Page* out=d.antidata?&get(d.antidata):nullptr;
         const Page* source_mask=loop_mask(s);
+        touch_page(d);
+        if(out)touch_page(*out);
         if(anti==255){
             for(int y=0;y<h;++y){
                 const size_t from=(size_t(sy+y)*s.w+sx)*4,to=size_t(y)*w*4;
@@ -1593,6 +1680,19 @@ static std::string run(const std::string& request) {
                 const size_t from=(size_t(sy+y)*s.w+sx)*4,next=(size_t(ny+y)*s.w+nx)*4;
                 majiro::raster::interpolate_frames(d.rgba.data()+size_t(y)*w*4,
                     s.rgba.data()+from,s.rgba.data()+next,size_t(w)*4,unsigned(anti));
+            }
+            return "OK";
+        }
+        if(source_mask!=out){
+            for(int y=0;y<h;++y){
+                const size_t from=(size_t(sy+y)*s.w+sx)*4,next=(size_t(ny+y)*s.w+nx)*4;
+                const size_t to=size_t(y)*w*4;
+                majiro::raster::interpolate_frames(d.rgba.data()+to,
+                    s.rgba.data()+from,s.rgba.data()+next,size_t(w)*4,unsigned(anti));
+                if(source_mask)majiro::raster::interpolate_mask_rgb<true>(out->rgba.data()+to,
+                    source_mask->rgba.data()+from,source_mask->rgba.data()+next,size_t(w),unsigned(anti));
+                else majiro::raster::interpolate_mask_rgb<false>(out->rgba.data()+to,
+                    s.rgba.data()+from,s.rgba.data()+next,size_t(w),unsigned(anti));
             }
             return "OK";
         }
@@ -1619,6 +1719,8 @@ static std::string run(const std::string& request) {
         const int cw=w/dw,ch=h/dh;
         const int offsets[4][2]={{cw/5,ch/5},{2*cw/5,3*ch/5},{3*cw/5,4*ch/5},{4*cw/5,2*ch/5}};
         Page* target_mask=loop_mask(output);
+        touch_page(output);
+        if(output.antidata)touch_page(target_mask?*target_mask:get(output.antidata));
         for(int64_t y=std::max(int64_t(0),-int64_t(dy));y<std::min<int64_t>(dh,int64_t(output.h)-dy);++y)
             for(int64_t x=std::max(int64_t(0),-int64_t(dx));x<std::min<int64_t>(dw,int64_t(output.w)-dx);++x){
                 const int px=sx+int(int64_t(w)*x/dw),py=sy+int(int64_t(h)*y/dh);
@@ -1664,8 +1766,18 @@ static std::string run(const std::string& request) {
         if(left>=right||top>=bottom)return "OK";
         // Keep live source traversal, as the original row blender does.
         Page* destination_mask=d.antidata?&get(d.antidata):nullptr;
+        touch_page(d);
+        if(destination_mask)touch_page(*destination_mask);
 #ifndef MAJIRO_PIXELS_DISABLE_C5
-        if(source!=dest)for(int64_t y=top;y<bottom;++y){
+        if(source!=dest&&!destination_mask&&control!=dest){
+            const size_t count=size_t(right-left);
+            for(int64_t y=top;y<bottom;++y){
+                const size_t from=(size_t(sy+y)*s.w+sx+left)*4;
+                const size_t to=(size_t(dy+y)*d.w+dx+left)*4;
+                majiro::raster::blend_table(d.rgba.data()+to,s.rgba.data()+from,
+                    mask.rgba.data()+from,count,table.data());
+            }
+        }else if(source!=dest)for(int64_t y=top;y<bottom;++y){
             int64_t x=left;
             while(x<right){
                 const size_t from=(size_t(sy+y)*s.w+sx+x)*4;
@@ -1710,6 +1822,8 @@ static std::string run(const std::string& request) {
         const bool alpha=s.antidata&&d.antidata;
         Page* source_mask=alpha?loop_mask(s):nullptr;
         Page* destination_mask=alpha?loop_mask(d):nullptr;
+        touch_page(d);
+        if(alpha)touch_page(destination_mask?*destination_mask:get(d.antidata));
         for(int64_t y=std::max(int64_t(0),-int64_t(dy));y<std::min<int64_t>(height,int64_t(d.h)-dy);++y)
             for(int64_t x=std::max(int64_t(0),-int64_t(dx));x<std::min<int64_t>(width,int64_t(d.w)-dx);++x){
                 const size_t from=(size_t(y)*s.w+x)*4,to=(size_t(y+dy)*d.w+size_t(x+dx))*4;
@@ -1767,6 +1881,7 @@ static std::string run(const std::string& request) {
         const Page& frozen=blit_source(source,dest,snapshot);auto& output=get(dest);
         require(frozen.depth==32&&output.depth==32,"thumbnail depth");
         int cw=frozen.w/output.w,ch=frozen.h/output.h;
+        touch_page(output);
         const int offsets[4][2]={{cw/5,ch/5},{2*cw/5,3*ch/5},
             {3*cw/5,4*ch/5},{4*cw/5,2*ch/5}};
         for(int y=0;y<output.h;++y)for(int x=0;x<output.w;++x){
@@ -1790,6 +1905,7 @@ static std::string run(const std::string& request) {
         Page& p=get(id);require(p.depth==32 && w>=0&&h>=0,"sepia page/depth");
         const int right=int(std::min(int64_t(p.w),int64_t(x)+w));
         const int bottom=int(std::min(int64_t(p.h),int64_t(y)+h));
+        if(std::max(0,y)<bottom&&std::max(0,x)<right)touch_page(p);
         for(int yy=std::max(0,y);yy<bottom;++yy)for(int xx=std::max(0,x);xx<right;++xx){
             const size_t at=(size_t(yy)*p.w+xx)*4;
             const int luminance=2*p.rgba[at]+4*p.rgba[at+1]+p.rgba[at+2]+1;
@@ -1807,6 +1923,7 @@ static std::string run(const std::string& request) {
         require(s.depth==8 && d.depth==8 && s.w==d.w&&s.h==d.h,"alpha table formats");
         std::array<uint8_t,256> table{};
         for(auto& v:table){int value;require(bool(in>>value),"alpha lookup truncated");v=uint8_t(std::clamp(value,0,255));}
+        touch_page(d);
         for(size_t at=0;at<d.rgba.size();at+=4){
             const auto value=table[s.rgba[at]];
             d.rgba[at]=d.rgba[at+1]=d.rgba[at+2]=value;d.rgba[at+3]=255;
@@ -1878,6 +1995,8 @@ static std::string run(const std::string& request) {
             paint(xx+effect.x,yy+effect.y,coverage[size_t(yy)*rw+xx],effect.color);
         for(int yy=0;yy<rh;++yy)for(int xx=0;xx<rw;++xx)
             paint(xx,yy,coverage[size_t(yy)*rw+xx],color);
+        touch_page(p);
+        if(p.antidata)touch_page(get(p.antidata));
         SelectObject(dc,oldbitmap);SelectObject(dc,oldfont);
         DeleteObject(bitmap);DeleteObject(font);DeleteDC(dc);
         return "OK "+std::to_string(total)+" "+std::to_string(height);
@@ -1942,6 +2061,8 @@ static std::string run(const std::string& request) {
                 (p.rgba[at+c]*(255-alpha)+((color>>(c*8))&255)*alpha+127)/255);
             if(alpha)p.rgba[at+3]=255;
         }
+        touch_page(p);
+        if(p.antidata)touch_page(get(p.antidata));
         SelectObject(dc,previous_bitmap);SelectObject(dc,previous_font);
         DeleteObject(bitmap);DeleteObject(font);DeleteDC(dc);
         return "OK "+std::to_string(rw)+" "+std::to_string(rh);
@@ -1969,6 +2090,8 @@ static std::string run(const std::string& request) {
             ComposeTimer timer;
             const auto* source_mask=frozen.antidata?get(frozen.antidata).rgba.data():nullptr;
             auto* target_mask=destination.antidata?get(destination.antidata).rgba.data():nullptr;
+            touch_page(destination);
+            if(destination.antidata)touch_page(get(destination.antidata));
             const size_t target_stride=size_t(dw)*4;
             for(int y=0;y<sh;++y){
                 const size_t source_offset=size_t(y)*sw*4;
@@ -2142,7 +2265,7 @@ extern "C" __declspec(dllexport) int __cdecl PspProjectedQuad(int dest,const uin
     int w,int h,const float* points,uint32_t color,int left,int top,int right,int bottom,int scale,float* uv){
     std::lock_guard<std::mutex> lock(guard);
     try{require(w>0&&h>0&&count==size_t(w)*h&&count<=16u*1024*1024&&texture&&points&&uv,"quad ABI bounds");
-        ComposeTimer timer;++graphics_revision;auto& d=get(dest);
+        ComposeTimer timer;++graphics_revision;auto& d=get(dest);touch_page(d);
         std::array<float,12> vertices;std::copy_n(points,12,vertices.begin());
         const auto result=majiro::psp::projected_quad(d.rgba,d.w,d.h,std::vector<uint32_t>(texture,texture+count),w,h,
             vertices,color,left,top,right,bottom,scale);

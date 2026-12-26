@@ -4,6 +4,7 @@
 #include <cctype>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include <cstdint>
 
@@ -41,18 +42,27 @@ template<class Exists>
 ImageResource resolve_image_resource(const std::string& requested,Exists exists) {
     const auto name=resource_key(requested);
     std::string stem=name;
-    for(const auto& extension:{".png",".bmp",".rct",".rc8"})
+    for(const char* extension:{".png",".bmp",".rct",".rc8"})
         if(stem.ends_with(extension)){stem.resize(stem.size()-4);break;}
     // The image API receives a logical stem, including when the script
     // supplies a different image suffix. Original lookup prefers PNG/BMP.
-    for(const auto& candidate:std::vector<std::string>{stem+".png",stem+".bmp",stem+".rct",stem+".rc8",name})
-        if(exists(candidate))return{candidate,{}};
+    std::string candidate;
+    candidate.reserve(stem.size()+4);
+    candidate.assign(stem);
+    const size_t base_len=stem.size();
+    for(const char* extension:{".png",".bmp",".rct",".rc8"}) {
+        candidate.resize(base_len);
+        candidate.append(extension,4);
+        if(exists(candidate))return{std::move(candidate),{}};
+    }
+    if(exists(name))return{name,{}};
     // Majiro exposes a PNG transparency channel as an indexed "name_" page,
     // including the conventional explicit RC8 alias. Real files win above.
     if(stem.ends_with("_")) {
         stem.pop_back();
-        const auto png=stem+".png";
-        if(exists(png))return{stem+"_.rc8",png};
+        candidate.resize(stem.size());
+        candidate.append(".png",4);
+        if(exists(candidate))return{stem+"_.rc8",std::move(candidate)};
     }
     throw MissingImageResource(requested);
 }

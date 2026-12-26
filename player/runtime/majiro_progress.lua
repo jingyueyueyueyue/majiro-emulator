@@ -314,6 +314,8 @@ function M.install_readmarks(define,state,options,strings)
     if not options.readmark_script then migrate_text_marks(key,script)end
     state.progress_changed('scripts',key,true)
   end
-  return {line_changed=line_changed,script_loaded=script_loaded,maintenance=progress_maintenance}
+  local native_readmarks={state=state,line_keys=line_keys,line_changed=line_changed}
+  return {line_changed=line_changed,script_loaded=script_loaded,maintenance=progress_maintenance,
+    native_readmarks=native_readmarks},native_readmarks
 end
 return M

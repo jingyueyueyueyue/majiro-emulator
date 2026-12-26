@@ -1,4 +1,5 @@
 #include "image_host_cache.hpp"
+#include "media_duration.hpp"
 #include "image_resource.hpp"
 #include "majiro_image.hpp"
 #include <algorithm>
@@ -17,6 +18,48 @@ void word(std::vector<uint8_t>& out,uint16_t value){
 }
 void dword(std::vector<uint8_t>& out,size_t at,uint32_t value){
     for(unsigned i=0;i<4;++i)out[at+i]=uint8_t(value>>(i*8));
+}
+void duration_contract() {
+    auto duration=[](const std::vector<uint8_t>& data) {
+        size_t bytes=0;
+        return majiro::android_host::archive_duration_ms(uint32_t(data.size()),
+            [&](uint32_t at, uint32_t count) {
+                bytes+=count;
+                check(bytes<=8704 && at<=data.size() && count<=data.size()-at,"media read bounds");
+                return std::span<const uint8_t>(data).subspan(at,count);
+            });
+    };
+    std::vector<uint8_t> pcm(44+48000*4);
+    std::memcpy(pcm.data(),"RIFF",4);
+    dword(pcm,4,uint32_t(pcm.size())-8);
+    std::memcpy(pcm.data()+8,"WAVEfmt ",8);
+    dword(pcm,16,16);pcm[20]=1;pcm[22]=2;
+    dword(pcm,24,48000);dword(pcm,28,48000*4);pcm[32]=4;pcm[34]=16;
+    std::memcpy(pcm.data()+36,"data",4);dword(pcm,40,48000*4);
+    check(duration(pcm)==1000,"PCM frame count");
+    pcm[20]=3;check(!duration(pcm),"non-PCM fallback");pcm[20]=1;
+    pcm[32]=2;check(!duration(pcm),"bad PCM stride");pcm[32]=4;
+    dword(pcm,40,0xffffffff);check(!duration(pcm),"truncated data");
+    dword(pcm,16,0xffffffff);check(!duration(pcm),"truncated format");
+    // Synthetic Vorbis identification and end pages with precomputed Ogg CRCs.
+    std::vector<uint8_t> ogg(10032);
+    std::memcpy(ogg.data(),"OggS\0\2",6);
+    ogg[14]=12;dword(ogg,22,0xcc80f65d);ogg[26]=1;ogg[27]=30;
+    std::memcpy(ogg.data()+28,"\1vorbis",7);ogg[39]=1;
+    dword(ogg,40,44100);ogg[56]=0xb8;ogg[57]=1;
+    std::memcpy(ogg.data()+10000,"OggS\0\4",6);
+    dword(ogg,10006,66150);ogg[10014]=12;ogg[10018]=2;
+    dword(ogg,10022,0x06cab48b);ogg[10026]=1;ogg[10027]=4;
+    check(duration(ogg)==1500,"Vorbis granule");
+    ogg[10014]=13;check(!duration(ogg),"mixed serial");ogg[10014]=12;
+    ogg[10027]=5;check(!duration(ogg),"truncated page");ogg[10027]=4;
+    ogg[10031]=7;check(!duration(ogg),"bad page CRC");ogg[10031]=0;
+    dword(ogg,10006,0xffffffff);dword(ogg,10010,0xffffffff);dword(ogg,10022,0x401cb52a);
+    check(!duration(ogg),"unavailable granule");
+    for(size_t length=64;length>0;--length) {
+        ogg.resize(length);
+        check(!duration(ogg),"short member");
+    }
 }
 constexpr int rgb_shifts[]={
     -16,-32,-48,-64,-80,-96,49,33,17,1,-15,-31,-47,50,34,18,2,-14,-30,-46,
@@ -142,6 +185,7 @@ std::pair<uint64_t,double> cache_benchmark(bool lru){
 }
 
 int main(){
+    duration_contract();
     unsigned checks=0,rle_cases=0;
     Rc8Payload varied_payload(16,8,10);
     varied_payload.literal({20,30,40});

@@ -17,6 +17,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <limits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -56,6 +57,7 @@ static Page load(const std::string& path, bool alpha, bool indexed = false) {
             page.rgba[i * 4 + 3] = 255;
         }
     } else if (!alpha) for (size_t i = 3; i < page.rgba.size(); i += 4) page.rgba[i] = 255;
+    touch_page(page);
     return page;
 }
 static void png(Page& page, const std::string& path) {
@@ -134,6 +136,8 @@ static void composite_text(Page& page, const GlyphRaster& raster, int64_t x, int
     x += offset_x;
     y += offset_y;
     auto* mask = page.antidata ? get(page.antidata).rgba.data() : nullptr;
+    touch_page(page);
+    if (page.antidata) touch_page(get(page.antidata));
     const auto paint = [&](const majiro::TextShadow& layer) {
         // Destination coordinates relative to the original cell. A shadow
         // can move off-page ink into view, but cannot paint outside the cell.
@@ -188,7 +192,7 @@ static std::string run(const std::string& request,const int64_t* typed=nullptr,s
     if (op == "drawmode") {
         int id, mode; require(bool(in >> id >> mode), "drawmode arguments");
         auto& page = get(id); require(page.depth == 32 && mode >= 0 && mode <= 4, "invalid drawmode");
-        page.drawmode = mode; return "OK";
+        page.drawmode = mode; touch_page(page); return "OK";
     }
     if (op == "session") return "OK portable_" + std::to_string(++frame_session);
     if (op == "fontfile" || op == "font_dialog" || op.rfind("save_", 0) == 0 || op == "sha256")
@@ -237,9 +241,15 @@ static std::string run(const std::string& request,const int64_t* typed=nullptr,s
     }
     /*ADVANCED_OPERATIONS*/
 #include "deferred_pixels.inc"
-void display_lists(bool enabled){gpu_flush();gpu_enabled=enabled;gpu_sources.clear();gpu_source_bytes=0;gpu_glyph_atlas.reset();}
+void display_lists(bool enabled){
+    gpu_flush();
+    if(!enabled)gpu_materialize_all_deferred_saved();
+    gpu_enabled=enabled;gpu_clear_sources();gpu_glyph_atlas.reset();
+}
 void install(Host callbacks) {
-    gpu_pages.clear();gpu_sources.clear();gpu_upload_origins.clear();gpu_source_bytes=0;gpu_glyph_atlas.reset();gpu_enabled=false;
+    gpu_pages.clear();gpu_readers.clear();gpu_clear_sources();gpu_upload_origins.clear();
+    gpu_glyph_atlas.reset();gpu_enabled=false;
+    deferred_saved_pages.clear();staged_deferred_saved_pages.reset();
     shared_view_sink=std::move(callbacks.present_shared_view);
     host = std::move(callbacks); pages.clear();checkpoint_pages.clear();checkpoint_active=false;
     saved_pages.clear();staged_saved_pages.reset();
@@ -296,7 +306,7 @@ std::optional<std::array<float,2>> projected_quad(int destination,const std::vec
     int width,int height,const std::array<float,12>& points,uint32_t color,
     int left,int top,int right,int bottom,int scale){
     gpu_prepare_write(destination);gpu_materialize(destination);gpu_invalidate_write(destination);
-    ComposeTimer timer;++graphics_revision;auto& page=get(destination);
+    ComposeTimer timer;++graphics_revision;auto& page=get(destination);touch_page(page);
     return majiro::psp::projected_quad(page.rgba,page.w,page.h,texture,width,height,points,color,left,top,right,bottom,scale);
 }
 void reset_perf(){compose_ns=0;}
@@ -305,7 +315,12 @@ std::string command(const std::string& request) {
         if(auto result=gpu_command(request)){
             // A GPU publication replaces the software sink even if its request
             // text matches a previous CPU frame. Never reuse that receipt.
-            ++graphics_revision;last_target.clear();last_composed_request.clear();last_composed_pages.clear();
+            if(request.rfind("checkpoint_capture",0)!=0&&
+               request.rfind("checkpoint_export_saved",0)!=0&&
+               request.rfind("checkpoint_compare_saved",0)!=0&&
+               request.rfind("checkpoint_drop_saved",0)!=0){
+                ++graphics_revision;last_target.clear();last_composed_request.clear();last_composed_pages.clear();
+            }
             return *result;
         }
         const auto result=run(request);gpu_prune_sources();return result;

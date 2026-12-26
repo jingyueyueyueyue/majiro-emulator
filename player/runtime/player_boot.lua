@@ -321,7 +321,8 @@ vm=module('runtime/majiro_vm.lua').new{
   persistent_globals=persisted.persistent_globals,persistent_changed=system.persistent_changed,
   script_loaded=system.script_loaded,resume_action=system.resume_action,
   wall_deadline=system.wall_deadline,string_ops=system.strings,text_ops=system.text,
-  line_changed=system.line_changed,trace_limit=0,stats_enabled=false,
+  line_changed=system.line_changed,native_readmarks=system.native_readmarks,
+  trace_limit=0,stats_enabled=false,
 }
 update_instruction_hook()
 local tick_serial=0
@@ -458,6 +459,7 @@ function PLAYER_TICK(now,event)
     save_maintenance:step()
     system.saves.maintenance_step()
   end
+  if system.maybe_compact_graphics_journal then system.maybe_compact_graphics_journal()end
   if waiting and vm.section_script_count>section_cache_limit then
     vm:trim_scripts(section_cache_limit,os.clock()+0.002)
   end

@@ -11,7 +11,19 @@ uint64_t gpu_identity=0,gpu_revision=0;
 size_t gpu_source_bytes=0;
 std::map<int,DeferredPage> gpu_pages;
 using TextureKey=std::tuple<int,int,int>;
-std::map<TextureKey,majiro::render::Texture> gpu_sources;
+struct SourceEntry {
+    majiro::render::Texture texture;
+    std::list<TextureKey>::iterator lru;
+};
+std::map<TextureKey,SourceEntry> gpu_sources;
+std::list<TextureKey> gpu_source_lru;
+struct DeferredSavedPage {
+    Page meta;
+    majiro::render::DisplayList list;
+};
+using DeferredSavedMap=std::map<int,std::shared_ptr<const DeferredSavedPage>>;
+DeferredSavedMap deferred_saved_pages;
+std::optional<DeferredSavedMap> staged_deferred_saved_pages;
 using UploadOrigin=majiro::render::Texture::UploadOrigin;
 std::map<int,UploadOrigin> gpu_upload_origins;
 struct PackedGlyphAtlas {
@@ -56,14 +68,23 @@ void gpu_mark_cpu_barrier(int page){
     if(const auto mask=found->second.antidata)gpu_upload_origins[mask]=UploadOrigin::cpu_barrier;
 }
 
+void gpu_clear_sources(){
+    gpu_sources.clear();
+    gpu_source_lru.clear();
+    gpu_source_bytes=0;
+}
+auto gpu_erase_source(std::map<TextureKey,SourceEntry>::iterator it){
+    gpu_source_bytes-=it->second.texture.rgba->size();
+    gpu_source_lru.erase(it->second.lru);
+    return gpu_sources.erase(it);
+}
 void gpu_invalidate(int page){
     if(gpu_glyph_atlas&&(gpu_glyph_atlas->white==page||gpu_glyph_atlas->black==page||
        gpu_glyph_atlas->white_mask==page||gpu_glyph_atlas->black_mask==page))
         gpu_glyph_atlas.reset();
     auto it=gpu_sources.lower_bound({page,-1,0});
     while(it!=gpu_sources.end()&&std::get<0>(it->first)==page){
-        gpu_source_bytes-=it->second.rgba->size();
-        it=gpu_sources.erase(it);
+        it=gpu_erase_source(it);
     }
 }
 void gpu_invalidate_write(int page){
@@ -77,8 +98,7 @@ void gpu_prune_sources(){
         if(pages.count(page)){
             it=gpu_sources.upper_bound({page,8191,4});
         }else{
-            gpu_source_bytes-=it->second.rgba->size();
-            it=gpu_sources.erase(it);
+            it=gpu_erase_source(it);
         }
     }
 }
@@ -87,7 +107,14 @@ static void gpu_software_write(const std::string& operation,const std::string& r
     // Invalidate actual destinations, including independently attached alpha
     // planes. Batch replay enters here once for every contained command.
     if(operation=="reset"||operation=="reset_pages"||operation=="checkpoint_rollback"){
-        gpu_sources.clear();gpu_source_bytes=0;gpu_upload_origins.clear();gpu_glyph_atlas.reset();return;
+        gpu_clear_sources();gpu_upload_origins.clear();gpu_glyph_atlas.reset();
+        if(operation=="reset"){
+            if(checkpoint_active)staged_deferred_saved_pages.emplace();
+            else deferred_saved_pages.clear();
+        }else if(operation=="checkpoint_rollback"){
+            staged_deferred_saved_pages.reset();
+        }
+        return;
     }
     if(operation=="alpha"){
         std::istringstream input(request);std::string ignored;int owner=0,mask=0;
@@ -166,15 +193,197 @@ void gpu_materialize(int page){
     gpu_pages.erase(found);
     if(pending.immutable_copy){
         ComposeTimer timer;
-        get(page).rgba=majiro::render::materialize(pending.list,false);
+        auto& target=get(page);
+        target.rgba=majiro::render::materialize(pending.list,false);
+        touch_page(target);
         ++graphics_revision;
     }else{
         for(int source:pending.sources)gpu_materialize(source);
         for(const auto& request:pending.replay)require(run(request).rfind("OK",0)==0,"GPU software replay failed");
+        if(auto target=pages.find(page);target!=pages.end())touch_page(target->second);
     }
     gpu_mark_cpu_barrier(page);
 }
 void gpu_flush(){while(!gpu_pages.empty())gpu_materialize(gpu_pages.begin()->first);}
+Page copy_page_meta(const Page& page){
+    Page meta;
+    meta.w=page.w;meta.h=page.h;meta.depth=page.depth;meta.drawmode=page.drawmode;
+    meta.antidata=page.antidata;meta.owns_alpha=page.owns_alpha;
+    meta.release_requested=page.release_requested;meta.alpha=page.alpha;
+    meta.palette=page.palette;meta.version=page.version;
+    return meta;
+}
+bool same_page_meta(const Page& a,const Page& b){
+    return a.w==b.w&&a.h==b.h&&a.depth==b.depth&&a.drawmode==b.drawmode&&
+        a.antidata==b.antidata&&a.owns_alpha==b.owns_alpha&&
+        a.release_requested==b.release_requested&&a.alpha==b.alpha&&
+        a.palette==b.palette;
+}
+DeferredSavedMap& active_deferred_saved_mut(){
+    return staged_deferred_saved_pages?*staged_deferred_saved_pages:deferred_saved_pages;
+}
+const DeferredSavedMap& active_deferred_saved(){
+    return staged_deferred_saved_pages?*staged_deferred_saved_pages:deferred_saved_pages;
+}
+SavedPages& active_saved_pages_mut(){
+    return staged_saved_pages?*staged_saved_pages:saved_pages;
+}
+void materialize_saved_page(int id){
+    auto& def=active_deferred_saved_mut();
+    const auto found=def.find(id);
+    if(found==def.end())return;
+    auto page=std::make_shared<Page>(found->second->meta);
+    page->rgba=majiro::render::materialize(found->second->list,false);
+    page->immutable_snapshot.reset();
+    active_saved_pages_mut().insert_or_assign(id,std::move(page));
+    def.erase(found);
+}
+void gpu_materialize_all_deferred_saved(){
+    const auto flush_map=[](DeferredSavedMap& def,SavedPages& target){
+        for(auto& [id,entry]:def){
+            auto page=std::make_shared<Page>(entry->meta);
+            page->rgba=majiro::render::materialize(entry->list,false);
+            page->immutable_snapshot.reset();
+            target.insert_or_assign(id,std::move(page));
+        }
+        def.clear();
+    };
+    flush_map(deferred_saved_pages,saved_pages);
+    if(staged_deferred_saved_pages&&staged_saved_pages)
+        flush_map(*staged_deferred_saved_pages,*staged_saved_pages);
+}
+void gpu_capture_saved_pages(){
+    const auto& prev_saved=active_saved_pages();
+    const auto& prev_deferred=active_deferred_saved();
+    std::vector<int> ids;
+    ids.reserve(pages.size());
+    for(const auto& [id,_]:pages)ids.push_back(id);
+    SavedPages captured_saved;
+    DeferredSavedMap captured_deferred;
+    std::set<uint64_t> seen_textures;
+    size_t total_retained=0;
+    for(int id:ids){
+        const auto& page=pages.at(id);
+        const auto pending=gpu_pages.find(id);
+        if(pending!=gpu_pages.end()){
+            const auto& list=pending->second.list;
+            // Only retain operations whose DisplayList reproduces every raw
+            // channel. Other draw modes must replay their original CPU commands.
+            const bool within_draws=list.draws.size()<=32&&std::all_of(list.draws.begin(),list.draws.end(),[](const auto& draw){
+                using Draw=majiro::render::Draw;
+                return draw.kind==Draw::copy||draw.kind==Draw::extcopy||draw.kind==Draw::modulated||
+                       draw.kind==Draw::glyph_batch;
+            });
+            size_t page_bytes=0,added_bytes=0;
+            std::set<uint64_t> page_seen;
+            if(within_draws){
+                for(const auto& draw:list.draws){
+                    for(const auto* texture:{&draw.texture,&draw.mask}){
+                        if(!texture->rgba)continue;
+                        if(page_seen.insert(texture->identity).second){
+                            page_bytes+=texture->rgba->size();
+                            if(!seen_textures.count(texture->identity))added_bytes+=texture->rgba->size();
+                        }
+                    }
+                }
+            }
+            const size_t page_cap=std::min<size_t>(
+                8u*1024*1024,std::max<size_t>(page.rgba.size()*2,64u*1024));
+            if(within_draws&&page_bytes<=page_cap&&total_retained+added_bytes<=16u*1024*1024){
+                for(uint64_t tex_id:page_seen)seen_textures.insert(tex_id);
+                total_retained+=added_bytes;
+                const auto old_def=prev_deferred.find(id);
+                if(old_def!=prev_deferred.end()&&page.version!=0&&
+                   old_def->second->meta.version==page.version){
+                    captured_deferred.emplace(id,old_def->second);
+                }else{
+                    auto entry=std::make_shared<DeferredSavedPage>();
+                    entry->meta=copy_page_meta(page);
+                    entry->list=list;
+                    captured_deferred.emplace(id,std::move(entry));
+                }
+                continue;
+            }
+            gpu_materialize(id);
+        }
+        const auto& live=pages.at(id);
+        const auto old_saved=prev_saved.find(id);
+        if(old_saved!=prev_saved.end()&&live.version!=0&&old_saved->second->version==live.version)
+            captured_saved.emplace(id,old_saved->second);
+        else
+            captured_saved.emplace(id,snapshot_page(live));
+    }
+    if(checkpoint_active){
+        staged_saved_pages.emplace(std::move(captured_saved));
+        staged_deferred_saved_pages.emplace(std::move(captured_deferred));
+    }else{
+        saved_pages.swap(captured_saved);
+        deferred_saved_pages.swap(captured_deferred);
+    }
+}
+std::string gpu_export_saved_chunk(int id,size_t offset){
+    require(id>=0&&(id!=0||offset==0),"invalid checkpoint page cursor");
+    auto& saved=active_saved_pages_mut();
+    auto& def=active_deferred_saved_mut();
+    int target_id=id;
+    if(target_id==0){
+        if(saved.empty()&&def.empty())return "OK 0 0\n";
+        if(saved.empty())target_id=def.begin()->first;
+        else if(def.empty())target_id=saved.begin()->first;
+        else target_id=std::min(saved.begin()->first,def.begin()->first);
+    }
+    if(def.count(target_id))materialize_saved_page(target_id);
+    const auto entry=saved.find(target_id);
+    require(entry!=saved.end(),"unknown checkpoint page cursor");
+    std::string body;
+    offset=majiro::checkpoint::export_block(*entry,offset,[&](const std::string& command){
+        require(command.size()<55000,"checkpoint pixel command too large");
+        body+=std::to_string(command.size())+"\n"+command;
+    });
+    int next_id=target_id;
+    if(offset==entry->second->rgba.size()/4){
+        offset=0;
+        const auto next_saved=std::next(entry);
+        const auto next_def=def.upper_bound(target_id);
+        if(next_saved==saved.end()&&next_def==def.end())next_id=0;
+        else if(next_saved==saved.end())next_id=next_def->first;
+        else if(next_def==def.end())next_id=next_saved->first;
+        else next_id=std::min(next_saved->first,next_def->first);
+    }
+    require(body.size()<55000,"checkpoint pixel chunk too large");
+    return "OK "+std::to_string(next_id)+" "+std::to_string(offset)+"\n"+body;
+}
+bool gpu_compare_saved(){
+    auto& saved=active_saved_pages_mut();
+    auto& def=active_deferred_saved_mut();
+    if(pages.size()!=saved.size()+def.size())return false;
+    for(const auto& [id,live]:pages){
+        if(const auto s=saved.find(id);s!=saved.end()){
+            if(!same_page_meta(live,*s->second))return false;
+        }else if(const auto d=def.find(id);d!=def.end()){
+            if(!same_page_meta(live,d->second->meta))return false;
+        }else return false;
+    }
+    for(const auto& [id,live]:pages){
+        const auto pending=gpu_pages.find(id);
+        if(const auto d=def.find(id);d!=def.end()){
+            if(pending!=gpu_pages.end()&&live.version!=0&&d->second->meta.version==live.version)continue;
+            if(pending!=gpu_pages.end()&&majiro::render::same_display_inputs(d->second->list,pending->second.list))continue;
+            materialize_saved_page(id);
+            const auto& expected=*saved.at(id);
+            if(pending!=gpu_pages.end()){
+                if(majiro::render::materialize(pending->second.list,false)!=expected.rgba)return false;
+            }else if(live.rgba!=expected.rgba)return false;
+            continue;
+        }
+        const auto& expected=*saved.at(id);
+        if(pending==gpu_pages.end()){
+            if(live.version!=0&&live.version==expected.version)continue;
+            if(live.rgba!=expected.rgba)return false;
+        }else if(majiro::render::materialize(pending->second.list,false)!=expected.rgba)return false;
+    }
+    return true;
+}
 bool gpu_has_glyph_batch(const majiro::render::DisplayList& list){
     return std::any_of(list.draws.begin(),list.draws.end(),[](const auto& draw){
         return draw.kind==majiro::render::Draw::glyph_batch;
@@ -231,9 +440,12 @@ void gpu_prepare_raster_write(int destination){
 majiro::render::Texture gpu_texture(int page,int slot=-1,int scale=0){
     gpu_materialize(page);
     const TextureKey key{page,slot,scale};
-    if(auto found=gpu_sources.find(key);found!=gpu_sources.end())return found->second;
+    if(auto found=gpu_sources.find(key);found!=gpu_sources.end()){
+        gpu_source_lru.splice(gpu_source_lru.begin(),gpu_source_lru,found->second.lru);
+        return found->second.texture;
+    }
     const auto& source=get(page);
-    auto bytes=std::make_shared<std::vector<uint8_t>>();
+    std::shared_ptr<const std::vector<uint8_t>> bytes;
     int width=source.w,height=source.h;
     if(slot>=0){
         // Glyph draws only read a single cell from each atlas. Keep immutable
@@ -242,22 +454,33 @@ majiro::render::Texture gpu_texture(int page,int slot=-1,int scale=0){
         require(sx+size<=source.w&&sy+size<=source.h,"glyph atlas bounds");
         width=height=size;
         const size_t row_bytes=size_t(size)*4;
-        bytes->resize(row_bytes*size);
+        auto cell=std::make_shared<std::vector<uint8_t>>(row_bytes*size);
         for(int y=0;y<size;++y){
             const auto source_offset=(size_t(sy+y)*source.w+sx)*4;
-            std::memcpy(bytes->data()+size_t(y)*row_bytes,source.rgba.data()+source_offset,row_bytes);
+            std::memcpy(cell->data()+size_t(y)*row_bytes,source.rgba.data()+source_offset,row_bytes);
         }
+        bytes=std::move(cell);
     }else{
-        *bytes=source.rgba;
+        bytes=source.immutable_snapshot.lock();
+        if(!bytes){
+            bytes=std::make_shared<const std::vector<uint8_t>>(source.rgba);
+            source.immutable_snapshot=bytes;
+        }
     }
     majiro::render::Texture texture{++gpu_identity,width,height,bytes};
     if(auto origin=gpu_upload_origins.find(page);origin!=gpu_upload_origins.end())texture.upload_origin=origin->second;
     if(slot<0&&texture.upload_origin!=UploadOrigin::asset)texture.source_page=page;
     constexpr size_t limit=96u*1024*1024;
-    while(!gpu_sources.empty()&&gpu_source_bytes+bytes->size()>limit){
-        gpu_source_bytes-=gpu_sources.begin()->second.rgba->size();gpu_sources.erase(gpu_sources.begin());
+    if(bytes->size()<=limit){
+        while(!gpu_source_lru.empty()&&gpu_source_bytes+bytes->size()>limit){
+            const auto victim=gpu_sources.find(gpu_source_lru.back());
+            if(victim!=gpu_sources.end())gpu_erase_source(victim);
+            else gpu_source_lru.pop_back();
+        }
+        gpu_source_lru.push_front(key);
+        gpu_source_bytes+=bytes->size();
+        gpu_sources.emplace(key,SourceEntry{texture,gpu_source_lru.begin()});
     }
-    if(bytes->size()<=limit){gpu_source_bytes+=bytes->size();gpu_sources.emplace(key,texture);}
     return texture;
 }
 // A render base and the initial destination of a deferred write both
@@ -346,7 +569,7 @@ bool gpu_forward_deferred_clip(const std::string& request,int source,int destina
     auto& pending=gpu_pending(destination);
     for(auto& draw:clipped)pending.list.draws.push_back(std::move(draw));
     pending.replay.push_back(request);gpu_dependencies(destination,pending,source);
-    pending.list.revision=++gpu_revision;gpu_invalidate(destination);
+    pending.list.revision=++gpu_revision;gpu_invalidate(destination);touch_page(get(destination));
     ++gpu_deferred_source_forwards;return true;
 }
 bool gpu_glyph9_batch(int destination,int white,int black,const GlyphPlacement* positions,
@@ -444,7 +667,7 @@ bool gpu_glyph9_batch(int destination,int white,int black,const GlyphPlacement* 
         }else pending.list.draws.push_back(std::move(draw));
     }else pending.list.draws.push_back(std::move(draw));
     gpu_make_immutable(destination,pending);
-    pending.list.revision=++gpu_revision;gpu_invalidate(destination);
+    pending.list.revision=++gpu_revision;gpu_invalidate(destination);touch_page(get(destination));
     return true;
 }
 void gpu_home(majiro::render::DisplayList& list,int hx,int hy,int kind){
@@ -579,6 +802,78 @@ template<class ResolvePages> void gpu_prepare_cpu_command(ResolvePages resolve){
 std::optional<std::string> gpu_command(const std::string& request){
     if(!gpu_enabled||!host.display_list)return {};
     std::istringstream input(request);std::string operation;input>>operation;
+    if(operation=="checkpoint_capture"){gpu_capture_saved_pages();return "OK";}
+    if(operation=="checkpoint_drop_saved"){
+        drop_saved_pages();
+        if(checkpoint_active)staged_deferred_saved_pages.emplace();
+        else deferred_saved_pages.clear();
+        return "OK";
+    }
+    if(operation=="checkpoint_compare_saved")return gpu_compare_saved()?"OK 1":"OK 0";
+    if(operation=="checkpoint_export_saved"){
+        int id=0;size_t offset=0;
+        require(bool(input>>id>>offset),"checkpoint cursor arguments");
+        input>>std::ws;require(input.eof(),"checkpoint cursor trailing arguments");
+        return gpu_export_saved_chunk(id,offset);
+    }
+    if(operation=="checkpoint_rollback"){
+        require(checkpoint_active,"graphics checkpoint transaction missing");
+        std::map<int,uint64_t> pre_versions;
+        for(const auto& [id,page]:pages)pre_versions.emplace(id,page.version);
+        const auto unchanged=[&](int id){
+            if(id==0)return true;
+            if(gpu_pages.count(id))return false;
+            const auto pre=pre_versions.find(id);
+            const auto snap=checkpoint_pages.find(id);
+            return pre!=pre_versions.end()&&snap!=checkpoint_pages.end()&&
+                snap->second->version!=0&&pre->second==snap->second->version;
+        };
+        if(gpu_glyph_atlas&&(!unchanged(gpu_glyph_atlas->white)||!unchanged(gpu_glyph_atlas->black)||
+           !unchanged(gpu_glyph_atlas->white_mask)||!unchanged(gpu_glyph_atlas->black_mask)))
+            gpu_glyph_atlas.reset();
+        for(const auto& [id,_]:pre_versions)if(!unchanged(id)){gpu_invalidate(id);gpu_upload_origins.erase(id);}
+        for(const auto& [id,_]:checkpoint_pages)if(!unchanged(id)){gpu_invalidate(id);gpu_upload_origins.erase(id);}
+        std::map<int,Page> restored;
+        for(const auto& [id,snap]:checkpoint_pages){
+            auto live=pages.find(id);
+            if(live!=pages.end()&&unchanged(id))restored.emplace(id,std::move(live->second));
+            else restored.emplace(id,*snap);
+        }
+        gpu_pages.clear();gpu_readers.clear();
+        pages.swap(restored);
+        checkpoint_pages.clear();mask_refs.clear();
+        staged_saved_pages.reset();staged_deferred_saved_pages.reset();
+        checkpoint_active=false;
+        return "OK";
+    }
+    if(operation=="checkpoint_commit"){
+        require(checkpoint_active,"graphics checkpoint transaction missing");
+        for(const auto& entry:pages)if(entry.second.antidata){
+            const auto& p=entry.second;const auto& mask=get(p.antidata);
+            require(entry.first!=p.antidata&&mask.depth==8&&p.w==mask.w&&p.h==mask.h,
+                    "invalid checkpoint alpha association");
+        }
+        if(staged_saved_pages){
+            saved_pages.swap(*staged_saved_pages);
+            if(staged_deferred_saved_pages)deferred_saved_pages.swap(*staged_deferred_saved_pages);
+            else deferred_saved_pages.clear();
+        }
+        staged_saved_pages.reset();staged_deferred_saved_pages.reset();
+        checkpoint_pages.clear();checkpoint_active=false;
+        return "OK";
+    }
+    if(operation=="reset"||operation=="reset_pages"){
+        gpu_pages.clear();gpu_readers.clear();gpu_clear_sources();
+        gpu_upload_origins.clear();gpu_glyph_atlas.reset();
+        pages.clear();mask_refs.clear();reset_presentation();
+        if(operation=="reset"){
+            screen_view.reset();drop_saved_pages();
+            if(checkpoint_active)staged_deferred_saved_pages.emplace();
+            else deferred_saved_pages.clear();
+        }
+        compose_ns=0;
+        return "OK";
+    }
     if(operation=="modify"){
         int source,sx,sy,sw,sh,dest,dx,dy,dw,dh;double angle,xs,ys;
         if(input>>source>>sx>>sy>>sw>>sh>>dest>>dx>>dy>>dw>>dh>>angle>>xs>>ys){
@@ -620,7 +915,7 @@ std::optional<std::string> gpu_command(const std::string& request){
                         source_draw.samples_x=std::move(draw.samples_x);source_draw.samples_y=std::move(draw.samples_y);
                         auto& pending=gpu_pending(dest,true);pending.list.draws.push_back(std::move(source_draw));
                         if(!pending.immutable_copy){gpu_dependencies(dest,pending,source);pending.replay.push_back(request);}
-                        pending.list.revision=++gpu_revision;gpu_invalidate(dest);++gpu_scaled_modify_draws;
+                        pending.list.revision=++gpu_revision;gpu_invalidate(dest);touch_page(get(dest));++gpu_scaled_modify_draws;
                         if(pending.list.draws.size()>2048)gpu_materialize(dest);return "OK";
                     }
                 }
@@ -683,7 +978,7 @@ std::optional<std::string> gpu_command(const std::string& request){
                     pending.list.revision=++gpu_revision;
                     if(pending.list.draws.size()>(pending.immutable_copy?32u:2048u))gpu_materialize(page);
                 }
-                gpu_invalidate(page);return "OK";
+                gpu_invalidate(page);touch_page(get(page));return "OK";
             }
         }
     }
@@ -695,7 +990,7 @@ std::optional<std::string> gpu_command(const std::string& request){
                 gpu_prepare_write(dest);auto draw=gpu_source(source);draw.kind=majiro::render::Draw::modulated;draw.color=color;
                 auto& pending=gpu_pending(dest,true);gpu_rectangle(pending,std::move(draw),0,0,w,h,x,y);
                 if(!pending.immutable_copy){pending.replay.push_back(request);gpu_dependencies(dest,pending,source);}
-                pending.list.revision=++gpu_revision;gpu_invalidate(dest);
+                pending.list.revision=++gpu_revision;gpu_invalidate(dest);touch_page(get(dest));
                 if(pending.list.draws.size()>2048)gpu_materialize(dest);return "OK";
             }
         }
@@ -726,7 +1021,7 @@ std::optional<std::string> gpu_command(const std::string& request){
                 for(int n=0;n<9;++n)
                     gpu_rectangle(pending,n==8?white_draw:black_draw,0,0,size,size,x+offsets[n][0]*scale,y+offsets[n][1]*scale);
                 gpu_dependencies(dest,pending,white);gpu_dependencies(dest,pending,black);
-                pending.replay.push_back(request);pending.list.revision=++gpu_revision;gpu_invalidate(dest);
+                pending.replay.push_back(request);pending.list.revision=++gpu_revision;gpu_invalidate(dest);touch_page(get(dest));
                 if(pending.list.draws.size()>2048)gpu_materialize(dest);return "OK";
             }
         }
@@ -752,7 +1047,7 @@ std::optional<std::string> gpu_command(const std::string& request){
                         replacement.list.revision=++gpu_revision;
                         replacement.immutable_copy=true;
                         gpu_replace_pending(dest,std::move(replacement));
-                        gpu_invalidate(dest);
+                        gpu_invalidate(dest);touch_page(get(dest));
                         return "OK";
                     }
                 }
@@ -771,12 +1066,12 @@ std::optional<std::string> gpu_command(const std::string& request){
                     gpu_dependencies(dest,replacement,source);
                     replacement.replay.push_back(request);
                     gpu_replace_pending(dest,std::move(replacement));
-                    gpu_invalidate(dest);
+                    gpu_invalidate(dest);touch_page(get(dest));
                     return "OK";
                 }
                 auto& pending=gpu_pending(dest,true);gpu_rectangle(pending,std::move(draw),sx,sy,w,h,x,y);
                 if(!pending.immutable_copy){gpu_dependencies(dest,pending,source);pending.replay.push_back(request);}
-                pending.list.revision=++gpu_revision;gpu_invalidate(dest);
+                pending.list.revision=++gpu_revision;gpu_invalidate(dest);touch_page(get(dest));
                 if(pending.list.draws.size()>2048)gpu_materialize(dest);return "OK";
             }
         }
@@ -791,11 +1086,14 @@ std::optional<std::string> gpu_command(const std::string& request){
                 auto& pending=gpu_pending(dest);
                 for(auto& draw:draws.draws)pending.list.draws.push_back(std::move(draw));
                 gpu_dependencies(dest,pending,source);pending.replay.push_back(request);
-                pending.list.revision=++gpu_revision;gpu_invalidate(dest);
+                pending.list.revision=++gpu_revision;gpu_invalidate(dest);touch_page(get(dest));
                 if(pending.list.draws.size()>2048)gpu_materialize(dest);return "OK";
             }
         }
     }
+    // Ordinary pixel batches do not read or replace the saved point.
+    if(operation=="batch"&&request.find("checkpoint_")!=std::string::npos)
+        gpu_materialize_all_deferred_saved();
     // CPU reads, alias-sensitive writes, indexed storage, rotation and legacy
     // retained-border views replay their original commands before proceeding.
     gpu_prepare_cpu_command([&](auto& reads,auto& writes){return gpu_cpu_pages(request,reads,writes);});

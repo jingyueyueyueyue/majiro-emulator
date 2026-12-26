@@ -9,6 +9,7 @@
 #include <SDL3/SDL_main.h>
 #include "render_recovery.hpp"
 #include "media_cache.hpp"
+#include "media_duration.hpp"
 #include "image_host_cache.hpp"
 #include "lua_memory.hpp"
 #include "event_wait.hpp"
@@ -88,9 +89,12 @@ const bool image_cache_shared=setting_enabled("MAJIRO_IMAGE_CACHE_SHARE");
 JavaVM* java_vm=nullptr;
 jclass bridge;
 jclass string_class=nullptr,throwable_class=nullptr;
+jstring utf8_encoding=nullptr;
 jmethodID string_ctor=nullptr,string_get_bytes=nullptr,throwable_to_string=nullptr;
 std::mutex jni_method_mutex;
-std::map<std::pair<std::string,std::string>,jmethodID> jni_methods;
+// build_android_probe verifies that all method names and descriptors are literals.
+using MethodKey=std::pair<std::string_view,std::string_view>;
+std::map<MethodKey,jmethodID> jni_methods;
 std::atomic<uint64_t> jni_method_hits{0},jni_method_lookups{0},jni_class_hits{0};
 std::atomic<uint64_t> host_action_strings_avoided{0},present_receipt_batches{0};
 lua_State* lua;
@@ -302,6 +306,7 @@ void initialize_jni() {
     need(env->GetJavaVM(&java_vm)==JNI_OK,"Android JavaVM unavailable");
     if(!jni_cache_enabled)return;
     string_class=static_cast<jclass>(global_reference(env->FindClass("java/lang/String")));
+    utf8_encoding=static_cast<jstring>(global_reference(env->NewStringUTF("UTF-8")));
     throwable_class=static_cast<jclass>(global_reference(env->FindClass("java/lang/Throwable")));
     throwable_to_string=required_java(env->GetMethodID(throwable_class,"toString","()Ljava/lang/String;"),"Throwable.toString missing");
     string_ctor=required_java(env->GetMethodID(string_class,"<init>","([BLjava/lang/String;)V"),"String constructor missing");
@@ -310,6 +315,8 @@ void initialize_jni() {
 void release_jni() {
     std::lock_guard lock(jni_method_mutex);
     jni_methods.clear();string_ctor=string_get_bytes=throwable_to_string=nullptr;
+    if(utf8_encoding)env->DeleteGlobalRef(utf8_encoding);
+    utf8_encoding=nullptr;
     if(string_class)env->DeleteGlobalRef(string_class);
     if(throwable_class)env->DeleteGlobalRef(throwable_class);
     string_class=throwable_class=nullptr;java_vm=nullptr;
@@ -350,7 +357,7 @@ jmethodID method(const char* name,const char* signature) {
     if(!jni_cache_enabled){
         return required_java(env->GetStaticMethodID(bridge,name,signature),name);
     }
-    const auto key=std::make_pair(std::string(name),std::string(signature));
+    const MethodKey key{name,signature};
     std::lock_guard lock(jni_method_mutex);
     auto cached=jni_methods.find(key);
     if(cached!=jni_methods.end()){++jni_method_hits;return cached->second;}
@@ -387,6 +394,11 @@ std::vector<jint> bitmap_values(jintArray array){
     return values;
 }
 jstring java_string(const std::string& text) {
+    // JNI consumes NUL-terminated modified UTF-8. Preserve embedded NUL,
+    // non-ASCII and supplementary characters via the byte-array conversion.
+    if(jni_cache_enabled&&std::all_of(text.begin(),text.end(),
+            [](unsigned char c){return c>0&&c<128;}))
+        return required_java(env->NewStringUTF(text.c_str()),"Java string allocation failed");
     jclass cls=string_class;
     auto ctor=string_ctor;
     if(!jni_cache_enabled){
@@ -395,9 +407,10 @@ jstring java_string(const std::string& text) {
     }
     else ++jni_class_hits;
     auto bytes=byte_array(text);
-    auto encoding=env->NewStringUTF("UTF-8");
+    auto encoding=utf8_encoding?utf8_encoding:env->NewStringUTF("UTF-8");
     auto value=encoding?static_cast<jstring>(env->NewObject(cls,ctor,bytes,encoding)):nullptr;
-    env->DeleteLocalRef(bytes);env->DeleteLocalRef(encoding);
+    env->DeleteLocalRef(bytes);
+    if(!utf8_encoding)env->DeleteLocalRef(encoding);
     if(!jni_cache_enabled)env->DeleteLocalRef(cls);
     return required_java(value,"Java string allocation failed");
 }
@@ -410,9 +423,9 @@ std::string native_string(jstring value) {
         get_bytes=required_java(env->GetMethodID(cls,"getBytes","(Ljava/lang/String;)[B"),"String.getBytes missing");
     }
     else ++jni_class_hits;
-    auto encoding=env->NewStringUTF("UTF-8");
+    auto encoding=utf8_encoding?utf8_encoding:env->NewStringUTF("UTF-8");
     auto bytes=encoding?static_cast<jbyteArray>(env->CallObjectMethod(value,get_bytes,encoding)):nullptr;
-    env->DeleteLocalRef(encoding);
+    if(!utf8_encoding)env->DeleteLocalRef(encoding);
     if(!jni_cache_enabled)env->DeleteLocalRef(cls);
     required_java(bytes,"String.getBytes returned null");
     std::string result(static_cast<size_t>(env->GetArrayLength(bytes)),'\0');
@@ -477,11 +490,11 @@ void verify_text_resource(const std::string& name,const std::vector<uint8_t>& ra
                           const majiro::TextSource& source,const std::string* packaged_digest=nullptr);
 void push_source_script(lua_State* state,const std::string& name,const std::vector<uint8_t>& raw,const majiro::TextSource& source);
 std::string decode_source(const std::vector<uint8_t>& raw,const majiro::TextSource& source);
-bool read_patch(const std::string& name,std::vector<uint8_t>& bytes,majiro::TextSource& source){
+bool read_patch(const std::string& name,const std::string& normalized,
+                std::vector<uint8_t>& bytes,majiro::TextSource& source){
     source={};
     if(translation_mode!="local")return false;
     for(const auto& layer:patch_layers){
-        const auto normalized=key(name);
         if(layer.kind!="pinned_raw_patch"&&!majiro::text_resource_member(normalized))continue;
         if(layer.kind=="source_mjo"&&!normalized.ends_with(".mjo"))continue;
         bool found=false;auto raw=java_read(layer.directory+"/"+normalized,false,&found);
@@ -493,15 +506,15 @@ bool read_patch(const std::string& name,std::vector<uint8_t>& bytes,majiro::Text
     return false;
 }
 std::vector<uint8_t> read_member(const std::string& name,majiro::TextSource* provenance=nullptr) {
-    need(!key(name).starts_with("patches/"),"direct patch access bypasses resource mode: "+name);
+    const auto normalized=key(name);
+    need(!normalized.starts_with("patches/"),"direct patch access bypasses resource mode: "+name);
     // A raw translation overlay is data, never a precompiled Lua program.
     majiro::TextSource source;std::vector<uint8_t> overlay;
-    const auto normalized=key(name);
     if(text_snapshot_ready&&text_bytes.get(normalized,overlay,source)){
         if(provenance)*provenance=source;
         return overlay;
     }
-    if(read_patch(name,overlay,source)){
+    if(read_patch(name,normalized,overlay,source)){
         if(majiro::text_resource_member(normalized))text_bytes.put(normalized,overlay,source);
         if(provenance)*provenance=source;
         return overlay;
@@ -511,7 +524,7 @@ std::vector<uint8_t> read_member(const std::string& name,majiro::TextSource* pro
     const std::string* packaged_digest=nullptr;
     bool loose=false;
     auto raw=indexed_only?std::vector<uint8_t>{}:java_read(name,false,&loose);
-    if(loose)source={"original","loose/"+key(name)};
+    if(loose)source={"original","loose/"+normalized};
     else{
         need(indexed!=members.end(),"resource not found: "+name);
         const auto& entry=indexed->second;const auto& owner=sources[entry.archive];
@@ -541,10 +554,8 @@ void rebuild_members(){
     clear_image_cache();png_transparency_cache.clear();audio_cache.clear();
 }
 std::string resource_name(const std::string& name,const std::vector<std::string>& extensions={}){
-    std::vector<std::string> candidates{name};
-    for(const auto& extension:extensions)candidates.push_back(name+extension);
-    for(const auto& candidate:candidates){
-        auto normalized=key(candidate);
+    for(size_t i=0;i<=extensions.size();++i){
+        auto normalized=key(i==0?name:name+extensions[i-1]);
         if(loose_names.count(normalized))return normalized;
         auto found=members.find(normalized);if(found!=members.end())return found->second.name;
     }
@@ -1049,7 +1060,8 @@ int pin_text_resource(lua_State* state){
 }
 int script_file_read(lua_State* state) {
     auto name=argument(state,1);auto path=java_string(name);
-    need(!key(name).starts_with("patches/"),"direct patch text access bypasses resource mode");
+    const auto normalized=key(name);
+    need(!normalized.starts_with("patches/"),"direct patch text access bypasses resource mode");
     auto data=static_cast<jbyteArray>(env->CallStaticObjectMethod(bridge,
         method("readScriptFile","(Ljava/lang/String;)[B"),path));
     env->DeleteLocalRef(path);checked_java();
@@ -1057,13 +1069,13 @@ int script_file_read(lua_State* state) {
     auto bytes=native_bytes(data);if(data)env->DeleteLocalRef(data);
     majiro::TextSource source{found?runtime_text_encoding:"original","script-output/"+name};
     if(!found){
-        auto entry=members.find(key(name));
-        if(entry!=members.end()||loose_names.count(key(name))){bytes=read_member(name,&source);found=true;}
+        auto entry=members.find(normalized);
+        if(entry!=members.end()||loose_names.count(normalized)){bytes=read_member(name,&source);found=true;}
         else{
-            if(read_patch(name,bytes,source))found=true;
+            if(read_patch(name,normalized,bytes,source))found=true;
             else{
                 bytes=java_read(name,false,&found);
-                if(found){source={"original","loose/"+key(name)};verify_text_resource(name,bytes,source);}
+                if(found){source={"original","loose/"+normalized};verify_text_resource(name,bytes,source);}
             }
         }
     }
@@ -1797,8 +1809,9 @@ int media_asset(lua_State* state) {
         auto path = static_cast<jstring>(env->CallStaticObjectMethod(
             bridge, method("cacheMediaFile", "(Ljava/lang/String;)Ljava/lang/String;"), filename));
         checked_java();
+        std::optional<int64_t> duration;
         if (!path) {
-            auto member = members.find(key(name));
+            auto member = members.find(normalized);
             need(member != members.end(), "audio resource not found: " + name);
             const auto& entry = member->second;
             const auto& source = sources[entry.archive];
@@ -1806,12 +1819,23 @@ int media_asset(lua_State* state) {
                 method("cacheMediaRegion", "(Ljava/lang/String;IJJ)Ljava/lang/String;"),
                 filename, jint(source.descriptor), jlong(source.base_offset+entry.member.offset), jlong(entry.member.size)));
             checked_java();
+            if (normalized.ends_with(".ogg") || normalized.ends_with(".wav")) {
+                try {
+                    duration=majiro::android_host::archive_duration_ms(entry.member.size,
+                        [&](uint32_t offset,uint32_t count) {
+                            return read_at(source.descriptor,source.base_offset+entry.member.offset+offset,count);
+                        });
+                } catch (const std::runtime_error&) {
+                    // Some providers only support the descriptor opened by Java.
+                }
+            }
         }
         env->DeleteLocalRef(filename);
-        auto duration = env->CallStaticLongMethod(bridge, method("duration", "(Ljava/lang/String;)J"), path);
+        if (!duration)
+            duration=env->CallStaticLongMethod(bridge, method("duration", "(Ljava/lang/String;)J"), path);
         checked_java(); auto cached_path = native_string(path); env->DeleteLocalRef(path);
         auto size = std::filesystem::file_size(cached_path);
-        audio_cache[normalized]={cached_path,double(duration),uint64_t(size)};
+        audio_cache[normalized]={cached_path,double(*duration),uint64_t(size)};
         found=audio_cache.find(normalized);
     }
     lua_newtable(state); text_field(state, "file", found->second.path);
@@ -2850,7 +2874,8 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS,"0");
         SDL_SetHint(SDL_HINT_PEN_MOUSE_EVENTS,"0");
         SDL_SetHint(SDL_HINT_PEN_TOUCH_EVENTS,"0");
-        need(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD), SDL_GetError());
+        // MediaPlayer and ijkplayer own audio playback.
+        need(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD), SDL_GetError());
         const char* pipeline_setting=std::getenv("MAJIRO_ASYNC_PRESENTER");
         async_presenter=!pipeline_setting||std::strcmp(pipeline_setting,"0")!=0;
         window = SDL_CreateWindow("majiro模拟器", 1280, 720, SDL_WINDOW_FULLSCREEN);

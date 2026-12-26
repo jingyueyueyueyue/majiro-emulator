@@ -16,13 +16,21 @@ def run():
     compiler = Path(environment["VCTOOLSINSTALLDIR"]) / "bin/Hostx64/x64/cl.exe"
     source = ROOT / "scripts/tests/pixel_effects_benchmark.cpp"
     previous = ROOT / "archive/2026-12/20261203_performance_p0/before_effects"
+    previous_deferred = previous.parent / "before_gles/deferred_pixels.inc"
     results = {}
     try:
-        for label in (("baseline", "current") if previous.is_dir() else ("current",)):
+        for label in (("baseline", "current") if previous.is_dir() and previous_deferred.is_file() else ("current",)):
             generated = folder / (label + ".cpp")
             generate_portable_pixels.ROOT = previous if label == "baseline" else ROOT
             generate_portable_pixels.generate(generated)
             binary = folder / (label + ".exe")
+            # The historical wrapper uses a pre-versioned Page. Keep its
+            # matching deferred implementation out of the current build.
+            if label == "baseline":
+                archive_header = folder / "before_deferred_pixels.inc"
+                archive_header.write_bytes(previous_deferred.read_bytes())
+                generated.write_text(generated.read_text(encoding="utf8").replace(
+                    '#include "deferred_pixels.inc"', '#include "before_deferred_pixels.inc"'), encoding="utf8")
             command = [str(compiler), "/nologo", "/O2", "/EHsc", "/std:c++20", "/MT", "/utf-8",
                        "/I" + str(ROOT / "player/core"), str(generated), str(source),
                        "/Fo" + str(folder) + os.sep, "/Fe" + str(binary)]

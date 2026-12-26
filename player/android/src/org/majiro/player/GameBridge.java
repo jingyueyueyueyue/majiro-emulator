@@ -445,6 +445,70 @@ public final class GameBridge {
         return DocumentsContract.buildDocumentUriUsingTree(tree, current);
     }
 
+    private static long resourceLength(Uri uri, ParcelFileDescriptor descriptor) throws Exception {
+        long length = descriptor.getStatSize();
+        return length >= 0 ? length : Os.lseek(descriptor.getFileDescriptor(), 0, OsConstants.SEEK_END);
+    }
+
+    // Use descriptor lengths for both save identity and layer isolation. SAF
+    // metadata can be absent or stale and bundled archives are slices of an APK.
+    // Keep ownership until every row is ready, including on a late open failure.
+    private static final class ArchiveBatch implements AutoCloseable {
+        private final HashMap<String, Long> lengths = new HashMap<>();
+        private final HashMap<String, ParcelFileDescriptor> pending = new HashMap<>();
+        private final ArrayList<ParcelFileDescriptor> registered = new ArrayList<>();
+
+        long size(String name) throws Exception {
+            Long known = lengths.get(name);
+            if (known != null) return known;
+            Uri uri = resolve(name);
+            if (uri == null) return -1;
+            ParcelFileDescriptor fd = openDescriptor(uri);
+            if (fd == null) throw new IllegalStateException("cannot open archive: " + name);
+            // Bound speculative descriptors for inactive patch layers.
+            boolean retain = pending.size() < 64;
+            if (retain) pending.put(name, fd);
+            try {
+                long length = resourceLength(uri, fd);
+                lengths.put(name, length);
+                return length;
+            } finally {
+                if (!retain) fd.close();
+            }
+        }
+
+        ParcelFileDescriptor register(String name) throws Exception {
+            ParcelFileDescriptor fd = pending.remove(name);
+            if (fd == null) {
+                Uri uri = resolve(name);
+                if (uri == null) throw new IllegalArgumentException("declared patch archive missing: " + name);
+                fd = openDescriptor(uri);
+                if (fd == null) throw new IllegalStateException("cannot open archive: " + name);
+                registered.add(fd);
+                if (resourceLength(uri, fd) != lengths.get(name))
+                    throw new java.io.IOException("archive length changed during registration: " + name);
+            } else {
+                registered.add(fd);
+            }
+            return fd;
+        }
+
+        void transfer() {
+            for (ParcelFileDescriptor fd : registered) fd.detachFd();
+            registered.clear();
+        }
+
+        @Override public void close() {
+            for (ParcelFileDescriptor fd : pending.values()) closeDescriptor(fd);
+            for (ParcelFileDescriptor fd : registered) closeDescriptor(fd);
+        }
+
+        private static void closeDescriptor(ParcelFileDescriptor fd) {
+            try { fd.close(); }
+            catch (java.io.IOException failure) { DiagnosticLog.write("archive", "close failed: " + failure); }
+        }
+    }
+
     public static String[] archives() throws Exception {
         ArrayList<String> rows = new ArrayList<String>();
         PatchManifest patch=patches();
@@ -479,53 +543,38 @@ public final class GameBridge {
             legacyPaths.add(name);legacyImages.add(name);
         }
         legacyPaths.addAll(base);
-        legacySaveIdentity=SaveMigration.legacyIdentity(sourceIdentity,legacyPaths,legacyImages,name->{
-            Uri uri=resolve(name);
-            if(uri==null)throw new IllegalArgumentException("legacy archive missing: "+name);
-            try(ParcelFileDescriptor fd=openDescriptor(uri)){
-                if(fd==null)throw new IllegalStateException("cannot inspect legacy archive");
-                long bytes=fd.getStatSize();
-                if(bytes<0)bytes=Os.lseek(fd.getFileDescriptor(),0,OsConstants.SEEK_END);
-                return bytes;
-            }
-        });
-        java.util.LinkedHashMap<String,String> duplicates=ArchiveLayerPolicy.duplicates(base,localArchives,
-            new ArchiveLayerPolicy.Resources(){
-                @Override public long size(String path) throws Exception {
-                    Uri uri=resolve(path);
-                    if(uri==null)return -1;
-                    try(ParcelFileDescriptor fd=openDescriptor(uri)){
-                        if(fd==null)throw new IllegalStateException("cannot open archive");
-                        long length=fd.getStatSize();
-                        return length>=0?length:Os.lseek(fd.getFileDescriptor(),0,OsConstants.SEEK_END);
+        try (ArchiveBatch batch = new ArchiveBatch()) {
+            legacySaveIdentity=SaveMigration.legacyIdentity(sourceIdentity,legacyPaths,legacyImages,batch::size);
+            java.util.LinkedHashMap<String,String> duplicates=ArchiveLayerPolicy.duplicates(base,localArchives,
+                new ArchiveLayerPolicy.Resources(){
+                    @Override public long size(String path) throws Exception { return batch.size(path); }
+                    @Override public InputStream open(String path) throws Exception {
+                        Uri uri=resolve(path);
+                        return uri==null?null:openInput(uri);
                     }
-                }
-                @Override public InputStream open(String path) throws Exception {
-                    Uri uri=resolve(path);
-                    return uri==null?null:openInput(uri);
-                }
-            });
-        duplicateArchives.clear();
-        for(java.util.Map.Entry<String,String> entry:duplicates.entrySet())
-            duplicateArchives.put(key(entry.getKey()),entry.getValue());
-        for(String name:base){
-            if(duplicates.containsKey(name)){
-                DiagnosticLog.write("archive","base copy skipped: "+name+" = "+duplicates.get(name));
-            }else paths.add(name);
+                });
+            duplicateArchives.clear();
+            for(java.util.Map.Entry<String,String> entry:duplicates.entrySet())
+                duplicateArchives.put(key(entry.getKey()),entry.getValue());
+            for(String name:base){
+                if(duplicates.containsKey(name)){
+                    DiagnosticLog.write("archive","base copy skipped: "+name+" = "+duplicates.get(name));
+                }else paths.add(name);
+            }
+            for (String name : paths) {
+                if (!name.endsWith(".arc") || name.equals("savedata.arc")) continue;
+                long length = batch.size(name);
+                if (length < 0) throw new IllegalArgumentException("declared patch archive missing: "+name);
+                ParcelFileDescriptor fd = batch.register(name);
+                String scope = patch.archiveScope(name,"local".equals(translationMode()));
+                rows.add(name + "\t" + fd.getFd() + "\t" + length + "\t" + scope);
+            }
+            String[] result = rows.toArray(new String[rows.size()]);
+            batch.transfer();
+            return result;
         }
-        for (String name : paths) {
-            if (!name.endsWith(".arc") || name.equals("savedata.arc")) continue;
-            Uri uri = resolve(name);
-            if(uri==null)throw new IllegalArgumentException("declared patch archive missing: "+name);
-            ParcelFileDescriptor fd = openDescriptor(uri);
-            if (fd == null) throw new IllegalStateException("cannot open archive");
-            long length = fd.getStatSize();
-            if (length < 0) length = Os.lseek(fd.getFileDescriptor(), 0, OsConstants.SEEK_END);
-            rows.add(name + "\t" + fd.detachFd() + "\t" + length+"\t"+
-                patch.archiveScope(name,"local".equals(translationMode())));
-        }
-        return rows.toArray(new String[rows.size()]);
     }
+
     public static String openArchive(String name) throws Exception{
         if("blocked".equals(archiveScope(name)))throw new IllegalArgumentException("archive is outside active text mode");
         if(duplicateArchives.containsKey(key(name))){

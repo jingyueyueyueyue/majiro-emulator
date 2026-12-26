@@ -58,6 +58,39 @@ if EXPECT_GRACE~=false and CURRENT_FEATURES~=false then
   mutable.code[129][3]='translated'
   assert(script.code[129][3]=='hello' and staged.code[129][3]=='hello')
 
+  -- The line cache optimizes only its own callback. Replacing the hook or
+  -- restoring a profile must take effect on the very next native batch.
+  do
+    local progress=dofile(PROJECT_ROOT..'/player/runtime/majiro_progress.lua')
+    local state={}
+    progress.track(state)
+    local hooks,info=progress.install_readmarks(function()end,state,{},{})
+    local line=ins(0x83a,word(65535))
+    local v=make(mjo(string.rep(line,6)..ins(0x82b)),true)
+    local frame=v:frame()
+    frame.script.line_count=9
+    v.line_changed=hooks.line_changed
+    v.native_readmarks=info
+    assert(NATIVE_RUN(v,2)==1 and frame.line==-1 and state.current_line_read==false)
+    assert(NATIVE_RUN(v,2)==2 and frame.native_line_read and state.current_line_read)
+    local observed=0
+    v.line_changed=function(owner,current)
+      observed=observed+1
+      assert(current.line==-1 and owner==v and current==frame)
+    end
+    assert(NATIVE_RUN(v,2)==1 and observed==1,'custom line callback skipped')
+    v.line_changed=hooks.line_changed
+    state.progress.lines={}
+    assert(NATIVE_RUN(v,2)==1 and state.current_line_read==false)
+    v.thread_id=2
+    assert(NATIVE_RUN(v,1)==1 and not state.current_line_read)
+    v.capture_syscall=false
+    local retained=v:arguments(0)
+    retained[1],retained._types[1]=42,0
+    local fresh=v:arguments(0)
+    assert(#fresh==0 and not next(fresh._types),'empty syscall arguments leaked')
+  end
+
   -- Distinct functions with a duplicate hash keep their original order
   -- inside the sorted directory. Enumeration still uses disk order.
   local code=integer(1)..integer(2)..ins(0x82b)
